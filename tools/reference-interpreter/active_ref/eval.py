@@ -1407,8 +1407,13 @@ class Evaluator:
             # copy of secret/env text becomes the marker (round-13 review).
             if node.op == "+" and left.kind == "table" and right.kind == "table":
                 seeds = self._merge_seeds()
-                redacted_left = _redact_operand(left, seeds)
-                redacted_right = _redact_operand(right, seeds)
+                material_nodes = self._material_nodes()
+                redacted_left = _redact_operand(
+                    self.module, left, node.children[0], material_nodes, seeds
+                )
+                redacted_right = _redact_operand(
+                    self.module, right, node.children[1], material_nodes, seeds
+                )
                 if redacted_left.kind != "table" or redacted_right.kind != "table":
                     self.diagnostics.append(
                         Diagnostic(
@@ -1554,21 +1559,37 @@ class Evaluator:
             self._merge_seed_cache = cached
         return cached
 
+    def _material_nodes(self) -> set[int]:
+        """IR nodes in a secret locator's reach (structural material)."""
+        cached = getattr(self, "_material_node_cache", None)
+        if cached is None:
+            cached = _structural_material_nodes(self.module)
+            self._material_node_cache = cached
+        return cached
+
+    def _blob_seeds(self) -> list[str]:
+        """Any-length material text for the blob rule (spec/blob.md 3)."""
+        return list(dict.fromkeys(self._secret_literals() + self._merge_seeds()))
+
     def _eval_blob(self, media: Value, data: Value, span: Span | None) -> Value:
         if media.kind not in ("string", "secret"):
             raise EvalError("B001", "blob media type must be a string", span)
         if data.kind not in ("string", "secret"):
             raise EvalError("B001", "blob data must be a string", span)
-        seeds = self._secret_literals()
+        seeds = self._blob_seeds()
         media_text = media.data if media.kind == "string" else ""
         data_text = data.data if data.kind == "string" else ""
+        # The blob rule is any-length (spec/blob.md 3): withholding a blob
+        # cannot corrupt unrelated text, so a short or computed secret
+        # embedded in the media type or payload taints it (round-14
+        # review).
         tainted = (
             media.material
             or data.material
             or media.kind == "secret"
             or data.kind == "secret"
-            or self._material_tainted(media_text, seeds)
-            or self._material_tainted(data_text, seeds)
+            or _material_substring(media_text, seeds)
+            or _material_substring(data_text, seeds)
         )
         payload = data_text.encode("utf-8")
         media_bytes = media_text.encode("utf-8")
@@ -1784,55 +1805,175 @@ def _material_text(text: str, seeds: list[str]) -> bool:
     return False
 
 
-def _redact_operand(value: Value, seeds: list[str]) -> Value:
+def _material_substring(text: str, seeds: list[str]) -> bool:
+    """Any-length material containment, for whole-value surfaces (blobs)."""
+    return any(seed and seed in text for seed in seeds)
+
+
+def _resolve_node(module: Module, node_id: int | None) -> int | None:
+    """Follow resolved name targets to the node that produces the value."""
+    if node_id is None:
+        return None
+    targets = getattr(module, "ident_target", {})
+    seen: set[int] = set()
+    current: int | None = node_id
+    while current is not None and current not in seen:
+        seen.add(current)
+        target = targets.get(current)
+        if target is None:
+            return current
+        current = target
+    return current
+
+
+def _redact_operand(
+    module: Module,
+    value: Value,
+    node_id: int | None,
+    material_nodes: set[int],
+    seeds: list[str],
+) -> Value:
     """Replace a `+` operand's material with the opaque marker (L-P12).
 
-    A table holding a material key collapses whole: key text decides
-    collisions, so keeping the key would confirm a guessed key. Material
-    leaves (a secret, a material scalar, a tainted blob, or a plain copy of
-    material text) become the marker, the same value the export renders.
+    Classification mirrors the shipped walk: the value's IR node (locator
+    subtrees and their resolved targets), a material scalar, a secret, a
+    tainted blob, or a plain copy of material text. A table holding a
+    material key collapses whole: key text decides collisions, so keeping
+    the key would confirm a guessed key.
     """
+    resolved = _resolve_node(module, node_id)
     if value.kind == "table":
         if any(_material_text(key, seeds) for key in value.data):
             return Value.secret("")
+        node = module.get(resolved) if resolved is not None else None
+        fields = node.fields if node is not None and node.kind == "table" else {}
         return Value.table(
-            {key: _redact_operand(item, seeds) for key, item in value.data.items()},
+            {
+                key: _redact_operand(
+                    module, item, fields.get(key), material_nodes, seeds
+                )
+                for key, item in value.data.items()
+            },
             field_spans=value.field_spans,
         )
     if value.kind == "array":
-        return Value.array([_redact_operand(item, seeds) for item in value.data])
+        node = module.get(resolved) if resolved is not None else None
+        elements = node.children if node is not None and node.kind == "array" else []
+        return Value.array(
+            [
+                _redact_operand(
+                    module,
+                    item,
+                    elements[index] if index < len(elements) else None,
+                    material_nodes,
+                    seeds,
+                )
+                for index, item in enumerate(value.data)
+            ]
+        )
     if value.kind == "secret":
         return value
     if value.kind == "blob":
         return Value.secret("") if value.data.tainted else value
-    if value.material:
+    by_node = resolved is not None and resolved in material_nodes
+    if value.material or by_node:
         return Value.secret("")
     if value.kind == "string" and _material_text(value.data, seeds):
         return Value.secret("")
     return value
 
 
+def _structural_material_nodes(module: Module) -> set[int]:
+    """Nodes the shipped profile marks by locator structure (L-P12).
+
+    Every value reachable from a `secret(...)` locator, following resolved
+    names: a plain copy of a value that feeds a secret is material even
+    when its kind is benign (for example `n = 1; secret(n)`).
+    """
+    out: set[int] = set()
+    targets = getattr(module, "ident_target", {})
+    stack = [
+        node.children[0]
+        for node in module.nodes
+        if node.kind == "secret" and node.children
+    ]
+    while stack:
+        node_id = stack.pop()
+        if node_id in out or not 0 <= node_id < len(module.nodes):
+            continue
+        out.add(node_id)
+        node = module.nodes[node_id]
+        stack.extend(node.children)
+        stack.extend(node.fields.values())
+        stack.extend(part for kind, part in node.parts if kind == "expr")
+        target = targets.get(node_id)
+        if target is not None:
+            stack.append(target)
+    return out
+
+
+def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
+    """Static interpolation text of a node, as the evaluator renders it."""
+    node = module.get(node_id)
+    if node.kind == "literal":
+        value = node.value
+        if value.kind == "string":
+            return value.data
+        if value.kind == "int":
+            return str(value.data)
+        if value.kind == "float":
+            return repr(value.data)
+        if value.kind == "bool":
+            return "true" if value.data else "false"
+        if value.kind == "duration":
+            return f"{value.data}ms"
+        if value.kind == "null":
+            return "null"
+        return None
+    if node.kind == "ident":
+        target = getattr(module, "ident_target", {}).get(node_id)
+        if target is None or target in seen:
+            return None
+        seen.add(target)
+        return _static_text(module, target, seen)
+    if node.kind == "interpolate":
+        out: list[str] = []
+        for kind, part in node.parts:
+            if kind == "lit":
+                out.append(part)
+            else:
+                text = _static_text(module, part, seen)
+                if text is None:
+                    return None
+                out.append(text)
+        return "".join(out)
+    return None
+
+
 def _structural_material_texts(module: Module, env: dict[str, str | None]) -> list[str]:
-    """Authored and environment text a `secret(...)` locator makes material.
+    """Authored, environment, and statically-computed secret text.
 
     The oracle has no full structural profile, so the merge consults the
-    locator subtrees directly: literal text, a `let`-resolved literal, and
-    an env value. This is enough for the equality guard the shipped merge
-    applies to plain copies.
+    locator subtrees directly: the folded locator text (`"pre${1}"` is
+    `pre1`), literal text inside the subtree, and an env value. This is
+    enough for the equality guard the shipped merge applies to copies.
     """
     texts: list[str] = []
     targets = getattr(module, "ident_target", {})
-    for node in module.nodes:
+    for node_id, node in enumerate(module.nodes):
         if node.kind != "secret" or not node.children:
             continue
+        folded = _static_text(module, node.children[0], set())
+        if folded:
+            texts.append(folded)
         seen: set[int] = set()
         stack = [node.children[0]]
         while stack:
-            node_id = stack.pop()
-            if node_id in seen or not 0 <= node_id < len(module.nodes):
+            current_id = stack.pop()
+            if current_id in seen or not 0 <= current_id < len(module.nodes):
                 continue
-            seen.add(node_id)
-            current = module.nodes[node_id]
+            seen.add(current_id)
+            current = module.nodes[current_id]
             if current.kind == "literal" and current.value.kind == "string":
                 texts.append(current.value.data)
             elif current.kind == "env":
@@ -1841,7 +1982,7 @@ def _structural_material_texts(module: Module, env: dict[str, str | None]) -> li
                 if raw:
                     texts.append(raw)
             elif current.kind == "ident":
-                target = targets.get(node_id)
+                target = targets.get(current_id)
                 if target is not None:
                     stack.append(target)
             else:

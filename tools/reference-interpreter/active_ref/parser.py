@@ -1191,17 +1191,25 @@ class Parser:
                 for_tok = self.cur.next()
                 self.cur.skip_newlines()
                 if self.cur.at(T.IDENT, "in"):
-                    # A clause with no binder: the first `in` is the defect.
-                    raise ParseFailure(
-                        [
-                            error(
-                                "E002",
-                                "expected a binder identifier after `for`",
-                                span=self.cur.peek().span,
-                                file=self.name,
-                            )
-                        ]
-                    )
+                    # `in` is contextual: the binder may itself be named
+                    # `in` when the clause's `in` follows it
+                    # (`[ in for in in [1, 2] ]`). Otherwise the first
+                    # `in` is a missing binder.
+                    offset = 1
+                    while self.cur.peek(offset).kind == T.NEWLINE:
+                        offset += 1
+                    following = self.cur.peek(offset)
+                    if not (following.kind == T.IDENT and following.value == "in"):
+                        raise ParseFailure(
+                            [
+                                error(
+                                    "E002",
+                                    "expected a binder identifier after `for`",
+                                    span=self.cur.peek().span,
+                                    file=self.name,
+                                )
+                            ]
+                        )
                 if self.cur.peek().kind != T.IDENT:
                     raise ParseFailure(
                         [

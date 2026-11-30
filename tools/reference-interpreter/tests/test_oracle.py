@@ -862,6 +862,50 @@ class ComprehensionAndMergeTests(unittest.TestCase):
             self.assertEqual(records(outcome), [("E002", None)])
             self.assertEqual(outcome.diagnostics[0].span.as_tuple(), span)
 
+    def test_a_binder_may_be_named_in(self) -> None:
+        outcome = evaluate_source("out = [ in for in in [1, 2] ]\n", "comp")
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(to_json_value(outcome.value), {"out": [1, 2]})
+
+    def test_structural_material_merges_as_opaque(self) -> None:
+        # `n` feeds a secret locator, so a copy in a union is material and
+        # never agrees in the shipped engine (round-14 review).
+        outcome = evaluate_source(
+            "n = 1\ns = secret(n)\na = { x = n }\nb = { x = n }\nout = a + b\n",
+            "merge-structural",
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        self.assertEqual(to_json_value(outcome.value)["out"], {"x": "***SECRET***"})
+
+    def test_computed_secret_text_is_material(self) -> None:
+        outcome = evaluate_source(
+            'let t = secret("pre${1}")\n'
+            'let a = { x = "pre1" }\n'
+            'let b = { x = "pre1" }\n'
+            "out = a + b\n",
+            "merge-computed",
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        self.assertEqual(to_json_value(outcome.value), {"out": {"x": "***SECRET***"}})
+
+    def test_a_short_authored_secret_taints_a_blob(self) -> None:
+        outcome = evaluate_source(
+            'token = secret("Q")\nb = blob("text/plain", "prefixQsuffix")\n',
+            "blob-short",
+        )
+        self.assertEqual(outcome.diagnostics, [])
+        blob = to_json_value(outcome.value)["b"]["$active.blob"]
+        self.assertEqual(blob["tainted"], True)
+
+    def test_a_computed_secret_text_taints_a_blob(self) -> None:
+        outcome = evaluate_source(
+            'token = secret("p${1234}")\nb = blob("text/plain", "xxp1234yy")\n',
+            "blob-computed",
+        )
+        self.assertEqual(outcome.diagnostics, [])
+        blob = to_json_value(outcome.value)["b"]["$active.blob"]
+        self.assertEqual(blob["tainted"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

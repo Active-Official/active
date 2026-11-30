@@ -521,6 +521,31 @@ fn a_constant_expression_locator_text_taints_a_blob() {
 }
 
 #[test]
+fn an_environment_comparison_secret_taints_a_blob() {
+    // The locator's computed text ("true") is material once the
+    // environment is known: a payload embedding it and a media type equal
+    // to it both taint the blob (round-15 review).
+    let src = "choice = env.CHOICE\ntoken = secret(\"${choice == \\\"foo\\\"}\")\n\
+               b = blob(\"xxtrueyy\", \"true\")\n";
+    let module = parse(src, "blob").expect("must parse");
+    let engine = Engine::hermetic().with_env(std::collections::HashMap::from([(
+        "CHOICE".to_string(),
+        "foo".to_string(),
+    )]));
+    let (value, diags) = engine.evaluate(&module).expect("must evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    match &value {
+        Value::Table(map) => match map.get("b") {
+            Some(Value::Blob { tainted, .. }) => {
+                assert!(*tainted, "computed env comparison text must taint")
+            }
+            other => panic!("blob expected: {other:?}"),
+        },
+        other => panic!("table expected: {other:?}"),
+    }
+}
+
+#[test]
 fn a_short_authored_secret_taints_a_blob() {
     // The constructor's any-length rule covers an authored secret: a
     // one-byte secret embedded in a payload taints it (round-14 review).

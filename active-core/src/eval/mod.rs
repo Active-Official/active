@@ -3507,7 +3507,7 @@ impl Engine {
         // the whole walk so the profile and the read agree even with a
         // stateful host callback.
         let mut material_fallback: HashMap<String, Option<String>> = HashMap::new();
-        let secret_profile: Option<SecretProfile> = (steps.is_some()
+        let mut secret_profile: Option<SecretProfile> = (steps.is_some()
             || has_blobs
             || seeds.is_some()
             || charge_out.is_some()
@@ -3560,19 +3560,6 @@ impl Engine {
             }
             profile
         });
-        // A merge and a blob's taint consult every material env value, but a
-        // node's fingerprint only covers the values it reads structurally
-        // (L-P12 review): a warm hit would otherwise serve a tree a fresh
-        // run redacts differently. Keep the store honest across an env edit.
-        if let Some(memo) = memo.as_deref_mut() {
-            let digest = secret_profile
-                .as_ref()
-                .map(|profile| material_env_digest(profile, &self.env, &material_fallback));
-            if memo.env_digest != digest {
-                memo.map.clear();
-                memo.env_digest = digest;
-            }
-        }
         // Every redaction and report site below consults a material env value
         // by name. A lazy fallback value is just as material as a snapshot
         // one (round-13 review), so give those sites one combined view; with
@@ -3588,6 +3575,26 @@ impl Engine {
                 merged
             });
         let env_view: &HashMap<String, String> = report_env_storage.as_ref().unwrap_or(&self.env);
+        // The structural analysis ran before this walk knew the environment
+        // or pinned a fallback value, so an interpolation or comparison over
+        // an env read could not fold. It can now (round-15 review): its
+        // computed text is material like authored text.
+        if let Some(profile) = secret_profile.as_mut() {
+            profile.absorb_static_text(module, env_view);
+        }
+        // A merge and a blob's taint consult every material env value, but a
+        // node's fingerprint only covers the values it reads structurally
+        // (L-P12 review): a warm hit would otherwise serve a tree a fresh
+        // run redacts differently. Keep the store honest across an env edit.
+        if let Some(memo) = memo.as_deref_mut() {
+            let digest = secret_profile
+                .as_ref()
+                .map(|profile| material_env_digest(profile, &self.env, &material_fallback));
+            if memo.env_digest != digest {
+                memo.map.clear();
+                memo.env_digest = digest;
+            }
+        }
         // Reference-aware materialization bounds (size and depth): the
         // billion-laughs killer. Runs on the topological order so every
         // bound is final when read; saturating arithmetic keeps it

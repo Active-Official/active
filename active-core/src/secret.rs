@@ -1413,11 +1413,18 @@ const MAX_STATIC_BYTES: usize = 16 * 1024 * 1024;
 /// Recursion bound for one chain. Cycles are detected exactly by the
 /// `visiting` set; this keeps a crafted deep chain off the stack.
 /// Exceeding it fails the whole analysis closed, like the other bounds.
+const MAX_STATIC_DEPTH: usize = 1024;
+
 /// The static scalar value of a node, for material-text seeding: literals,
-/// quantities, unary and binary constant expressions, and references to
-/// them. `None` when any part needs runtime input (env, a call, a binding
-/// that is not statically known), a cycle is met, or a fold is invalid.
-fn static_value(module: &Module, id: NodeId, depth: usize) -> Option<Value> {
+/// quantities, unary and binary constant expressions, environment reads,
+/// and references to them. `None` when any part needs input the snapshot
+/// cannot give, a cycle is met, or a fold would fail in evaluation.
+fn static_value(
+    module: &Module,
+    id: NodeId,
+    depth: usize,
+    env: Option<&HashMap<String, String>>,
+) -> Option<Value> {
     if depth > MAX_STATIC_DEPTH {
         return None;
     }
@@ -1431,25 +1438,36 @@ fn static_value(module: &Module, id: NodeId, depth: usize) -> Option<Value> {
             crate::eval::normalize_quantity(number, unit).ok()
         }
         Node::Unary { op, expr } => {
-            let inner = static_value(module, *expr, depth + 1)?;
+            let inner = static_value(module, *expr, depth + 1, env)?;
             crate::eval::eval_unary(*op, &inner).ok()
         }
         Node::Binary { op, lhs, rhs } => {
-            let left = static_value(module, *lhs, depth + 1)?;
-            let right = static_value(module, *rhs, depth + 1)?;
+            let left = static_value(module, *lhs, depth + 1, env)?;
+            let right = static_value(module, *rhs, depth + 1, env)?;
             crate::eval::eval_binary(*op, &left, &right).ok()
         }
-        Node::Ref(target) => static_value(module, *target, depth + 1),
+        Node::Env { name, default } => {
+            // A comparison or interpolation over an environment read is
+            // material at its computed text when the snapshot is known
+            // (round-15 review). Without the snapshot the fold stops.
+            let key = crate::eval::canonical_env_name(name);
+            match env.and_then(|env| env.get(&key)) {
+                Some(text) => Some(Value::String(text.clone())),
+                None => match default {
+                    Some(default) => static_value(module, *default, depth + 1, env),
+                    None => Some(Value::Null),
+                },
+            }
+        }
+        Node::Ref(target) => static_value(module, *target, depth + 1, env),
         Node::Ident(name) => {
             let target = *module.bindings.get(name)?;
-            static_value(module, target, depth + 1)
+            static_value(module, target, depth + 1, env)
         }
-        Node::Semantic { inner, .. } => static_value(module, *inner, depth + 1),
+        Node::Semantic { inner, .. } => static_value(module, *inner, depth + 1, env),
         _ => None,
     }
 }
-
-const MAX_STATIC_DEPTH: usize = 1024;
 
 /// The interpolation text of a scalar literal, exactly as the evaluator
 /// renders it (same formatting calls). Structured values, secrets, and
@@ -1475,7 +1493,11 @@ fn static_literal_text(value: &Value) -> Option<String> {
 /// shared budget is exhausted; evaluator seeds still cover every
 /// shipped export path in those cases.
 #[derive(Default)]
-struct StaticStrings {
+struct StaticStrings<'a> {
+    /// The engine environment, when one is known. An interpolation that
+    /// reads it (`"${choice == \"foo\"}"`) folds to its actual text;
+    /// without the snapshot the read is not static.
+    env: Option<&'a HashMap<String, String>>,
     cache: HashMap<NodeId, Option<Rc<str>>>,
     visiting: HashSet<NodeId>,
     work: usize,
@@ -1483,7 +1505,7 @@ struct StaticStrings {
     exhausted: bool,
 }
 
-impl StaticStrings {
+impl<'a> StaticStrings<'a> {
     fn get(&mut self, module: &Module, id: NodeId) -> Option<Rc<str>> {
         self.get_at(module, id, 0)
     }
@@ -1551,7 +1573,7 @@ impl StaticStrings {
                                 // A numeric or arithmetic part has no
                                 // text of its own but renders inside the
                                 // interpolation (`2 + 3` is `5`).
-                                static_value(module, *expr, depth + 1)
+                                static_value(module, *expr, depth + 1, self.env)
                                     .and_then(|value| static_literal_text(&value))
                                     .map(Rc::from)
                             });
@@ -1833,6 +1855,18 @@ impl SecretProfile {
         module: &Module,
         override_profile: Option<&str>,
         limits: WalkLimits,
+    ) -> Self {
+        Self::analyze_with_env(module, override_profile, limits, None)
+    }
+
+    /// The analysis with an environment snapshot for static folds. An
+    /// interpolation or comparison over `env.X` is material at its
+    /// computed text only when the value is known (round-15 review).
+    fn analyze_with_env(
+        module: &Module,
+        override_profile: Option<&str>,
+        limits: WalkLimits,
+        env: Option<&HashMap<String, String>>,
     ) -> Self {
         // Seeds: every node reachable from a `secret(...)` locator.
         let mut nodes: HashSet<NodeId> = HashSet::new();
@@ -2520,7 +2554,10 @@ impl SecretProfile {
         // below the depth bound), so hash order would leak into the
         // analysis result.
         let mut material_at_path: HashSet<NodeId> = HashSet::new();
-        let mut static_strings = StaticStrings::default();
+        let mut static_strings = StaticStrings {
+            env,
+            ..StaticStrings::default()
+        };
         let mut exact_literals = SecretRedactor::new();
         let mut fallback_order: Vec<&String> = fallback_secret_paths.iter().collect();
         fallback_order.sort();
@@ -2646,7 +2683,8 @@ impl SecretProfile {
         env: Option<&HashMap<String, String>>,
         seeds: Option<&SecretRedactor>,
     ) -> Self {
-        let mut profile = Self::analyze_with_profile(module, override_profile);
+        let mut profile =
+            Self::analyze_with_env(module, override_profile, WalkLimits::default(), env);
         if let Some(env) = env {
             profile.absorb_environment(env);
         }
@@ -2686,6 +2724,59 @@ impl SecretProfile {
     pub fn absorb_secrets(&mut self, seeds: &SecretRedactor) {
         self.literals.merge_min(seeds, MIN_SUBSTRING_BYTES);
         self.exact_literals.merge(seeds);
+    }
+
+    /// Re-seed text with an environment snapshot.
+    ///
+    /// The structural analysis runs before the engine's environment is
+    /// known (and before a lazy fallback value is pinned), so an
+    /// interpolation or comparison over an env read could not fold then.
+    /// It can now, and its computed text is material like any other
+    /// (round-15 review). Existing text stays; this only adds. The
+    /// seeding rules match the analysis: exact at any length, substring
+    /// at the four-byte floor, export-visible nodes skipped.
+    pub fn absorb_static_text(&mut self, module: &Module, env: &HashMap<String, String>) {
+        let mut strings = StaticStrings {
+            env: Some(env),
+            ..StaticStrings::default()
+        };
+        let mut order: Vec<NodeId> = self.nodes.iter().copied().collect();
+        order.sort_by_key(|id| id.0);
+        for id in order {
+            if self.export_visible.contains(&id) {
+                continue;
+            }
+            if let Some(text) = strings.get(module, id) {
+                self.exact_literals.insert(text.to_string());
+                if text.len() >= MIN_SUBSTRING_BYTES {
+                    self.literals.insert(text.to_string());
+                }
+            }
+        }
+        let mut path_order: Vec<NodeId> = self.material_at_path.iter().copied().collect();
+        path_order.sort_by_key(|id| id.0);
+        for id in path_order {
+            if self.nodes.contains(&id) || self.export_visible.contains(&id) {
+                continue;
+            }
+            if let Some(text) = strings.get(module, id) {
+                self.exact_literals.insert(text.to_string());
+                if text.len() >= MIN_SUBSTRING_BYTES {
+                    self.literals.insert(text.to_string());
+                }
+            }
+        }
+        if strings.exhausted {
+            self.truncated = true;
+            self.export_visible.clear();
+            self.material_at_path.extend(self.nodes.iter().copied());
+            for node in &module.arena {
+                if let Node::Literal(Value::String(text)) = node {
+                    self.literals.insert(text.clone());
+                    self.exact_literals.insert(text.clone());
+                }
+            }
+        }
     }
 
     /// Absorb another document's material text and env names.

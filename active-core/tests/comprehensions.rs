@@ -456,6 +456,39 @@ fn a_constant_expression_locator_text_is_folded() {
 }
 
 #[test]
+fn an_environment_comparison_secret_is_never_compared_raw() {
+    // The locator is an interpolation over a comparison with an env read:
+    // its material text is "true", known only once the environment is in
+    // hand. Plain copies in a union must conflict (round-15 review).
+    let src = "choice = env.CHOICE\ntoken = secret(\"${choice == \\\"foo\\\"}\")\n\
+               a = { x = \"true\" }\nb = { x = \"true\" }\nout = a + b\n";
+    let module = parse(src, "comp").expect("parses");
+    let engine =
+        Engine::hermetic().with_env(HashMap::from([("CHOICE".to_string(), "foo".to_string())]));
+    let (value, diags) = engine.evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().any(|d| d.code == "E046"),
+        "the comparison text must conflict: {diags:?}"
+    );
+    assert!(active_core::convert::value_to_pretty_json(&value).contains("***SECRET***"));
+}
+
+#[test]
+fn a_half_millisecond_locator_text_is_folded() {
+    // Static quantities round half away from zero (0.5ms is 1ms), exactly
+    // as evaluation does; a copy of that text conflicts (round-15 review).
+    let src = "let t = secret(\"d${0.5ms}\")\nlet a = { x = \"d1ms\" }\n\
+               let b = { x = \"d1ms\" }\nout = a + b\n";
+    let module = parse(src, "comp").expect("parses");
+    let (value, diags) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().any(|d| d.code == "E046"),
+        "the rounded copy must conflict: {diags:?}"
+    );
+    assert!(active_core::convert::value_to_pretty_json(&value).contains("***SECRET***"));
+}
+
+#[test]
 fn a_bare_number_locator_does_not_redact_its_digits() {
     // Only text-producing contexts seed text: a numeric locator has no
     // string form to copy, so the string "7" elsewhere stays readable

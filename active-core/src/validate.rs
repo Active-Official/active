@@ -3123,7 +3123,14 @@ pub(crate) fn post_transform_profile(
             }
         }
     }
+    let mut env_view = env.clone();
+    for (name, text) in &evaluated {
+        env_view.entry(name.clone()).or_insert_with(|| text.clone());
+    }
     profile.absorb_environment(&evaluated);
+    // Fold text that needs the environment (an interpolation or comparison
+    // over an env read) so a predicate merge classifies it like the walk.
+    profile.absorb_static_text(module, &env_view);
     let seeds = runtime_secret_redactor(values, &profile);
     profile.absorb_secrets(&seeds);
     profile

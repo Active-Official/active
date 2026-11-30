@@ -567,6 +567,24 @@ fn an_unset_env_default_taints_a_blob_under_every_api() {
 }
 
 #[test]
+fn an_indirect_blob_identity_fails_the_seeding_closed() {
+    // A secret interpolating a blob *reference* cannot fold the salted
+    // identity, so the seeding fails closed: plain copies become material
+    // and conflict rather than leaving an identity-copy oracle
+    // (round-19 review).
+    let src = "b = blob(\"bbb\", \"true\")\ntoken = secret(\"prefix${b}\")\n\
+               a = { k = \"zzz\" }\nb2 = { k = \"zzz\" }\nout = a + b2\n";
+    let module = parse(src, "blob").expect("must parse");
+    let (value, diags) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().any(|d| d.code == "E046"),
+        "the indirect identity must fail closed: {diags:?}"
+    );
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("***SECRET***"), "{json}");
+}
+
+#[test]
 fn a_short_authored_secret_taints_a_blob() {
     // The constructor's any-length rule covers an authored secret: a
     // one-byte secret embedded in a payload taints it (round-14 review).

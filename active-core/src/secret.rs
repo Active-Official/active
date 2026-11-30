@@ -1536,6 +1536,24 @@ struct StaticStrings<'a> {
 }
 
 impl<'a> StaticStrings<'a> {
+    /// True when `id` is or reaches a content-addressed node through
+    /// references or bindings. Used to fail the seeding closed when an
+    /// interpolated identity cannot be folded (round-19 review).
+    fn reaches_blob(&self, module: &Module, id: NodeId, depth: usize) -> bool {
+        if depth > MAX_STATIC_DEPTH {
+            return false;
+        }
+        match module.get(id) {
+            Some(Node::ContentAddressed { .. }) => true,
+            Some(Node::Ref(target)) => self.reaches_blob(module, *target, depth + 1),
+            Some(Node::Ident(name)) => module
+                .bindings
+                .get(name)
+                .is_some_and(|target| self.reaches_blob(module, *target, depth + 1)),
+            Some(Node::Semantic { inner, .. }) => self.reaches_blob(module, *inner, depth + 1),
+            _ => false,
+        }
+    }
     fn get(&mut self, module: &Module, id: NodeId) -> Option<Rc<str>> {
         self.get_at(module, id, 0)
     }
@@ -1622,13 +1640,12 @@ impl<'a> StaticStrings<'a> {
                                     .and_then(|value| static_literal_text(&value))
                                     .map(Rc::from)
                             });
-                            if text.is_none()
-                                && matches!(module.get(*expr), Some(Node::ContentAddressed { .. }))
-                            {
+                            if text.is_none() && self.reaches_blob(module, *expr, depth + 1) {
                                 // An interpolated blob identity is salted
-                                // and taint-dependent; fail the seeding
-                                // closed rather than leave a copy of it
-                                // unclassified (round-18 review).
+                                // and taint-dependent, directly or through
+                                // a reference; fail the seeding closed
+                                // rather than leave a copy of it
+                                // unclassified (round-18/19 reviews).
                                 self.exhausted = true;
                             }
                             match text {
@@ -2816,11 +2833,12 @@ impl SecretProfile {
         module: &Module,
         env: &HashMap<String, String>,
         values: &HashMap<NodeId, Value>,
+        pins: &HashMap<String, Option<String>>,
         fallback_present: bool,
     ) {
         let context = StaticEnv {
             snapshot: Some(env),
-            pins: None,
+            pins: Some(pins),
             defaults_known: !fallback_present,
             node_values: Some(values),
         };

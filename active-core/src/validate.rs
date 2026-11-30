@@ -618,27 +618,26 @@ fn check_value(
             if profile.env_is_material(&key) {
                 return Ok(None);
             }
-            if let Some(value) = env.get(&key) {
+            // The walk's pinned answers come first when the snapshot has
+            // no value: a pinned hit is that text, and a pinned miss means
+            // the host refused, so the authored default applies. Never
+            // call the host callback again for a pinned name (round-19).
+            let resolved = match env.get(&key) {
+                Some(value) => Some(value.clone()),
+                None => match crate::eval::pinned_env_value(&key) {
+                    Some(pinned) => pinned,
+                    None => fallback.and_then(|lookup| lookup(&key)),
+                },
+            };
+            if let Some(value) = resolved {
                 return rate_check_value(
                     module,
                     profile,
                     redactor,
                     account,
                     expr,
-                    Value::String(value.clone()),
+                    Value::String(value),
                 );
-            }
-            if let Some(lookup) = fallback {
-                if let Some(value) = lookup(&key) {
-                    return rate_check_value(
-                        module,
-                        profile,
-                        redactor,
-                        account,
-                        expr,
-                        Value::String(value),
-                    );
-                }
             }
             match default {
                 Some(default) => check_value(
@@ -3146,8 +3145,11 @@ pub(crate) fn post_transform_profile(
     }
     // Fold text with the walk's per-node values: an environment read folds
     // to the value evaluation produced for that node. Authored defaults do
-    // not enter the name-level snapshot.
-    profile.absorb_static_text_from_values(module, env, values, fallback_present);
+    // not enter the name-level snapshot; a pinned host answer (hit or
+    // refusal) does, so the fold can resolve a fallback miss the walk
+    // already observed (round-19 review).
+    let pins = crate::eval::env_pins_cloned().unwrap_or_default();
+    profile.absorb_static_text_from_values(module, env, values, &pins, fallback_present);
     let seeds = runtime_secret_redactor(values, &profile);
     profile.absorb_secrets(&seeds);
     profile

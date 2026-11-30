@@ -594,6 +594,28 @@ fn an_unresolved_identifier_folds_to_null_text() {
 }
 
 #[test]
+fn a_pinned_fallback_miss_keeps_full_and_cone_results_equal() {
+    // The host fallback answers None for X; the authored default is then
+    // the value. Material text is path-independent, so a demanded merge
+    // must conflict in a cone exactly as in a full run, and the check
+    // evaluator must not call the fallback again (round-19 review).
+    let src = "f = \"x\"\nlet a = \"${(env.X ?: f) == f}\"\n\
+               loud = secret(a)\nkeep = { x = \"true\" } + { x = \"true\" }\n";
+    let module = parse(src, "comp").expect("parses");
+    let engine = Engine::hermetic().with_env_fallback(std::sync::Arc::new(|_name: &str| None));
+    let (_, full) = engine.evaluate(&module).expect("full");
+    assert!(full.iter().any(|d| d.code == "E046"), "{full:?}");
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("keep".to_string()))
+        .expect("cone");
+    assert!(
+        cone.diagnostics.iter().any(|d| d.code == "E046"),
+        "the cone lost the conflict: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
 fn a_bare_number_locator_does_not_redact_its_digits() {
     // Only text-producing contexts seed text: a numeric locator has no
     // string form to copy, so the string "7" elsewhere stays readable

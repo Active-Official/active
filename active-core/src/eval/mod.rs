@@ -16,6 +16,49 @@ use thiserror::Error;
 use crate::diag::Span;
 use crate::diag::{Diagnostic, Severity};
 use crate::ir::*;
+
+thread_local! {
+    /// Per-evaluation pinned lazy-fallback answers for material env names
+    /// (round-19 review). The walk resolves each material name once; the
+    /// post-transform check evaluator consults this map instead of calling
+    /// the host callback a second time, so a pinned miss cannot re-resolve
+    /// to a value the redaction profile never saw.
+    static ENV_PINS: std::cell::RefCell<Option<HashMap<String, Option<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_env_pins(pins: HashMap<String, Option<String>>) {
+    ENV_PINS.with(|slot| *slot.borrow_mut() = Some(pins));
+}
+
+fn clear_env_pins() {
+    ENV_PINS.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// The walk's pinned answer for `name`: `Some(None)` means the host
+/// fallback refused, `Some(Some(text))` means it supplied that value, and
+/// `None` means the name was never resolved.
+pub(crate) fn pinned_env_value(name: &str) -> Option<Option<String>> {
+    ENV_PINS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|pins| pins.get(name).cloned())
+    })
+}
+
+pub(crate) fn env_pins_cloned() -> Option<HashMap<String, Option<String>>> {
+    ENV_PINS.with(|slot| slot.borrow().clone())
+}
+
+/// Clears the pin map when the walk that installed it ends, including on
+/// an error return.
+struct EnvPinGuard;
+
+impl Drop for EnvPinGuard {
+    fn drop(&mut self) {
+        clear_env_pins();
+    }
+}
 use crate::parser::{validate_patch_path, PathSeg};
 use crate::secret::{SecretProfile, SecretRedactor};
 use crate::types::Unit;
@@ -3588,6 +3631,12 @@ impl Engine {
                 self.env_fallback.is_none(),
             );
         }
+        // Hand the pinned answers to the post-transform check evaluator:
+        // it must not call the host callback a second time, or a pinned
+        // miss could resolve differently than the profile assumed
+        // (round-19 review). The guard clears the map on every exit path.
+        set_env_pins(material_fallback.clone());
+        let _env_pin_guard = EnvPinGuard;
         // A merge and a blob's taint consult every material env value, but a
         // node's fingerprint only covers the values it reads structurally
         // (L-P12 review): a warm hit would otherwise serve a tree a fresh

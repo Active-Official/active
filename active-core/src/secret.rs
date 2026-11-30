@@ -1489,6 +1489,26 @@ impl StaticStrings {
                 }
             }),
             Some(Node::Ref(target)) => self.get_at(module, *target, depth + 1),
+            Some(Node::Quantity { value, unit }) => {
+                // A quantity literal is its own node kind: fold the child
+                // number, normalize exactly as evaluation does, and render
+                // the canonical value (round-15 review).
+                let resolved = match module.get(*value) {
+                    Some(Node::Literal(number @ (Value::Int(_) | Value::Float(_)))) => {
+                        crate::eval::normalize_quantity(number, unit)
+                            .ok()
+                            .and_then(|value| static_literal_text(&value))
+                    }
+                    _ => None,
+                };
+                resolved.and_then(|text| {
+                    if self.charge(text.len()) {
+                        Some(Rc::from(text))
+                    } else {
+                        None
+                    }
+                })
+            }
             Some(Node::Ident(name)) => match module.bindings.get(name) {
                 Some(target) => self.get_at(module, *target, depth + 1),
                 None => None,

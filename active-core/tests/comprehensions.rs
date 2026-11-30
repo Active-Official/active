@@ -412,6 +412,23 @@ fn a_computed_secret_text_is_never_compared_raw() {
 }
 
 #[test]
+fn a_quantity_locator_text_is_folded() {
+    // A quantity literal is its own node kind; the static fold normalizes
+    // it exactly as evaluation does, so a copy of the interpolated secret
+    // conflicts (round-15 review).
+    let src = "let t = secret(\"p${5.0MiB}\")\nlet a = { x = \"p5242880\" }\n\
+               let b = { x = \"p5242880\" }\nout = a + b\n";
+    let module = parse(src, "comp").expect("parses");
+    let (value, diags) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().any(|d| d.code == "E046"),
+        "the quantity copy must conflict: {diags:?}"
+    );
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("***SECRET***"), "{json}");
+}
+
+#[test]
 fn a_material_env_copy_is_never_compared_raw() {
     // A plain literal that reproduces a material env value is a copy of
     // material: two such copies must conflict like a secret would, and the

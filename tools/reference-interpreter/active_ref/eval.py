@@ -1912,26 +1912,42 @@ def _structural_material_nodes(module: Module) -> set[int]:
     return out
 
 
+def _static_value_text(value: Value) -> str | None:
+    """A scalar value as interpolation renders it."""
+    if value.kind == "string":
+        return value.data
+    if value.kind == "int":
+        return str(value.data)
+    if value.kind == "float":
+        return _static_float_text(value.data)
+    if value.kind == "bool":
+        return "true" if value.data else "false"
+    if value.kind == "duration":
+        return f"{value.data}ms"
+    if value.kind == "quantity":
+        return format_amount(value.data, value.unit)
+    if value.kind == "null":
+        return "null"
+    return None
+
+
 def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
     """Static interpolation text of a node, as the evaluator renders it."""
     node = module.get(node_id)
     if node.kind == "literal":
-        value = node.value
-        if value.kind == "string":
-            return value.data
-        if value.kind == "int":
-            return str(value.data)
-        if value.kind == "float":
-            return _static_float_text(value.data)
-        if value.kind == "bool":
-            return "true" if value.data else "false"
-        if value.kind == "duration":
-            return f"{value.data}ms"
-        if value.kind == "quantity":
-            return format_amount(value.data, value.unit)
-        if value.kind == "null":
-            return "null"
-        return None
+        return _static_value_text(node.value)
+    if node.kind == "quantity":
+        # A quantity literal is its own node kind; evaluation canonicalizes
+        # it (bytes, duration, or a canonical unit) before rendering
+        # (round-15 review).
+        canon = canonicalize(float(node.value), node.unit)
+        if canon.kind == "duration":
+            return f"{int(canon.value)}ms"
+        if canon.kind == "int":
+            return str(int(canon.value))
+        if canon.unit is not None and canon.unit.suffix == "K" and canon.value < 0.0:
+            return None
+        return format_amount(canon.value, canon.unit)
     if node.kind == "ident":
         target = getattr(module, "ident_target", {}).get(node_id)
         if target is None or target in seen:

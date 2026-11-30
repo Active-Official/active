@@ -5998,7 +5998,7 @@ fn patch_rename(root: &mut Value, segs: &[PathSeg], new_name: &str) -> RenameOut
     }
 }
 
-fn normalize_quantity(v: &Value, unit: &Unit) -> Result<Value, String> {
+pub(crate) fn normalize_quantity(v: &Value, unit: &Unit) -> Result<Value, String> {
     let num = match v {
         Value::Int(n) => *n as f64,
         Value::Float(f) => *f,

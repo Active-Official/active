@@ -906,6 +906,26 @@ class ComprehensionAndMergeTests(unittest.TestCase):
         blob = to_json_value(outcome.value)["b"]["$active.blob"]
         self.assertEqual(blob["tainted"], True)
 
+    def test_quantity_locator_text_is_folded(self) -> None:
+        # A quantity literal is its own node kind; the fold normalizes it
+        # (bytes here) exactly as evaluation renders it (round-15 review).
+        outcome = evaluate_source(
+            'let t = secret("p${5.0MiB}")\n'
+            'let a = { x = "p5242880" }\n'
+            'let b = { x = "p5242880" }\n'
+            "out = a + b\n",
+            "merge-quantity",
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        blob = evaluate_source(
+            'token = secret("p${5.0MiB}")\nb = blob("text/plain", "xxp5242880yy")\n',
+            "blob-quantity",
+        )
+        self.assertEqual(blob.diagnostics, [])
+        self.assertEqual(
+            to_json_value(blob.value)["b"]["$active.blob"]["tainted"], True
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

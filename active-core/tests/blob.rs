@@ -482,6 +482,26 @@ fn tainted_blob_payload_never_serializes() {
 }
 
 #[test]
+fn a_quantity_locator_text_taints_a_blob() {
+    // The static fold normalizes a quantity literal exactly as evaluation
+    // does, so a payload embedding the computed secret is tainted
+    // (round-15 review).
+    let src = "token = secret(\"p${5.0MiB}\")\nb = blob(\"text/plain\", \"xxp5242880yy\")\n";
+    let module = parse(src, "blob").expect("must parse");
+    let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    match &value {
+        Value::Table(map) => match map.get("b") {
+            Some(Value::Blob { tainted, .. }) => {
+                assert!(*tainted, "a quantity-computed secret must taint")
+            }
+            other => panic!("blob expected: {other:?}"),
+        },
+        other => panic!("table expected: {other:?}"),
+    }
+}
+
+#[test]
 fn a_short_authored_secret_taints_a_blob() {
     // The constructor's any-length rule covers an authored secret: a
     // one-byte secret embedded in a payload taints it (round-14 review).

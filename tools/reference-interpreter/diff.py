@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -95,8 +96,9 @@ def _text_pairs(raw, safe):
 
 def scan_leaks(case_id: str, outcome) -> list[str]:
     found = []
-    markers = set(LEAK_MARKERS) | set(outcome.seeds)
+    markers = sorted(set(LEAK_MARKERS) | set(outcome.seeds))
     messages = "\n".join(d.message for d in outcome.diagnostics)
+    paths = "\n".join(d.path for d in outcome.diagnostics if d.path)
     if outcome.value is not None:
         raw = to_json_value(outcome.value, seeds=())
         safe = to_json_value(outcome.value, seeds=outcome.seeds)
@@ -108,31 +110,84 @@ def scan_leaks(case_id: str, outcome) -> list[str]:
                     if marker in raw_text and (
                         marker in safe_text or safe_text == raw_text
                     ):
+                        # Never echo the marker: the report is shared.
                         found.append(
-                            f"LEAK {case_id}: raw marker `{marker}` in an output"
+                            f"LEAK {case_id}: runtime material present in an output"
                         )
                 elif raw_text == marker and safe_text == marker:
-                    found.append(
-                        f"LEAK {case_id}: exact short secret `{marker}` exported"
-                    )
+                    found.append(f"LEAK {case_id}: exact short secret exported")
     for marker in markers:
         if not marker:
             continue
-        if len(marker.encode("utf-8")) >= 4 and marker in messages:
-            found.append(f"LEAK {case_id}: raw marker `{marker}` in a message")
-        elif len(marker.encode("utf-8")) < 4 and re.search(
-            rf"(?<![A-Za-z0-9_]){re.escape(marker)}(?![A-Za-z0-9_])", messages
-        ):
-            found.append(f"LEAK {case_id}: short secret `{marker}` in a message")
+        if _prose_contains(marker, messages):
+            found.append(f"LEAK {case_id}: runtime material present in a message")
+        if paths and _prose_contains(marker, paths):
+            found.append(f"LEAK {case_id}: runtime material present in a path")
     return found
 
 
+def json_equal(left, right) -> bool:
+    """Type-strict structural equality for JSON projections.
+
+    Python equates ``True == 1`` and ``1 == 1.0``; a value projection that
+    changes type is a divergence even when the numbers compare equal
+    (round-19 review). NaN equals NaN here because JSON cannot carry it
+    and the projections use string tags instead.
+    """
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, int) and isinstance(right, int):
+        return left == right
+    if isinstance(left, float) or isinstance(right, float):
+        if not (isinstance(left, float) and isinstance(right, float)):
+            return False
+        if math.isnan(left) and math.isnan(right):
+            return True
+        return left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return set(left) == set(right) and all(
+            json_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            json_equal(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, str) and isinstance(right, str):
+        return left == right
+    return left is None and right is None
+
+
+def _prose_contains(marker: str, text: str) -> bool:
+    """Prose/diagnostic rule: whole value at any length, substring at 4+."""
+    if not marker or not text:
+        return False
+    if text == marker:
+        return True
+    if len(marker.encode("utf-8")) >= 4 and marker in text:
+        return True
+    return len(marker.encode("utf-8")) < 4 and bool(
+        re.search(rf"(?<![A-Za-z0-9_]){re.escape(marker)}(?![A-Za-z0-9_])", text)
+    )
+
+
 def scan_dump_messages(case_id: str, record: dict, seeds) -> list[str]:
-    messages = "\n".join(record.get("messages") or [])
+    """Check every string in the Rust projection with the prose rule.
+
+    A short runtime seed in a message or a diagnostic path is material at
+    any length in prose; the report never echoes it (round-19 review).
+    """
+    fields: list[str] = list(record.get("messages") or [])
+    for entry in record.get("diag_records") or []:
+        if isinstance(entry, dict):
+            for key in ("path", "message"):
+                text = entry.get(key)
+                if isinstance(text, str):
+                    fields.append(text)
+    text = "\n".join(fields)
     found: list[str] = []
-    for marker in set(LEAK_MARKERS) | set(seeds):
-        if len(marker.encode("utf-8")) >= 4 and marker in messages:
-            found.append(f"LEAK {case_id}: Rust message contains `{marker}`")
+    for marker in sorted(set(LEAK_MARKERS) | set(seeds)):
+        if _prose_contains(marker, text):
+            found.append(f"LEAK {case_id}: runtime material present in Rust prose")
     return found
 
 
@@ -149,7 +204,8 @@ def scan_material(case_id: str, outcome) -> list[str]:
             and value.kind not in ("secret", "blob", "array", "table")
             and node != "***SECRET***"
         ):
-            found.append(f"LEAK {case_id}: material scalar rendered as {node!r}")
+            # Never include the rendered node: it is the leaked value.
+            found.append(f"LEAK {case_id}: material scalar rendered unredacted")
         if value.kind == "blob" and value.data.tainted:
             media = (
                 node.get("$active.blob", {}).get("media_type")
@@ -212,6 +268,17 @@ def run_corpus(
             else None
         )
         total += 1
+        if corpus_dump is None and (
+            case.get("path") is not None or case.get("budget") is not None
+        ):
+            # The sidecar fallback cannot execute a manifest demand/budget
+            # case (only the reference core test does); require the dump
+            # rather than certify a whole-tree run as if it were the cone
+            # (round-19 review).
+            failures.append(
+                f"{case_id}: requires --corpus-dump (manifest demand/budget)"
+            )
+            continue
         outcome = evaluate_file(str(path), engine_for(case))
         failures.extend(scan_leaks(case_id, outcome))
         failures.extend(scan_material(case_id, outcome))
@@ -223,7 +290,7 @@ def run_corpus(
             failures.extend(scan_dump_messages(case_id, record, outcome.seeds))
             got_codes = codes(outcome)
             want_codes = sorted(record.get("codes") or [])
-            records_ok = diag_records(outcome) == record.get("diag_records")
+            records_ok = json_equal(diag_records(outcome), record.get("diag_records"))
             ok_ok = (outcome.value is not None) == bool(record.get("ok"))
             if record.get("content_hash") is None:
                 hash_ok = outcome.value is None
@@ -236,10 +303,9 @@ def run_corpus(
             if record.get("value") is None:
                 value_ok = outcome.value is None
             else:
-                value_ok = (
-                    outcome.value is not None
-                    and to_json_value(outcome.value, seeds=outcome.seeds)
-                    == record["value"]
+                value_ok = outcome.value is not None and json_equal(
+                    to_json_value(outcome.value, seeds=outcome.seeds),
+                    record["value"],
                 )
             if (
                 got_codes == want_codes
@@ -261,9 +327,8 @@ def run_corpus(
         code_ok = got_codes == want_codes
         value_ok = True
         if expected is not None:
-            value_ok = (
-                outcome.value is not None
-                and to_json_value(outcome.value, seeds=outcome.seeds) == expected
+            value_ok = outcome.value is not None and json_equal(
+                to_json_value(outcome.value, seeds=outcome.seeds), expected
             )
         elif outcome.value is not None:
             # Fail closed (conformance/NORMALIZATION.md): a case that
@@ -301,25 +366,32 @@ def run_mc(dump_path: Path) -> tuple[int, int, list[str]]:
         got_codes = codes(outcome)
         want_codes = sorted(record.get("codes") or [])
         # Validate the dump schema before comparing: a record that omits a
-        # projection cannot certify it (round-18 review).
-        succeeded = bool(record.get("ok"))
+        # projection cannot certify it. `ok` must be a real boolean, and a
+        # failed record must carry both projections explicitly as null
+        # (round-18/19 reviews).
+        ok_field = record.get("ok")
         schema_issues: list[str] = []
+        if not isinstance(ok_field, bool):
+            schema_issues.append("ok is not a boolean")
+            succeeded = False
+        else:
+            succeeded = ok_field
         if "diag_records" not in record:
             schema_issues.append("missing diag_records")
         if succeeded:
-            if record.get("content_hash") is None:
+            if "content_hash" not in record or record["content_hash"] is None:
                 schema_issues.append("missing content_hash")
-            if record.get("value") is None:
+            if "value" not in record or record["value"] is None:
                 schema_issues.append("missing value")
         else:
-            if record.get("content_hash") is not None:
-                schema_issues.append("failed record carries content_hash")
-            if record.get("value") is not None:
-                schema_issues.append("failed record carries value")
+            if "content_hash" not in record or record["content_hash"] is not None:
+                schema_issues.append("failed record missing a null content_hash")
+            if "value" not in record or record["value"] is not None:
+                schema_issues.append("failed record missing a null value")
         schema_ok = not schema_issues
         records_ok = True
         if "diag_records" in record:
-            records_ok = diag_records(outcome) == record["diag_records"]
+            records_ok = json_equal(diag_records(outcome), record["diag_records"])
         ok_ok = (outcome.value is not None) == succeeded
         hash_ok = True
         if record.get("content_hash") is not None:
@@ -330,9 +402,9 @@ def run_mc(dump_path: Path) -> tuple[int, int, list[str]]:
             )
         value_ok = True
         if record.get("value") is not None:
-            value_ok = (
-                outcome.value is not None
-                and to_json_value(outcome.value, seeds=outcome.seeds) == record["value"]
+            value_ok = outcome.value is not None and json_equal(
+                to_json_value(outcome.value, seeds=outcome.seeds),
+                record["value"],
             )
         if (
             got_codes == want_codes

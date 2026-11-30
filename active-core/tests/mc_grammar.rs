@@ -403,6 +403,7 @@ fn dump_line(family: usize, case: usize, src: &str) -> serde_json::Value {
                 }))
                 .collect::<Vec<_>>());
             out["value"] = serde_json::Value::Null;
+            out["content_hash"] = serde_json::Value::Null;
             return out;
         }
     };
@@ -442,6 +443,7 @@ fn dump_line(family: usize, case: usize, src: &str) -> serde_json::Value {
                 "span": span_json(error.span()),
             }]);
             out["value"] = serde_json::Value::Null;
+            out["content_hash"] = serde_json::Value::Null;
         }
     }
     out

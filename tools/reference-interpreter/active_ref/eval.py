@@ -1632,7 +1632,7 @@ class Evaluator:
             raise EvalError(
                 "T001", "float overflow: the result is not representable", span
             )
-        return Value.quantity(canon.value, canon.unit)
+        return Value.quantity(0.0 if canon.value == 0.0 else canon.value, canon.unit)
 
     def _interpolate_value(self, value: Value) -> str:
         if value.kind in ("string",):

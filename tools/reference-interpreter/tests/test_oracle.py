@@ -1167,6 +1167,68 @@ class DifferentialSchemaTests(unittest.TestCase):
             passed, total, failures = diff.run_mc(dump)
         self.assertEqual((passed, total, failures), (1, 1, []))
 
+    def test_a_failed_mc_record_requires_explicit_nulls(self) -> None:
+        import diff
+
+        source = "out = [1,\n"
+        outcome = evaluate_source(source, "mc-0-1")
+        self.assertIsNone(outcome.value)
+        record = {
+            "family": 0,
+            "case": 1,
+            "source": source,
+            "ok": False,
+            "codes": [d.code for d in outcome.diagnostics],
+            "messages": [d.message for d in outcome.diagnostics],
+            "diag_records": diff.diag_records(outcome),
+            "content_hash": None,
+            "value": None,
+        }
+        for drop in (None, "content_hash", "value"):
+            candidate = dict(record)
+            if drop is not None:
+                del candidate[drop]
+            with tempfile.TemporaryDirectory() as tmp:
+                dump = Path(tmp) / "mc.jsonl"
+                dump.write_text(json.dumps(candidate) + "\n", encoding="utf-8")
+                passed, total, failures = diff.run_mc(dump)
+            expected = 1 if drop is None else 0
+            self.assertEqual(passed, expected, drop)
+            self.assertEqual(total, 1)
+            if drop is not None:
+                self.assertTrue(failures)
+
+    def test_json_equality_is_type_strict(self) -> None:
+        import diff
+
+        self.assertFalse(diff.json_equal(True, 1))
+        self.assertFalse(diff.json_equal(1, 1.0))
+        self.assertFalse(diff.json_equal({"a": True}, {"a": 1}))
+        self.assertFalse(diff.json_equal([1, 2], [1, 2.0]))
+        self.assertTrue(diff.json_equal(1, 1))
+        self.assertTrue(diff.json_equal({"a": [1]}, {"a": [1]}))
+
+    def test_leak_reports_never_disclose_the_seed(self) -> None:
+        import diff
+
+        failures = diff.scan_dump_messages(
+            "case", {"messages": ["prefix Q suffix"]}, {"Q"}
+        )
+        self.assertTrue(failures)
+        self.assertTrue(all("Q" not in failure for failure in failures))
+
+        from active_ref.diag import Diagnostic
+        from active_ref.eval import Outcome
+
+        outcome = Outcome(
+            None,
+            [Diagnostic("E001", "error", "problem", path="path-Q")],
+            {"Q"},
+        )
+        failures = diff.scan_leaks("case", outcome)
+        self.assertTrue(failures)
+        self.assertTrue(all("Q" not in failure for failure in failures))
+
 
 if __name__ == "__main__":
     unittest.main()

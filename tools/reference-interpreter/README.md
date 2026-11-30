@@ -15,13 +15,22 @@ not guessed.
 ## Status
 
 Implemented and green at L-P12: **90/90 corpus cases and 300/300 Monte
-Carlo documents, zero divergences** (the corpus reference is the committed
-`expected/`/`errors/` sidecars; MC uses the Rust sweep's deterministic
-dump). Two consecutive runs produce byte-identical reports. The corpus
-includes the L-P12 comprehension and `+` table-union vectors (0078-0090):
-the oracle expands comprehensions in a fixed point before its cycle check,
-with the same clause-spanned E050/E051 refusals, and merges two tables with
-the same E046 conflict record and left-value-wins rule. The package is written from the spec chapters listed in the
+Carlo documents, zero divergences** in the CI mode (`--corpus-dump` plus
+`--mc-dump`; MC uses the Rust sweep's deterministic dump). Two consecutive
+runs produce byte-identical reports. The corpus includes the L-P12
+comprehension and `+` table-union vectors (0078-0090): the oracle expands
+comprehensions in a fixed point before its cycle check, with the same
+clause-spanned E050/E051 refusals, and merges two tables with the same
+E046 conflict record and left-value-wins rule.
+
+The sidecar fallback (`--corpus-only`) is narrower by design: it cannot
+execute a manifest `path`/`budget` case (only the reference core test
+honours those, see the manifest pins for 0075-0077), so it reports those
+three as requiring `--corpus-dump` rather than certifying a whole-tree
+run as if it were the cone. Every other case is compared against its
+`expected`/`errors` sidecars, and a value-producing case without an
+`expected` sidecar fails closed. The package is written from the spec
+chapters listed in the
 design §3.1, never from `active-core/src` while a behaviour is being
 implemented.
 

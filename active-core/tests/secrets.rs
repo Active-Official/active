@@ -279,8 +279,9 @@ fn constraint_redaction_honors_the_profile_override() {
         .message
         .split("actual: ")
         .nth(1)
+        .and_then(|rest| rest.split(')').next())
         .unwrap_or_else(|| panic!("no actual value in {}", t006.message))
-        .trim_end_matches(')');
+        .trim();
     assert_eq!(
         actual, "***SECRET***",
         "override material leaked into T006: {}",

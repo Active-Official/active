@@ -10,6 +10,24 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P21: merge contracts and blame
+
+L-P09's merge already records, per path, which source won and which were
+overridden. L-P21 gives a rejected merged value a source: when validation
+fails at a path a profile or include wrote, the diagnostic names that
+source (`... (introduced by profile "prod" at config.active:12)`). The
+attribution uses the stable contract code (T002 and friends), never E046 —
+a value disagreement between equal-priority operands is not an overlay
+introducing a value — and never a budget or capability code. Plain include
+fills, which conflict with nothing, are attributed through the include's
+recorded source. `inspect`'s bounded `merge` record is the structured form
+of the same attribution.
+
+No priority level is added: the scale stays Default < Include < Local <
+Profile, and no merge bypasses the schema validation that follows it. A
+merge provenance map that hit its cap refuses to guess; an include-derived
+attribution stays available because it is recorded from the final tree.
+
 ### L-P12: array comprehensions and `+` table merge
 
 Arrays gain a comprehension body: `[ x * 2 for x in [1, 2, 3] ]` copies the

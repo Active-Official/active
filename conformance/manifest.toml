@@ -645,3 +645,12 @@ kind = "clean"
 id = "0090-comprehension-element-type-error"
 file = "cases/0090-comprehension-element-type-error.active"
 kind = "refused"
+
+# L-P21: a profile introduces a value the schema rejects. The diagnostic is
+# the stable T002 (a contract failure is not E046) and its message names the
+# introducing profile (blame); `inspect --path port` carries the same winner
+# in its structured `merge` record.
+[[cases]]
+id = "0091-profile-contract-blame"
+file = "cases/0091-profile-contract-blame.active"
+kind = "refused"

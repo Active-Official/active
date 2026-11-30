@@ -50,6 +50,11 @@ pub struct Module {
     /// inline pin, lockfile path/content, or unpinned. Recorded in the
     /// audit receipt; empty when the document has no includes.
     pub include_resolutions: Vec<(IncludePin, IncludeResolutionKind)>,
+    /// Include-contributed document paths and their source identity
+    /// (L-P21 blame). A plain include fill has no merge conflict, so it
+    /// has no `MergeProvenance` record; this map lets a contract failure
+    /// at such a path still name the include.
+    pub include_sources: std::collections::BTreeMap<String, crate::unify::MergeSource>,
     /// Named profiles in source order (spec §2.8, C-027). Never exported
     /// directly; the selected one merges into the root value at
     /// evaluation.
@@ -724,6 +729,7 @@ impl Module {
             includes: Vec::new(),
             include_pins: Vec::new(),
             include_resolutions: Vec::new(),
+            include_sources: std::collections::BTreeMap::new(),
             profiles: IndexMap::new(),
             patches: Vec::new(),
             schema: None,

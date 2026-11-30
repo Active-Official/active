@@ -369,6 +369,15 @@ errors fail the run (strictness catches rot in inactive environments).
 Selection reads the BASE `active_profile` only; a profile that sets
 `active_profile` itself does not reselect.
 
+A merge consults no new priority level: the scale is exactly Default <
+Include < Local < Profile, and no value can bypass the schema validation
+that follows the merge. When validation rejects a value at a path whose
+merge provenance names an include or profile winner, the diagnostic names
+that source (`... (introduced by profile "prod" at config.active:12)`);
+`inspect` exposes the same attribution as the structured `merge` record.
+The value-disagreement code E046 is never annotated: it reports that two
+equal-priority operands disagree, not a value an overlay introduced.
+
 ---
 
 ## Chapter 4 — The unit system

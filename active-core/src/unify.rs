@@ -49,6 +49,13 @@ pub fn finish_recording(owned: bool) -> Option<MergeProvenance> {
     }
 }
 
+/// A copy of the active recorder's map, if one is running. Callers that
+/// only need to read (merge blame, L-P21) use this instead of taking the
+/// recorder away from an outer owner such as `inspect`.
+pub(crate) fn snapshot_recording() -> Option<MergeProvenance> {
+    RECORDER.with(|slot| slot.borrow().clone())
+}
+
 /// Absorb one merge's records into the active evaluation recorder. The
 /// recorder's own caps apply; a missing recorder is a no-op. The source
 /// map is borrowed, so a large map is not cloned per merge.
@@ -237,6 +244,14 @@ impl MergeProvenance {
             bytes: 0,
             truncated: false,
         }
+    }
+
+    /// Insert one record (tests and the blame unit). Production merges
+    /// fill the map through [`Self::record`]; this is the same shape with
+    /// a caller-chosen winner and no loser.
+    #[doc(hidden)]
+    pub fn record_for_test(&mut self, path: &str, winner: MergeSource) {
+        self.record(path, &winner, None);
     }
 
     /// Look up one path. When [`Self::truncated`] is true, `None` means

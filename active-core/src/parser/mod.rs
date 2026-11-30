@@ -825,6 +825,7 @@ fn parse_recovering_impl(
     };
     parser.module.mixed_syntax = parser.brace_tables > 0 && parser.indent_tables > 0;
     parser.build_graph();
+    parser.record_include_sources();
     // Shared diagnostic budget: make any truncation visible in the
     // retained set (LANG-A-001/A-901), after every channel has merged.
     parser.finalize_diagnostics();
@@ -1614,6 +1615,33 @@ impl Parser {
                 }
             }
         }
+    }
+
+    /// L-P21: remember which exported document paths an include
+    /// contributed, with that include's source identity, so a contract
+    /// failure at a plain include fill (not a conflict) can name it.
+    fn record_include_sources(&mut self) {
+        let main = self.module.source_name.clone();
+        if self.module.node_files.values().all(|file| file == &main) {
+            return;
+        }
+        let bindings: std::collections::HashSet<NodeId> =
+            self.module.bindings.values().copied().collect();
+        let mut sources = std::collections::BTreeMap::new();
+        for (id, path) in self.module.value_paths() {
+            if bindings.contains(&id) {
+                continue;
+            }
+            let from_include = self
+                .module
+                .node_files
+                .get(&id)
+                .is_some_and(|file| file != &main);
+            if from_include {
+                sources.insert(path, self.merge_source(id));
+            }
+        }
+        self.module.include_sources = sources;
     }
 
     /// Source identity for an included value. The document spelling from

@@ -35,7 +35,10 @@ Path reports carry kind, redacted value, taint, size, content-addressed
 identity (`blake3:…`, size, media type), schema constraints, and
 dependency provenance. Version 2 adds `layer` and a bounded, redacted
 `merge` record (winning source and losing source identities; no values;
-truncation reported). Taint is structural and value-aware: a plain
+truncation reported). The diagnostic side of the same attribution: a
+validation failure at a path an include or profile wrote names that
+source in its message (L-P21), and a plain include fill — which has no
+merge conflict — is attributed through the include's recorded source. Taint is structural and value-aware: a plain
 value used as a `secret(...)` locator (a `let`, table field, or `env`
 lookup), any interpolation or container built from it, a copy of a
 runtime secret, and a blob payload embedding one all report

@@ -6,6 +6,7 @@ pub mod ast;
 pub mod authority;
 pub mod blob;
 pub mod cache;
+pub mod contracts;
 pub mod convert;
 pub mod debug;
 pub mod desugar;

@@ -14,7 +14,7 @@ not guessed.
 
 ## Status
 
-Implemented and green at L-P12: **90/90 corpus cases and 300/300 Monte
+Implemented and green at L-P12: **91/91 corpus cases and 300/300 Monte
 Carlo documents, zero divergences** in the CI mode (`--corpus-dump` plus
 `--mc-dump`; MC uses the Rust sweep's deterministic dump). Two consecutive
 runs produce byte-identical reports. The corpus includes the L-P12

@@ -59,6 +59,27 @@ impl Drop for EnvPinGuard {
         clear_env_pins();
     }
 }
+
+/// Ends the merge recorder this walk started (L-P21 blame). A recorder an
+/// outer surface owns (inspect) is left untouched.
+struct MergeBlameGuard(bool);
+
+impl Drop for MergeBlameGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = crate::unify::finish_recording(true);
+        }
+    }
+}
+
+/// True when a document has any merge source whose winner could be blamed:
+/// a profile, an include, a patch, or a deferred merge candidate.
+fn has_merge_sources(module: &Module) -> bool {
+    !module.profiles.is_empty()
+        || !module.includes.is_empty()
+        || !module.patches.is_empty()
+        || !module.merge_pending.is_empty()
+}
 use crate::parser::{validate_patch_path, PathSeg};
 use crate::secret::{SecretProfile, SecretRedactor};
 use crate::types::Unit;
@@ -3522,6 +3543,12 @@ impl Engine {
         // never clones (the pass scans once and returns early).
         let expanded = crate::desugar::expand_if_needed(module, &budget, deadline)?;
         let module: &Module = expanded.as_ref();
+        // L-P21: record merge provenance while this evaluation runs, so a
+        // contract failure at an overlay-written path can name the source.
+        // An outer recorder (inspect) keeps ownership; this guard only
+        // ends a recorder the walk started, on every exit path.
+        let blame_owner = has_merge_sources(module) && crate::unify::begin_recording();
+        let _blame_guard = MergeBlameGuard(blame_owner);
         // G16 (spec/specification.md §3.4): a cycle is detected FIRST,
         // before any value is produced and before the static shape
         // budgets. The spec is normative; the pre-G16 order ran budgets
@@ -5055,6 +5082,14 @@ impl Engine {
                     module,
                     None,
                 ));
+            }
+        }
+        // L-P21: a contract failure at a path an include or profile wrote
+        // names that source in the diagnostic. E046 (value disagreement)
+        // and the capability/budget families are never annotated.
+        if !diagnostics.is_empty() {
+            if let Some(provenance) = crate::unify::snapshot_recording() {
+                crate::contracts::annotate(&mut diagnostics, &provenance, &module.include_sources);
             }
         }
         // Diagnostics can quote schema prose (a media type, format, or

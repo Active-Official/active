@@ -1,0 +1,4 @@
+schema = { port = Int }
+profile "prod" { port = "nope" }
+active_profile = "prod"
+port = 8080

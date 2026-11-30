@@ -145,6 +145,15 @@ fn stabilize(module: &Module, style: Style) -> (String, Option<FormatError>) {
 /// stabilized text so a caller that only prints still has an answer.
 /// Anything that writes a file must call [`try_format`].
 pub fn format(module: &Module, style: Style) -> String {
+    // W015 means the parser *dropped or ignored* tokens to recover; the
+    // tree cannot represent them, and the formatter may reorder keys, so
+    // canonicalizing such a document can change its evaluated value
+    // (LANG-I-003, libFuzzer found the case). Preserve the authored
+    // bytes. Other healing (duplicate keys, name repairs) keeps a
+    // faithful tree and formats normally.
+    if module.healing.iter().any(|d| d.code == "W015") && !module.source_text.is_empty() {
+        return module.source_text.clone();
+    }
     stabilize(module, style).0
 }
 

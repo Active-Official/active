@@ -780,6 +780,7 @@ fn parse_recovering_impl(
         merge_scopes: Vec::new(),
     };
     parser.module.source_sha256 = crate::provenance::sha256_hex(source.as_bytes());
+    parser.module.source_text = source.to_string();
     // L-P12: the desugar pass charges emitted nodes against the parse-phase
     // arena cap, so it needs the resolved value here (0 = uncapped).
     parser.module.parse_node_cap = parse_node_cap;

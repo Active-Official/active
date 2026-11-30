@@ -24,6 +24,11 @@ pub struct Module {
     pub source_name: String,
     /// SHA-256 of the main source bytes (L-P29 cache identity).
     pub source_sha256: String,
+    /// The authored source text. The formatter returns it verbatim for a
+    /// healed parse, whose recovery artifacts can depend on statement
+    /// order (LANG-I-003).
+    #[doc(hidden)]
+    pub source_text: String,
     /// Source spans for nodes, recorded by the parser so evaluation-time
     /// diagnostics can point at real positions.
     pub node_spans: HashMap<NodeId, Span>,
@@ -721,6 +726,7 @@ impl Module {
             diagnostics: Vec::new(),
             source_name: source_name.into(),
             source_sha256: String::new(),
+            source_text: String::new(),
             node_spans: HashMap::new(),
             node_files: HashMap::new(),
             healing: Vec::new(),

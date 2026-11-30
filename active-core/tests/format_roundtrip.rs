@@ -710,3 +710,33 @@ fn closed_tables_render_and_round_trip() {
         );
     }
 }
+
+#[test]
+fn a_healed_document_is_preserved_verbatim() {
+    // libFuzzer crash (round-21): a healed parse produced a dangling
+    // identifier and a dropped value; the formatter reordered keys, which
+    // changed how the identifier resolved and broke LANG-I-003. A healed
+    // document is now preserved byte-for-byte, so the round trip is the
+    // identity.
+    let src = "# Canonical indent-style corpus for the `ACTIVE fmt --check` CI gate.\n\
+               # Regene\u{FFFD}\u{FFFD}te with: active fmt --style indent --write tests/fmt/indent/*.active\n\
+               app:\n  name = \"svc\"\n  por=t = 8080\n  limits:\n    cpu = \"1\"\n\n\
+               database:\n   = 2Cel\n\nt: 1host = \"db\"\n";
+    let module = parse(src, "healed").expect("the fixture heals into a module");
+    assert!(
+        module.healing.iter().any(|d| d.code == "W015"),
+        "the fixture must carry W015 ignored-token repairs"
+    );
+    let formatted = format(&module, Style::Indent);
+    assert_eq!(formatted, src, "a healed document must be preserved");
+
+    // The formatted text evaluates to the same value as the original.
+    let engine = Engine::hermetic();
+    let (before, _) = engine.evaluate(&module).expect("evaluates");
+    let reparsed = parse(&formatted, "healed").expect("re-parses");
+    let (after, _) = engine.evaluate(&reparsed).expect("evaluates");
+    assert_eq!(
+        active_core::convert::value_to_json(&before),
+        active_core::convert::value_to_json(&after)
+    );
+}

@@ -480,3 +480,60 @@ fn tainted_blob_payload_never_serializes() {
     let serde = serde_json::to_string(&sealed).expect("serialize");
     assert!(!serde.contains("payload_b64"), "{serde}");
 }
+
+#[test]
+fn a_short_material_fallback_value_taints_a_blob_like_eager_env() {
+    // The payload taint check accepts a material env value at any length
+    // (spec/blob.md §3), so a one-byte secret embedded in a payload taints
+    // it. A lazy host fallback supplies the same value; the check must read
+    // the pinned value, not only the eager snapshot (round-13 review).
+    let src = "token = secret(env.PW)\nb = blob(\"plain\", \"prefixQsuffix\")\n";
+    let eager = Engine::hermetic().with_env(std::collections::HashMap::from([(
+        "PW".to_string(),
+        "Q".to_string(),
+    )]));
+    let lazy = Engine::hermetic().with_env_fallback(std::sync::Arc::new(|name: &str| {
+        (name == "PW").then(|| "Q".to_string())
+    }));
+    let tainted_blob = |engine: Engine| {
+        let module = parse(src, "blob-fallback").expect("must parse");
+        let (value, diags) = engine.evaluate(&module).expect("must evaluate");
+        assert!(diags.is_empty(), "{diags:?}");
+        match value {
+            Value::Table(map) => match map.get("b") {
+                Some(Value::Blob { tainted, .. }) => *tainted,
+                other => panic!("blob expected: {other:?}"),
+            },
+            other => panic!("table expected: {other:?}"),
+        }
+    };
+    assert!(tainted_blob(eager), "an eager short secret must taint");
+    assert!(
+        tainted_blob(lazy),
+        "a pinned fallback short secret must taint the same payload"
+    );
+}
+
+#[test]
+fn an_unrelated_fallback_value_does_not_taint_a_blob() {
+    // Negative control for the short-value rule: the payload is tainted
+    // only by a material value, not by every fallback answer.
+    let src = "token = secret(env.PW)\nb = blob(\"plain\", \"prefixQsuffix\")\n";
+    let module = parse(src, "blob-fallback").expect("must parse");
+    let (value, diags) = Engine::hermetic()
+        .with_env_fallback(std::sync::Arc::new(|name: &str| {
+            (name == "PW").then(|| "otherwise".to_string())
+        }))
+        .evaluate(&module)
+        .expect("must evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    match &value {
+        Value::Table(map) => match map.get("b") {
+            Some(Value::Blob { tainted, .. }) => {
+                assert!(!tainted, "an unrelated value must not taint")
+            }
+            other => panic!("blob expected: {other:?}"),
+        },
+        other => panic!("table expected: {other:?}"),
+    }
+}

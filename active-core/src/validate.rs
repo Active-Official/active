@@ -30,6 +30,9 @@ pub(crate) struct AnnotationRuntime<'a> {
     pub max_value_size: u64,
     /// Per-node static DP bounds (the seed already counted them).
     pub dp_bounds: &'a [u64],
+    /// The walk's combined env view: the engine snapshot plus any value it
+    /// pinned from a lazy fallback for a material name.
+    pub env: &'a HashMap<String, String>,
 }
 
 impl Engine {
@@ -118,7 +121,12 @@ impl Engine {
                 );
             }
         }
-        if !validator.diagnostics.is_empty() && !self.resilient {
+        // L-P12 review: one terminal refusal owns strict mode. Every phase
+        // appends its Error diagnostics to the shared vector (the walk's
+        // E046 among them) and the evaluator refuses once, after the whole
+        // set is redacted; an early phase-local refusal would drop the
+        // diagnostics earlier phases collected.
+        if !validator.diagnostics.is_empty() {
             // An expired deadline takes precedence over collected
             // violations: the budget error must not be masked by
             // validation output produced past the limit.
@@ -132,39 +140,6 @@ impl Engine {
                     ));
                 }
             }
-            let mut diagnostics = validator.diagnostics;
-            // Diagnostics can quote schema prose (media type, format,
-            // requires target); redact before the error reaches CLI,
-            // LSP, or repair. Host values need the engine context plus
-            // the evaluated node values.
-            let profile = crate::secret::SecretProfile::with_context(
-                module,
-                self.profile_override.as_deref(),
-                Some(&self.env),
-                None,
-            );
-            let runtime = runtime_secret_redactor(values, &profile);
-            for diagnostic in &mut diagnostics {
-                if let Some(path) = &diagnostic.path {
-                    let redacted = profile.redact_path(path);
-                    diagnostic.path = Some(
-                        runtime
-                            .redact_every_occurrence(&redacted)
-                            .unwrap_or(redacted),
-                    );
-                }
-                if let Some(repair) = &mut diagnostic.repair {
-                    profile.redact_repair(repair);
-                    runtime.redact_repair(repair);
-                }
-                if let Some(message) = profile.redact_authored_text(&diagnostic.message) {
-                    diagnostic.message = message;
-                }
-                if let Some(message) = runtime.redact_every_occurrence(&diagnostic.message) {
-                    diagnostic.message = message;
-                }
-            }
-            return Err(EvalError::ValidationFailed { diagnostics });
         }
         diagnostics.extend(validator.diagnostics);
         Ok(())
@@ -194,6 +169,7 @@ impl Engine {
             account,
             max_value_size,
             dp_bounds,
+            env,
         } = runtime;
         let mut items: Vec<(NodeId, &crate::ir::Annotation)> = module
             .annotations
@@ -228,9 +204,8 @@ impl Engine {
             AnnotationKind::Constraint { expr, .. } => subtree_has_add(module, *expr),
             _ => false,
         });
-        let merge_profile: Option<crate::secret::SecretProfile> = needs_merge.then(|| {
-            post_transform_profile(module, self.profile_override.as_deref(), &self.env, values)
-        });
+        let merge_profile: Option<crate::secret::SecretProfile> = needs_merge
+            .then(|| post_transform_profile(module, self.profile_override.as_deref(), env, values));
         let merge_paths: Option<HashMap<NodeId, String>> =
             needs_merge.then(|| module.value_paths());
         let resolved_budget = self.budget.resolve();
@@ -363,7 +338,10 @@ impl Engine {
                 }
             }
         }
-        if !local.is_empty() && !self.resilient {
+        // A terminal deadline sample; the evaluator performs the single
+        // strict refusal after every phase has appended its diagnostics
+        // (L-P12 review).
+        if !local.is_empty() {
             if let Some(end) = deadline {
                 if std::time::Instant::now() >= end {
                     return Err(EvalError::budget_exceeded(
@@ -374,7 +352,6 @@ impl Engine {
                     ));
                 }
             }
-            return Err(EvalError::ValidationFailed { diagnostics: local });
         }
         diagnostics.extend(local);
         Ok(())
@@ -399,6 +376,7 @@ impl Engine {
         wall_limit: u64,
         demand: &Closure,
         account: &mut Accountant,
+        env: &HashMap<String, String>,
     ) -> Result<(), EvalError> {
         const MAX_CHECK_DIAGNOSTICS: usize = 1024;
         let Some(schema_id) = module.schema else {
@@ -411,8 +389,7 @@ impl Engine {
             return Ok(());
         }
         let paths = module.value_paths();
-        let profile =
-            post_transform_profile(module, self.profile_override.as_deref(), &self.env, values);
+        let profile = post_transform_profile(module, self.profile_override.as_deref(), env, values);
         let redactor = runtime_secret_redactor(values, &profile);
         let mut local: Vec<Diagnostic> = Vec::new();
         let mut visited = 0u64;
@@ -441,7 +418,7 @@ impl Engine {
                 module,
                 &paths,
                 result,
-                &self.env,
+                env,
                 self.env_fallback.as_ref(),
                 &profile,
                 &redactor,
@@ -496,9 +473,7 @@ impl Engine {
                 file: module.node_files.get(&rule.expr).cloned(),
             });
         }
-        if !local.is_empty() && !self.resilient {
-            return Err(EvalError::ValidationFailed { diagnostics: local });
-        }
+        // Strict refusal is the evaluator's terminal gate (L-P12 review).
         diagnostics.extend(local);
         Ok(())
     }

@@ -334,6 +334,24 @@ impl SecretRedactor {
         Self::default()
     }
 
+    /// Order-independent digest of the value set, for cache keys.
+    ///
+    /// An incremental memo must treat a change to the material text set as
+    /// a configuration change (a merge or a blob taint consults it), but
+    /// the values themselves are secret. The digest lives in memory only
+    /// (memo keys are never persisted) and reveals nothing usable.
+    pub fn digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let values = self.values.borrow();
+        let mut sorted: Vec<&String> = values.iter().collect();
+        sorted.sort_unstable();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for value in sorted {
+            value.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub fn insert(&mut self, text: impl Into<String>) {
         let text = text.into();
         // Empty strings would match every position; they are not

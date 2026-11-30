@@ -860,6 +860,39 @@ fn a_changed_lazy_material_value_invalidates_the_memo() {
 }
 
 #[test]
+fn a_distant_secret_edit_invalidates_a_redacted_merge() {
+    // Merge redaction absorbs material text from anywhere in the document.
+    // Editing only the secret changes no operand fingerprint, so the memo
+    // must key on the material text set, not only env values (round-13
+    // review).
+    let src = "let pw = \"hunter2\"\nlet k = secret(pw)\n\
+               let a = { x = \"hunter2\" }\nlet b = { x = \"hunter2\" }\nout = a + b\n";
+    let edited = src.replace("let pw = \"hunter2\"", "let pw = \"other\"");
+    let module = parse(src, "inc").expect("parses");
+    let edited_module = parse(&edited, "inc").expect("parses");
+    let engine = Engine::hermetic();
+    let mut memo = IncrementalMemo::default();
+    let (_, warm) = engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("warm");
+    assert!(
+        warm.iter().any(|d| d.code == "E046"),
+        "the copies are material under the first secret: {warm:?}"
+    );
+    let (value, diags) = engine
+        .evaluate_incremental(&edited_module, &mut memo)
+        .expect("incremental after the distant edit");
+    let (cold_value, cold_diags) = engine.evaluate(&edited_module).expect("cold");
+    assert_eq!(
+        json(&value),
+        json(&cold_value),
+        "a warm hit must match a cold run after a distant secret edit"
+    );
+    assert_eq!(diags.len(), cold_diags.len(), "{diags:?}");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
 fn a_blob_salt_change_clears_the_memo() {
     // A tainted blob's identity is salted by the host override or a
     // document digest. Neither enters a node fingerprint, so the memo

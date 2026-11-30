@@ -701,7 +701,14 @@ fn same_path_diagnostics_order_deterministically() {
         Err(diags) => panic!("parse failed: {diags:?}"),
     };
     let (first, second) = (run(), run());
-    assert_eq!(first.len(), 2, "{first:?}");
+    // One terminal refusal carries the whole collected set (the duplicate
+    // key's W011 and both T006s); the same-path records stay ordered.
+    let constraints: Vec<_> = first
+        .iter()
+        .filter(|(code, _, _)| code == "T006")
+        .cloned()
+        .collect();
+    assert_eq!(constraints.len(), 2, "{first:?}");
     assert_eq!(first, second);
 }
 

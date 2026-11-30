@@ -82,6 +82,27 @@ fn a_direct_table_merge_conflict_fails_strict() {
 }
 
 #[test]
+fn a_strict_refusal_keeps_the_walk_diagnostics() {
+    // Strict is one terminal refusal: a merge conflict collected by the
+    // walk survives a later schema failure instead of being dropped by a
+    // phase-local early return (round-13 review).
+    let src = "a = { x = 1 }\nb = { x = 2 }\nout = a + b\n\
+               schema = { closed = false, n = Int }\nn = \"bad\"\n";
+    let module = parse(src, "strict-compose").expect("parse");
+    let err = Engine::strict()
+        .evaluate(&module)
+        .expect_err("strict must refuse");
+    match err {
+        EvalError::ValidationFailed { diagnostics } => {
+            let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+            assert!(codes.contains(&"E046"), "walk conflict dropped: {codes:?}");
+            assert!(codes.contains(&"T002"), "schema error missing: {codes:?}");
+        }
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_zeroed_budget_does_not_disable_limits() {
     // LANG-C-015: zero means "shipped default", so a zeroed struct cannot
     // silently lift a ceiling; disabling one takes the explicit sentinel.

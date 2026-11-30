@@ -2481,11 +2481,11 @@ fn fingerprint_one(
     Some(hasher.finish())
 }
 
-/// Digest of the material env values a redacting path absorbs (L-P12
-/// review). The engine snapshot and the per-walk fallback snapshot together
-/// are the complete text context a merge or a blob taint consults, so a
-/// change in either must invalidate memoized results even though no node
-/// fingerprint covers it.
+/// Digest of the material inputs a redacting path absorbs (L-P12 reviews).
+/// The engine snapshot and the per-walk fallback snapshot are the values;
+/// the profile's two text sets are the authored and runtime secret text.
+/// A merge or a blob taint consults all of them, so any change must
+/// invalidate memoized results even though no node fingerprint covers it.
 fn material_env_digest(
     profile: &SecretProfile,
     env: &HashMap<String, String>,
@@ -2495,6 +2495,10 @@ fn material_env_digest(
     let mut names: Vec<&String> = profile.material_envs().iter().collect();
     names.sort_unstable();
     let mut hasher = FpHasher::new(0);
+    // The authored and runtime text sets: a distant secret edit changes
+    // them without touching any operand's structural fingerprint.
+    profile.literals().digest().hash(&mut hasher);
+    profile.exact_literals().digest().hash(&mut hasher);
     for name in names {
         name.hash(&mut hasher);
         env.get(name).hash(&mut hasher);
@@ -3515,6 +3519,21 @@ impl Engine {
                 memo.env_digest = digest;
             }
         }
+        // Every redaction and report site below consults a material env value
+        // by name. A lazy fallback value is just as material as a snapshot
+        // one (round-13 review), so give those sites one combined view; with
+        // no pinned values this is the engine snapshot itself.
+        let report_env_storage: Option<HashMap<String, String>> = (!material_fallback.is_empty())
+            .then(|| {
+                let mut merged = self.env.clone();
+                for (name, value) in &material_fallback {
+                    if let Some(value) = value {
+                        merged.insert(name.clone(), value.clone());
+                    }
+                }
+                merged
+            });
+        let env_view: &HashMap<String, String> = report_env_storage.as_ref().unwrap_or(&self.env);
         // Reference-aware materialization bounds (size and depth): the
         // billion-laughs killer. Runs on the topological order so every
         // bound is final when read; saturating arithmetic keeps it
@@ -4062,13 +4081,18 @@ impl Engine {
                     // identity-only export would otherwise publish an
                     // untainted media type/hash slot for secret bytes.
                     // Authored literals come from the analyzed profile;
-                    // env values from the engine's closed snapshot.
+                    // env values, including a pinned lazy fallback value,
+                    // from the combined view (round-13 review).
                     if !tainted {
                         if let Some(profile) = secret_profile.as_ref() {
                             let text = String::from_utf8_lossy(&bytes);
                             let authored = profile.redact_text(&text).is_some();
+                            // Any-length substring rule (spec/blob.md §3):
+                            // a short material value must taint. `env_view`
+                            // carries a pinned fallback value too, so eager
+                            // and lazy hosts agree (round-13 review).
                             let from_env = profile.material_envs().iter().any(|name| {
-                                self.env
+                                env_view
                                     .get(name)
                                     .is_some_and(|value| !value.is_empty() && text.contains(value))
                             });
@@ -4377,7 +4401,7 @@ impl Engine {
                                 deadline,
                                 &budget,
                                 secret_profile.as_ref(),
-                                &self.env,
+                                env_view,
                                 &mut merge_reported,
                                 cone,
                             )?;
@@ -4475,7 +4499,7 @@ impl Engine {
                             Some(Node::Table { fields }) => report_node_size(
                                 material,
                                 if module.merge_pending.contains_key(&node_id) {
-                                    measure_report_value(&value, profile, &self.env)
+                                    measure_report_value(&value, profile, env_view)
                                 } else {
                                     1u64.saturating_add(
                                         fields
@@ -4496,7 +4520,7 @@ impl Engine {
                             ),
                             _ => report_node_size(
                                 material || shape_material,
-                                measure_report_value(&value, profile, &self.env),
+                                measure_report_value(&value, profile, env_view),
                             ),
                         };
                         reported_sizes[node_id.0 as usize] = reported;
@@ -4702,7 +4726,7 @@ impl Engine {
             cone,
             budget,
             profile: secret_profile.as_ref(),
-            env: &self.env,
+            env: env_view,
         };
         let result = self.apply_profile(
             module,
@@ -4749,7 +4773,7 @@ impl Engine {
                     wall_limit: budget.max_wall_ms,
                     account: &mut account,
                     material: secret_profile.as_ref(),
-                    env: &self.env,
+                    env: env_view,
                 },
                 demand,
             )?;
@@ -4764,6 +4788,7 @@ impl Engine {
                     account: &mut account,
                     max_value_size: budget.max_value_size,
                     dp_bounds: &dp_bounds,
+                    env: env_view,
                 },
             )?;
             // L-P19: root-schema cross-field checks run after annotations,
@@ -4777,6 +4802,7 @@ impl Engine {
                 budget.max_wall_ms,
                 demand,
                 &mut account,
+                env_view,
             )?;
         }
         // LANG-F-004: the envelope's `tainted` is a sender assertion about
@@ -4807,7 +4833,7 @@ impl Engine {
                 SecretProfile::with_context(
                     module,
                     self.profile_override.as_deref(),
-                    Some(&self.env),
+                    Some(env_view),
                     seeds.as_deref(),
                 )
             });
@@ -4833,7 +4859,7 @@ impl Engine {
                             SecretProfile::with_context(
                                 module,
                                 self.profile_override.as_deref(),
-                                Some(&self.env),
+                                Some(env_view),
                                 seeds.as_deref(),
                             )
                         });
@@ -4932,7 +4958,7 @@ impl Engine {
                 None => SecretProfile::with_context(
                     module,
                     self.profile_override.as_deref(),
-                    Some(&self.env),
+                    Some(env_view),
                     seeds.as_deref(),
                 ),
             };

@@ -269,10 +269,15 @@ fn schema_bugs_report_once_across_array_elements() {
 fn nested_arrays_attribute_to_their_own_level() {
     let src = "schema = {\n  m = Array<Array<Int>>,\n}\nm = [\n  [1, 2],\n  [3, \"x\"],\n]\n";
     let diags = eval_inline_strict(src).expect_err("nested violation");
-    assert_eq!(diags.len(), 1, "{diags:?}");
-    assert_eq!(diags[0].path.as_deref(), Some("m[1][1]"));
+    // One terminal refusal carries everything collected (a healing note
+    // included); the schema violation keeps its own level.
+    let violation = diags
+        .iter()
+        .find(|d| d.code == "T002")
+        .unwrap_or_else(|| panic!("schema error expected: {diags:?}"));
+    assert_eq!(violation.path.as_deref(), Some("m[1][1]"));
     // The span sits on the inner array's line, not the outer's.
-    let span = diags[0].span.as_ref().expect("span");
+    let span = violation.span.as_ref().expect("span");
     assert_eq!(span.line, 6, "{span:?}");
 }
 

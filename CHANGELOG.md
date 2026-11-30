@@ -43,11 +43,14 @@ including reversed merge operands and an element-span diagnostic.
 
 Strict evaluation refuses a document with a merge conflict
 (`ValidationFailed`, the strict constructor's documented contract);
-resilient evaluation keeps the left value and reports E046. Table-merge
-redaction absorbs every material env value, including one a lazy host
-fallback supplies (pinned once per evaluation and reused for the read), and
-a memo entry is invalidated when that material snapshot changes, so a warm
-incremental run answers exactly like a cold one. The Python reference
+resilient evaluation keeps the left value and reports E046. The refusal is
+one terminal gate: every phase appends to the shared diagnostic set and the
+run then refuses once, so a conflict collected early survives a later
+schema, annotation, or check failure. Table-merge redaction absorbs every
+material env value, including one a lazy host fallback supplies (pinned once
+per evaluation and reused for the read), and a memo entry is invalidated
+when that material snapshot changes, so a warm incremental run answers
+exactly like a cold one. The Python reference
 interpreter (L-P37) implements both forms — comprehension expansion with
 clause-spanned E050/E051 and the table union with E046 — so the
 differential keeps 90/90 corpus and 300/300 Monte Carlo agreement.

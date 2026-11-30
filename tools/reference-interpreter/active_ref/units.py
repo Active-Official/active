@@ -150,7 +150,7 @@ UNIT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
 @dataclass(frozen=True)
 class Canonical:
     kind: str  # duration | int | quantity
-    value: float
+    value: float | int
     unit: Unit | None = None
 
     def as_int(self) -> int:
@@ -193,20 +193,31 @@ def canonical_unit(unit: Unit) -> Unit:
 
 
 def _round_half_away(value: float) -> int:
-    """Rust's `f64::round`: halfway cases go away from zero (round(0.5) is 1)."""
-    if value >= 0:
-        return math.floor(value + 0.5)
-    return math.ceil(value - 0.5)
+    """Rust's `f64::round`: halfway cases go away from zero (round(0.5) is 1).
+
+    The fractional comparison is done without adding 0.5, which is not
+    exact: the largest float below 0.5 would otherwise round up.
+    """
+    if not math.isfinite(value):
+        return 0
+    floor = math.floor(value)
+    fraction = value - floor
+    if fraction > 0.5:
+        return floor + 1
+    if fraction < 0.5:
+        return floor
+    return floor + 1 if value >= 0 else floor
 
 
 def canonicalize(amount: float, unit: Unit) -> Canonical:
     """Canonical form of a non-negative literal amount in `unit`."""
     if unit.kind == "duration":
         ms = _round_half_away(amount * unit.factor)
-        return Canonical("duration", float(_clamp_u64(ms)))
+        return Canonical("duration", _clamp_u64(ms))
     if unit.kind == "bytes":
-        n = _round_half_away(amount * unit.factor)
-        return Canonical("int", float(_clamp_u64(n)))
+        # Rust normalizes to u64 (zero floor) and the value becomes an i64.
+        n = max(0, _round_half_away(amount * unit.factor))
+        return Canonical("int", _clamp_i64(n))
     if unit.special == "percent":
         return Canonical("quantity", amount * unit.factor, canonical_unit(unit))
     if unit.suffix == "Cel":

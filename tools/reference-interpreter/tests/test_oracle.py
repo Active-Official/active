@@ -1004,6 +1004,14 @@ class ComprehensionAndMergeTests(unittest.TestCase):
         )
         self.assertEqual(records(folded), [("E046", "x")])
 
+    def test_extreme_quantity_rendering_matches_rust(self) -> None:
+        # The largest bytes value saturates to i64::MAX, and the largest
+        # float below 0.5 rounds down (round-16 review).
+        huge = evaluate_source('out = "${20000000TiB}"\n', "huge")
+        self.assertEqual(to_json_value(huge.value), {"out": "9223372036854775807"})
+        below = evaluate_source('out = "${0.49999999999999994ms}"\n', "below")
+        self.assertEqual(to_json_value(below.value), {"out": "0ms"})
+
 
 if __name__ == "__main__":
     unittest.main()

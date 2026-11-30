@@ -1976,8 +1976,10 @@ def _static_value(
             return None
         return _canonical_value(canon)
     if node.kind == "env":
+        # An absent name is unknown, not null: a default or a host
+        # fallback may supply it (round-16 review).
         raw = env.get((node.name or "").upper())
-        return Value.string(raw) if raw is not None else Value.null()
+        return Value.string(raw) if raw is not None else None
     if node.kind == "unary":
         inner = _static_value(module, node.children[0], seen, env)
         if inner is None:

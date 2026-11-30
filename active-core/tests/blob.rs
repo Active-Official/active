@@ -546,6 +546,27 @@ fn an_environment_comparison_secret_taints_a_blob() {
 }
 
 #[test]
+fn an_unset_env_default_taints_a_blob_under_every_api() {
+    // The authored default is the real value when the host has no
+    // fallback, so the computed secret text taints the blob; the eager and
+    // seed-collecting entry points must agree (round-18 review).
+    let src = "b = blob(\"bbb\", \"true\")\nfallback = \"x\"\n\
+               token = secret(\"${(env.ACTIVE_REVIEW_UNSET ?: fallback) == fallback}\")\n";
+    let module = parse(src, "blob").expect("must parse");
+    let (eager, _) = Engine::hermetic().evaluate(&module).expect("evaluate");
+    let (seeded, _, _) = Engine::hermetic()
+        .evaluate_with_seeds(&module)
+        .expect("evaluate_with_seeds");
+    let eager_json = active_core::convert::value_to_pretty_json(&eager);
+    assert_eq!(
+        eager_json,
+        active_core::convert::value_to_pretty_json(&seeded),
+        "the two entry points must agree"
+    );
+    assert!(eager_json.contains("\"tainted\": true"), "{eager_json}");
+}
+
+#[test]
 fn a_short_authored_secret_taints_a_blob() {
     // The constructor's any-length rule covers an authored secret: a
     // one-byte secret embedded in a payload taints it (round-14 review).

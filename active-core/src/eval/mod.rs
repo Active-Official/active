@@ -3581,7 +3581,12 @@ impl Engine {
         // an env read could not fold. It can now (round-15 review): its
         // computed text is material like authored text.
         if let Some(profile) = secret_profile.as_mut() {
-            profile.absorb_static_text(module, env_view);
+            profile.absorb_static_text(
+                module,
+                env_view,
+                &material_fallback,
+                self.env_fallback.is_none(),
+            );
         }
         // A merge and a blob's taint consult every material env value, but a
         // node's fingerprint only covers the values it reads structurally
@@ -4846,6 +4851,7 @@ impl Engine {
                     max_value_size: budget.max_value_size,
                     dp_bounds: &dp_bounds,
                     env: env_view,
+                    fallback_present: self.env_fallback.is_some(),
                 },
             )?;
             // L-P19: root-schema cross-field checks run after annotations,

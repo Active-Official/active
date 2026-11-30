@@ -1415,16 +1415,29 @@ const MAX_STATIC_BYTES: usize = 16 * 1024 * 1024;
 /// Exceeding it fails the whole analysis closed, like the other bounds.
 const MAX_STATIC_DEPTH: usize = 1024;
 
+/// Inputs the static resolver needs beyond the module.
+///
+/// `snapshot` is the engine's closed environment. `pins` records, per
+/// material name, what a lazy host fallback answered (`Some(None)` is a
+/// refusal). `defaults_known` says whether absence is authoritative: with
+/// no fallback configured, an absent read really is its authored default
+/// (or null). `node_values` holds the walk's evaluated values by node, so
+/// a post-transform fold reads each read's actual value instead of
+/// guessing from a name-keyed map (round-18 review).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct StaticEnv<'a> {
+    pub snapshot: Option<&'a HashMap<String, String>>,
+    pub pins: Option<&'a HashMap<String, Option<String>>>,
+    pub defaults_known: bool,
+    pub node_values: Option<&'a HashMap<NodeId, Value>>,
+}
+
 /// The static scalar value of a node, for material-text seeding: literals,
 /// quantities, unary and binary constant expressions, environment reads,
-/// and references to them. `None` when any part needs input the snapshot
-/// cannot give, a cycle is met, or a fold would fail in evaluation.
-fn static_value(
-    module: &Module,
-    id: NodeId,
-    depth: usize,
-    env: Option<&HashMap<String, String>>,
-) -> Option<Value> {
+/// unresolved names (which evaluate to null), and references to them.
+/// `None` when any part needs input the resolver cannot give, a cycle is
+/// met, or a fold would fail in evaluation.
+fn static_value(module: &Module, id: NodeId, depth: usize, env: StaticEnv<'_>) -> Option<Value> {
     if depth > MAX_STATIC_DEPTH {
         return None;
     }
@@ -1446,20 +1459,42 @@ fn static_value(
             let right = static_value(module, *rhs, depth + 1, env)?;
             crate::eval::eval_binary(*op, &left, &right).ok()
         }
-        Node::Env { name, .. } => {
-            // An environment read is material at its computed text only
-            // when the snapshot actually has the value. An absent name is
-            // *unknown*, not null: a lazy fallback or an evaluation-time
-            // default may supply it, and folding `null` here would invent
-            // material text (round-16 review).
+        Node::Env { name, default } => {
+            // Effective-environment semantics (round-18 review):
+            // 1. this node's evaluated value, when the walk has one;
+            // 2. the host snapshot;
+            // 3. a pinned fallback answer (`Some(None)` = refused);
+            // 4. an authored default only when absence is known (no lazy
+            //    fallback can still supply a value).
+            if let Some(value) = env.node_values.and_then(|values| values.get(&id)) {
+                return Some(value.clone());
+            }
             let key = crate::eval::canonical_env_name(name);
-            env.and_then(|env| env.get(&key).cloned())
-                .map(Value::String)
+            if let Some(text) = env.snapshot.and_then(|snapshot| snapshot.get(&key)) {
+                return Some(Value::String(text.clone()));
+            }
+            let resolved = match env.pins.and_then(|pins| pins.get(&key)) {
+                Some(Some(text)) => return Some(Value::String(text.clone())),
+                Some(None) => true,
+                None => env.defaults_known,
+            };
+            if resolved {
+                return match default {
+                    Some(default) => static_value(module, *default, depth + 1, env),
+                    None => Some(Value::Null),
+                };
+            }
+            None
         }
         Node::Ref(target) => static_value(module, *target, depth + 1, env),
         Node::Ident(name) => {
-            let target = *module.bindings.get(name)?;
-            static_value(module, target, depth + 1, env)
+            // A leftover identifier is an unresolved name; resilient
+            // evaluation reports W001 and produces null, so its text is
+            // material at "null" (round-18 review).
+            match module.bindings.get(name) {
+                Some(target) => static_value(module, *target, depth + 1, env),
+                None => Some(Value::Null),
+            }
         }
         Node::Semantic { inner, .. } => static_value(module, *inner, depth + 1, env),
         _ => None,
@@ -1491,10 +1526,8 @@ fn static_literal_text(value: &Value) -> Option<String> {
 /// shipped export path in those cases.
 #[derive(Default)]
 struct StaticStrings<'a> {
-    /// The engine environment, when one is known. An interpolation that
-    /// reads it (`"${choice == \"foo\"}"`) folds to its actual text;
-    /// without the snapshot the read is not static.
-    env: Option<&'a HashMap<String, String>>,
+    /// Effective environment semantics for `env` reads (round-18 review).
+    env: StaticEnv<'a>,
     cache: HashMap<NodeId, Option<Rc<str>>>,
     visiting: HashSet<NodeId>,
     work: usize,
@@ -1550,8 +1583,23 @@ impl<'a> StaticStrings<'a> {
             Some(Node::Ref(target)) => self.get_at(module, *target, depth + 1),
             Some(Node::Ident(name)) => match module.bindings.get(name) {
                 Some(target) => self.get_at(module, *target, depth + 1),
-                None => None,
+                // An unresolved name evaluates to null (W001); its text is
+                // material at "null" (round-18 review).
+                None => {
+                    if self.charge(4) {
+                        Some(Rc::from("null"))
+                    } else {
+                        None
+                    }
+                }
             },
+            Some(Node::ContentAddressed { .. }) => {
+                // A blob identity is salted and taint-dependent; a bare
+                // blob node (an ancestor of a secret) has no text to seed.
+                // An *interpolated* identity is handled in the Interpolate
+                // arm, where it fails closed (round-18 review).
+                None
+            }
             Some(Node::Semantic { inner, .. }) => self.get_at(module, *inner, depth + 1),
             Some(Node::Interpolate { parts }) => {
                 let mut out = String::new();
@@ -1574,6 +1622,15 @@ impl<'a> StaticStrings<'a> {
                                     .and_then(|value| static_literal_text(&value))
                                     .map(Rc::from)
                             });
+                            if text.is_none()
+                                && matches!(module.get(*expr), Some(Node::ContentAddressed { .. }))
+                            {
+                                // An interpolated blob identity is salted
+                                // and taint-dependent; fail the seeding
+                                // closed rather than leave a copy of it
+                                // unclassified (round-18 review).
+                                self.exhausted = true;
+                            }
                             match text {
                                 // The child charged its own text; the
                                 // concatenation adds the same bytes
@@ -2552,7 +2609,10 @@ impl SecretProfile {
         // analysis result.
         let mut material_at_path: HashSet<NodeId> = HashSet::new();
         let mut static_strings = StaticStrings {
-            env,
+            env: StaticEnv {
+                snapshot: env,
+                ..StaticEnv::default()
+            },
             ..StaticStrings::default()
         };
         let mut exact_literals = SecretRedactor::new();
@@ -2723,18 +2783,58 @@ impl SecretProfile {
         self.exact_literals.merge(seeds);
     }
 
-    /// Re-seed text with an environment snapshot.
+    /// Re-seed text with effective-environment semantics.
     ///
-    /// The structural analysis runs before the engine's environment is
-    /// known (and before a lazy fallback value is pinned), so an
-    /// interpolation or comparison over an env read could not fold then.
-    /// It can now, and its computed text is material like any other
-    /// (round-15 review). Existing text stays; this only adds. The
-    /// seeding rules match the analysis: exact at any length, substring
-    /// at the four-byte floor, export-visible nodes skipped.
-    pub fn absorb_static_text(&mut self, module: &Module, env: &HashMap<String, String>) {
+    /// The structural analysis runs before the walk knows the engine (and
+    /// before a lazy fallback is pinned). `pins` and `defaults_known`
+    /// supply the missing half: a pinned refusal or a run with no fallback
+    /// makes absence authoritative, so an authored default (or null) is
+    /// the real value. Existing text stays; this only adds, with the
+    /// analysis' own length rules and fail-closed tail (round-18 review).
+    pub fn absorb_static_text(
+        &mut self,
+        module: &Module,
+        env: &HashMap<String, String>,
+        pins: &HashMap<String, Option<String>>,
+        defaults_known: bool,
+    ) {
+        let context = StaticEnv {
+            snapshot: Some(env),
+            pins: Some(pins),
+            defaults_known,
+            node_values: None,
+        };
+        self.seed_static(module, context, env);
+    }
+
+    /// Re-seed text from the walk's per-node values (post-transform
+    /// predicates and checks). Each environment read folds to the value
+    /// evaluation actually produced for that node, so two reads with
+    /// different authored defaults cannot be conflated (round-18 review).
+    pub fn absorb_static_text_from_values(
+        &mut self,
+        module: &Module,
+        env: &HashMap<String, String>,
+        values: &HashMap<NodeId, Value>,
+        fallback_present: bool,
+    ) {
+        let context = StaticEnv {
+            snapshot: Some(env),
+            pins: None,
+            defaults_known: !fallback_present,
+            node_values: Some(values),
+        };
+        self.seed_static(module, context, env);
+    }
+
+    fn seed_static(
+        &mut self,
+        module: &Module,
+        context: StaticEnv<'_>,
+        env: &HashMap<String, String>,
+    ) {
         let mut strings = StaticStrings {
-            env: Some(env),
+            env: context,
             ..StaticStrings::default()
         };
         let mut order: Vec<NodeId> = self.nodes.iter().copied().collect();
@@ -2764,7 +2864,11 @@ impl SecretProfile {
             }
         }
         if strings.exhausted {
+            // Fail closed for the whole profile, exactly like the
+            // structural analysis: every node and environment name is
+            // material, every path is unknown, and every literal redacts.
             self.truncated = true;
+            mark_all_material(module, &mut self.nodes, &mut self.material_envs);
             self.export_visible.clear();
             self.material_at_path.extend(self.nodes.iter().copied());
             for node in &module.arena {
@@ -2773,7 +2877,18 @@ impl SecretProfile {
                     self.exact_literals.insert(text.clone());
                 }
             }
+            self.absorb_environment(env);
         }
+    }
+
+    /// Insert one evaluated material value's text (a read's actual value,
+    /// host or authored default). Each read contributes its own text, so a
+    /// name-keyed map cannot drop or collide values (round-18 review).
+    pub fn absorb_value_text(&mut self, text: &str) {
+        if text.len() >= MIN_SUBSTRING_BYTES {
+            self.literals.insert(text.to_string());
+        }
+        self.exact_literals.insert(text.to_string());
     }
 
     /// Absorb another document's material text and env names.

@@ -33,6 +33,9 @@ pub(crate) struct AnnotationRuntime<'a> {
     /// The walk's combined env view: the engine snapshot plus any value it
     /// pinned from a lazy fallback for a material name.
     pub env: &'a HashMap<String, String>,
+    /// Whether the engine has a lazy host fallback. When it does not, an
+    /// absent read is genuinely its authored default or null.
+    pub fallback_present: bool,
 }
 
 impl Engine {
@@ -170,6 +173,7 @@ impl Engine {
             max_value_size,
             dp_bounds,
             env,
+            fallback_present,
         } = runtime;
         let mut items: Vec<(NodeId, &crate::ir::Annotation)> = module
             .annotations
@@ -204,8 +208,15 @@ impl Engine {
             AnnotationKind::Constraint { expr, .. } => subtree_has_add(module, *expr),
             _ => false,
         });
-        let merge_profile: Option<crate::secret::SecretProfile> = needs_merge
-            .then(|| post_transform_profile(module, self.profile_override.as_deref(), env, values));
+        let merge_profile: Option<crate::secret::SecretProfile> = needs_merge.then(|| {
+            post_transform_profile(
+                module,
+                self.profile_override.as_deref(),
+                env,
+                values,
+                fallback_present,
+            )
+        });
         let merge_paths: Option<HashMap<NodeId, String>> =
             needs_merge.then(|| module.value_paths());
         let resolved_budget = self.budget.resolve();
@@ -389,7 +400,13 @@ impl Engine {
             return Ok(());
         }
         let paths = module.value_paths();
-        let profile = post_transform_profile(module, self.profile_override.as_deref(), env, values);
+        let profile = post_transform_profile(
+            module,
+            self.profile_override.as_deref(),
+            env,
+            values,
+            self.env_fallback.is_some(),
+        );
         let redactor = runtime_secret_redactor(values, &profile);
         let mut local: Vec<Diagnostic> = Vec::new();
         let mut visited = 0u64;
@@ -3109,28 +3126,28 @@ pub(crate) fn post_transform_profile(
     override_profile: Option<&str>,
     env: &HashMap<String, String>,
     values: &HashMap<NodeId, Value>,
+    fallback_present: bool,
 ) -> crate::secret::SecretProfile {
     let mut profile = crate::secret::SecretProfile::analyze_with_profile(module, override_profile);
     profile.absorb_environment(env);
-    let mut evaluated: HashMap<String, String> = HashMap::new();
+    // Each material env read contributes the text evaluation actually
+    // produced for that node (host value or authored default). Absorbing
+    // per read, not per name, keeps two reads with different defaults
+    // from being conflated (round-18 review).
     for (index, node) in module.arena.iter().enumerate() {
         if let Node::Env { name, .. } = node {
             let key = crate::eval::canonical_env_name(name);
             if profile.env_is_material(&key) {
                 if let Some(Value::String(text)) = values.get(&NodeId(index as u32)) {
-                    evaluated.insert(key, text.clone());
+                    profile.absorb_value_text(text);
                 }
             }
         }
     }
-    let mut env_view = env.clone();
-    for (name, text) in &evaluated {
-        env_view.entry(name.clone()).or_insert_with(|| text.clone());
-    }
-    profile.absorb_environment(&evaluated);
-    // Fold text that needs the environment (an interpolation or comparison
-    // over an env read) so a predicate merge classifies it like the walk.
-    profile.absorb_static_text(module, &env_view);
+    // Fold text with the walk's per-node values: an environment read folds
+    // to the value evaluation produced for that node. Authored defaults do
+    // not enter the name-level snapshot.
+    profile.absorb_static_text_from_values(module, env, values, fallback_present);
     let seeds = runtime_secret_redactor(values, &profile);
     profile.absorb_secrets(&seeds);
     profile

@@ -546,6 +546,54 @@ fn an_absent_env_read_does_not_invent_material_text() {
 }
 
 #[test]
+fn an_unset_env_default_is_folded_as_the_value() {
+    // With no host fallback, an absent read's authored default is the
+    // actual value (round-18 review). Both a correct and a wrong copy must
+    // conflict, and the predicate path must not misread two different
+    // defaults as one host value.
+    let correct = "fallback = \"x\"\n\
+                   token = secret(\"${(env.ACTIVE_REVIEW_UNSET ?: fallback) == fallback}\")\n\
+                   a = { k = \"true\" }\nb = { k = \"true\" }\nout = a + b\n";
+    let wrong = "fallback = \"x\"\n\
+                 token = secret(\"${(env.ACTIVE_REVIEW_UNSET ?: fallback) == fallback}\")\n\
+                 a = { k = \"true\" }\nb = { k = \"false\" }\nout = a + b\n";
+    for src in [correct, wrong] {
+        let module = parse(src, "comp").expect("parses");
+        let (_, diags) = Engine::hermetic().evaluate(&module).expect("resilient");
+        assert!(
+            diags.iter().any(|d| d.code == "E046"),
+            "the default-derived text must conflict: {diags:?}"
+        );
+    }
+
+    let predicate = "left = \"left\"\nright = \"right\"\n\
+                     token = secret(\"${(env.ACTIVE_REVIEW_UNSET ?: left) == \
+                     (env.ACTIVE_REVIEW_UNSET ?: right)}\")\n\
+                     holder = { x = { k = \"true\" }, y = { k = \"true\" } }\n\
+                     # @constraint: holder.x + holder.y != null\nout = 1\n";
+    let module = parse(predicate, "comp").expect("parses");
+    let (_, diags) = Engine::hermetic().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().all(|d| d.code != "E046"),
+        "two authored defaults must not conflate: {diags:?}"
+    );
+}
+
+#[test]
+fn an_unresolved_identifier_folds_to_null_text() {
+    // A leftover identifier evaluates to null (W001); a copy of the
+    // interpolated text must conflict (round-18 review).
+    let src = "output = secret(\"prefix${missing}\")\n\
+               a = { k = \"prefixnull\" }\nb = { k = \"prefixnull\" }\nout = a + b\n";
+    let module = parse(src, "comp").expect("parses");
+    let (_, diags) = Engine::hermetic().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().any(|d| d.code == "E046"),
+        "the null-derived text must conflict: {diags:?}"
+    );
+}
+
+#[test]
 fn a_bare_number_locator_does_not_redact_its_digits() {
     // Only text-producing contexts seed text: a numeric locator has no
     // string form to copy, so the string "7" elsewhere stays readable

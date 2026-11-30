@@ -35,6 +35,48 @@ fn envelope(version: &str) -> String {
 }
 
 #[test]
+fn a_strict_taint_refusal_redacts_repair_payloads() {
+    // E035 refuses in strict mode before the terminal redaction pass. The
+    // carried diagnostics — a healing repair quoting a material key among
+    // them — must be redacted exactly like a terminal refusal (round-14
+    // review).
+    let src = "token = secret(\"passwrod\")\n\
+               schema = { closed = true, password = String }\n\
+               passwrod = \"x\"\n\
+               envelope = { version = \"1.0.0\", tainted = true, payload = { ok = true } }\n";
+    let module = parse(src, "gate").expect("parses");
+    let mut engine = Engine::hermetic();
+    engine.resilient = false;
+    let err = engine.evaluate(&module).expect_err("false claim");
+    let EvalError::ValidationFailed { diagnostics } = err else {
+        panic!("expected a validation refusal");
+    };
+    let mut saw_repair = false;
+    for diagnostic in &diagnostics {
+        let mut texts = vec![diagnostic.message.clone()];
+        if let Some(path) = &diagnostic.path {
+            texts.push(path.clone());
+        }
+        if let Some(repair) = &diagnostic.repair {
+            saw_repair = true;
+            texts.push(repair.original.clone());
+            texts.push(repair.suggested.clone());
+            texts.extend(repair.side_effects.iter().cloned());
+        }
+        for text in texts {
+            assert!(
+                !text.contains("passwrod"),
+                "material repair text leaked: {text}"
+            );
+        }
+    }
+    assert!(
+        saw_repair,
+        "the shape must carry a healing repair for this test to prove the redaction: {diagnostics:?}"
+    );
+}
+
+#[test]
 fn a_clean_payload_with_an_unrelated_root_secret_is_accepted() {
     // LANG-F-004: the claim describes the PAYLOAD. A secret elsewhere in
     // the document must not make the receiver reject a clean payload.

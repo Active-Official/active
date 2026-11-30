@@ -482,6 +482,45 @@ fn tainted_blob_payload_never_serializes() {
 }
 
 #[test]
+fn a_short_authored_secret_taints_a_blob() {
+    // The constructor's any-length rule covers an authored secret: a
+    // one-byte secret embedded in a payload taints it (round-14 review).
+    let src = "token = secret(\"Q\")\nb = blob(\"text/plain\", \"prefixQsuffix\")\n";
+    let module = parse(src, "blob").expect("must parse");
+    let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    match &value {
+        Value::Table(map) => match map.get("b") {
+            Some(Value::Blob { tainted, .. }) => {
+                assert!(*tainted, "a short authored secret must taint")
+            }
+            other => panic!("blob expected: {other:?}"),
+        },
+        other => panic!("table expected: {other:?}"),
+    }
+}
+
+#[test]
+fn a_computed_secret_text_taints_a_blob() {
+    // A locator assembled by interpolation is material at any length; the
+    // static fold seeds its text, so a payload embedding it is tainted
+    // (round-14 review).
+    let src = "token = secret(\"p${1234}\")\nb = blob(\"text/plain\", \"xxp1234yy\")\n";
+    let module = parse(src, "blob").expect("must parse");
+    let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    match &value {
+        Value::Table(map) => match map.get("b") {
+            Some(Value::Blob { tainted, .. }) => {
+                assert!(*tainted, "a computed secret must taint")
+            }
+            other => panic!("blob expected: {other:?}"),
+        },
+        other => panic!("table expected: {other:?}"),
+    }
+}
+
+#[test]
 fn a_short_material_fallback_value_taints_a_blob_like_eager_env() {
     // The payload taint check accepts a material env value at any length
     // (spec/blob.md §3), so a one-byte secret embedded in a payload taints

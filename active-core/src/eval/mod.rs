@@ -379,13 +379,18 @@ impl EvalError {
                 BudgetKind::TotalSize => "X006",
             },
             EvalError::ValidationFailed { diagnostics } => {
-                // Pass the first diagnostic's stable code through
+                // Pass the first *error* diagnostic's stable code through
                 // verbatim: every validation family (T002-T006, B002,
                 // B004) keeps its own code on the summary line. The
-                // old fixed list collapsed T005/T006 to T002, so log
-                // greps and the report_eval_error contract saw the
-                // wrong code (LANG-B-020).
-                diagnostics.first().map_or("T002", |d| d.code.as_str())
+                // refusal now carries everything the run collected, so a
+                // leading warning must not become the summary code
+                // (round-14 review). The old fixed list collapsed
+                // T005/T006 to T002 (LANG-B-020).
+                diagnostics
+                    .iter()
+                    .find(|d| d.severity == Severity::Error)
+                    .or_else(|| diagnostics.first())
+                    .map_or("T002", |d| d.code.as_str())
             }
         }
     }
@@ -402,9 +407,11 @@ impl EvalError {
             EvalError::BlobError { span, .. } => span.as_ref(),
             EvalError::ExpansionRefused { span, .. } => span.as_ref(),
             EvalError::BudgetExceeded { span, .. } => span.as_ref(),
-            EvalError::ValidationFailed { diagnostics } => {
-                diagnostics.first().and_then(|d| d.span.as_ref())
-            }
+            EvalError::ValidationFailed { diagnostics } => diagnostics
+                .iter()
+                .find(|d| d.severity == Severity::Error)
+                .or_else(|| diagnostics.first())
+                .and_then(|d| d.span.as_ref()),
             _ => None,
         }
     }
@@ -422,9 +429,11 @@ impl EvalError {
             EvalError::SecretLeak { file } => file.as_deref(),
             EvalError::ExpansionRefused { file, .. } => file.as_deref(),
             EvalError::BudgetExceeded { file, .. } => file.as_deref(),
-            EvalError::ValidationFailed { diagnostics } => {
-                diagnostics.first().and_then(|d| d.file.as_deref())
-            }
+            EvalError::ValidationFailed { diagnostics } => diagnostics
+                .iter()
+                .find(|d| d.severity == Severity::Error)
+                .or_else(|| diagnostics.first())
+                .and_then(|d| d.file.as_deref()),
             _ => None,
         }
     }
@@ -2507,6 +2516,51 @@ fn material_env_digest(
     hasher.finish()
 }
 
+/// Redact a walk's diagnostic set with the profile the exports use: a path,
+/// a repair payload, and a message can each quote authored text, evaluated
+/// values, or a replacement key. One helper so an early refusal (a strict
+/// taint claim) and the terminal refusal carry the same safe bytes
+/// (round-14 review).
+fn redact_walk_diagnostics(
+    module: &Module,
+    override_profile: Option<&str>,
+    env: &HashMap<String, String>,
+    seeds: Option<&SecretRedactor>,
+    values: &HashMap<NodeId, Value>,
+    material_profile: Option<&SecretProfile>,
+    diagnostics: &mut [Diagnostic],
+) {
+    let owned;
+    let profile = match material_profile {
+        Some(profile) => profile,
+        None => {
+            owned = SecretProfile::with_context(module, override_profile, Some(env), seeds);
+            &owned
+        }
+    };
+    let runtime = crate::validate::runtime_secret_redactor(values, profile);
+    for diagnostic in diagnostics {
+        if let Some(path) = &diagnostic.path {
+            let redacted = profile.redact_path(path);
+            diagnostic.path = Some(
+                runtime
+                    .redact_every_occurrence(&redacted)
+                    .unwrap_or(redacted),
+            );
+        }
+        if let Some(repair) = &mut diagnostic.repair {
+            profile.redact_repair(repair);
+            runtime.redact_repair(repair);
+        }
+        if let Some(message) = profile.redact_authored_text(&diagnostic.message) {
+            diagnostic.message = message;
+        }
+        if let Some(message) = runtime.redact_every_occurrence(&diagnostic.message) {
+            diagnostic.message = message;
+        }
+    }
+}
+
 /// One secret-safe evaluation step (TOOLING DEBUG.001): node identity,
 /// value path when one exists, kind, redacted JSON value, taint, and
 /// the diagnostic codes emitted while the node was evaluated. Values
@@ -4079,24 +4133,19 @@ impl Engine {
                     // A payload that copies material is tainted even when
                     // the call site is not structurally material: the
                     // identity-only export would otherwise publish an
-                    // untainted media type/hash slot for secret bytes.
-                    // Authored literals come from the analyzed profile;
-                    // env values, including a pinned lazy fallback value,
-                    // from the combined view (round-13 review).
+                    // untainted media type/hash slot for secret bytes. The
+                    // check is the shared any-length rule (whole-value and
+                    // substring, short values included), over the profile's
+                    // text plus the runtime seeds evaluated so far
+                    // (round-13/14 reviews).
                     if !tainted {
                         if let Some(profile) = secret_profile.as_ref() {
-                            let text = String::from_utf8_lossy(&bytes);
-                            let authored = profile.redact_text(&text).is_some();
-                            // Any-length substring rule (spec/blob.md §3):
-                            // a short material value must taint. `env_view`
-                            // carries a pinned fallback value too, so eager
-                            // and lazy hosts agree (round-13 review).
-                            let from_env = profile.material_envs().iter().any(|name| {
-                                env_view
-                                    .get(name)
-                                    .is_some_and(|value| !value.is_empty() && text.contains(value))
-                            });
-                            tainted = authored || from_env;
+                            let runtime = seeds.as_deref().unwrap_or_else(|| profile.literals());
+                            tainted = crate::convert::blob_payload_is_material(
+                                runtime,
+                                profile,
+                                Some(&bytes),
+                            );
                         }
                     }
                     // A plain value used as a secret locator is material
@@ -4896,19 +4945,18 @@ impl Engine {
                 file: None,
             });
             if !self.resilient {
-                // Redact carried schema/annotation diagnostics before the
-                // early return; the taint refusal must not leak material
-                // through an adjacent message (review M8).
-                if let Some(profile) = &material_profile {
-                    for diagnostic in &mut diagnostics {
-                        if let Some(path) = &diagnostic.path {
-                            diagnostic.path = Some(profile.redact_path(path));
-                        }
-                        if let Some(text) = profile.redact_text(&diagnostic.message) {
-                            diagnostic.message = text;
-                        }
-                    }
-                }
+                // The taint refusal is fatal in strict mode. Redact the
+                // whole carried set — repairs and runtime seeds included —
+                // exactly as the terminal refusal does (round-14 review).
+                redact_walk_diagnostics(
+                    module,
+                    self.profile_override.as_deref(),
+                    env_view,
+                    seeds.as_deref(),
+                    &values,
+                    material_profile.as_ref(),
+                    &mut diagnostics,
+                );
                 return Err(EvalError::ValidationFailed { diagnostics });
             }
         }
@@ -4952,39 +5000,15 @@ impl Engine {
         // same safe message. The analysis is skipped when the document
         // defines no secret at all.
         if has_secret || !module.profiles.is_empty() {
-            let profile = match material_profile {
-                // Built above for the taint claim, with the runtime seeds.
-                Some(profile) => profile,
-                None => SecretProfile::with_context(
-                    module,
-                    self.profile_override.as_deref(),
-                    Some(env_view),
-                    seeds.as_deref(),
-                ),
-            };
-            // Host and computed values are not module literals; seed a
-            // runtime redactor from the evaluated nodes as well.
-            let runtime = crate::validate::runtime_secret_redactor(&values, &profile);
-            for diagnostic in &mut diagnostics {
-                if let Some(path) = &diagnostic.path {
-                    let redacted = profile.redact_path(path);
-                    diagnostic.path = Some(
-                        runtime
-                            .redact_every_occurrence(&redacted)
-                            .unwrap_or(redacted),
-                    );
-                }
-                if let Some(repair) = &mut diagnostic.repair {
-                    profile.redact_repair(repair);
-                    runtime.redact_repair(repair);
-                }
-                if let Some(message) = profile.redact_authored_text(&diagnostic.message) {
-                    diagnostic.message = message;
-                }
-                if let Some(message) = runtime.redact_every_occurrence(&diagnostic.message) {
-                    diagnostic.message = message;
-                }
-            }
+            redact_walk_diagnostics(
+                module,
+                self.profile_override.as_deref(),
+                env_view,
+                seeds.as_deref(),
+                &values,
+                material_profile.as_ref(),
+                &mut diagnostics,
+            );
         }
         // LANG-C-014: a strict evaluation fails closed on every
         // Error-severity diagnostic. Merge conflicts are collected as the

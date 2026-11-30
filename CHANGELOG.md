@@ -50,7 +50,11 @@ schema, annotation, or check failure. Table-merge redaction absorbs every
 material env value, including one a lazy host fallback supplies (pinned once
 per evaluation and reused for the read), and a memo entry is invalidated
 when that material snapshot changes, so a warm incremental run answers
-exactly like a cold one. The Python reference
+exactly like a cold one. Material text is also folded from statically-known
+locators (an interpolated secret is material at its computed value), the
+blob payload rule uses the any-length exact set for authored, environment,
+and computed text, and a strict taint refusal redacts repair payloads
+exactly like the terminal refusal. The Python reference
 interpreter (L-P37) implements both forms — comprehension expansion with
 clause-spanned E050/E051 and the table union with E046 — so the
 differential keeps 90/90 corpus and 300/300 Monte Carlo agreement.

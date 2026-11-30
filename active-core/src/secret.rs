@@ -1415,6 +1415,22 @@ const MAX_STATIC_BYTES: usize = 16 * 1024 * 1024;
 /// Exceeding it fails the whole analysis closed, like the other bounds.
 const MAX_STATIC_DEPTH: usize = 1024;
 
+/// The interpolation text of a scalar literal, exactly as the evaluator
+/// renders it (same formatting calls). Structured values, secrets, and
+/// blobs have no static string form and return `None`.
+fn static_literal_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Int(number) => Some(number.to_string()),
+        Value::Float(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::DurationMs(ms) => Some(format!("{ms}ms")),
+        Value::Quantity(number, unit) => Some(unit.format_amount(*number)),
+        Value::Null => Some("null".to_string()),
+        _ => None,
+    }
+}
+
 /// Static string resolution through literals, references, bindings,
 /// semantic wrappers, and interpolations of the same. Used to seed a
 /// profile-supplied value at a material path without running the
@@ -1465,13 +1481,13 @@ impl StaticStrings {
             return None;
         }
         let resolved: Option<Rc<str>> = match module.get(id) {
-            Some(Node::Literal(Value::String(text))) => {
-                if !self.charge(text.len()) {
-                    None
+            Some(Node::Literal(value)) => static_literal_text(value).and_then(|text| {
+                if self.charge(text.len()) {
+                    Some(Rc::from(text))
                 } else {
-                    Some(Rc::from(text.as_str()))
+                    None
                 }
-            }
+            }),
             Some(Node::Ref(target)) => self.get_at(module, *target, depth + 1),
             Some(Node::Ident(name)) => match module.bindings.get(name) {
                 Some(target) => self.get_at(module, *target, depth + 1),

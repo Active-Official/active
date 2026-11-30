@@ -103,6 +103,19 @@ fn a_strict_refusal_keeps_the_walk_diagnostics() {
 }
 
 #[test]
+fn a_strict_summary_uses_an_error_code_not_a_leading_warning() {
+    // The refusal carries everything collected; a duplicate-key W011 ahead
+    // of the T006 violations must not become the summary code (round-14
+    // review).
+    let src = "# @constraint: value > 100\nport = 1\n# @constraint: value > 100\nport = 2\n";
+    let module = parse(src, "strict-code").expect("parse");
+    let err = Engine::strict()
+        .evaluate(&module)
+        .expect_err("strict refuses");
+    assert_eq!(err.code(), "T006", "{err:?}");
+}
+
+#[test]
 fn a_zeroed_budget_does_not_disable_limits() {
     // LANG-C-015: zero means "shipped default", so a zeroed struct cannot
     // silently lift a ceiling; disabling one takes the explicit sentinel.

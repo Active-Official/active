@@ -387,6 +387,31 @@ fn a_derived_scalar_never_answers_a_guess() {
 }
 
 #[test]
+fn a_computed_secret_text_is_never_compared_raw() {
+    // A locator assembled by interpolation is folded statically into the
+    // material text set, so a plain copy of the computed secret conflicts
+    // like an authored one (round-14 review).
+    let correct = "let t = secret(\"pre${1}\")\nlet a = { x = \"pre1\" }\n\
+                   let b = { x = \"pre1\" }\nout = a + b\n";
+    let wrong = "let t = secret(\"pre${1}\")\nlet a = { x = \"pre2\" }\n\
+                 let b = { x = \"pre2\" }\nout = a + b\n";
+    let module = parse(correct, "comp").expect("parses");
+    let (value, diags) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().any(|d| d.code == "E046"),
+        "the computed copy must conflict: {diags:?}"
+    );
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("***SECRET***"), "{json}");
+    let module = parse(wrong, "comp").expect("parses");
+    let (_, diags) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().all(|d| d.code != "E046"),
+        "a wrong guess is plain data: {diags:?}"
+    );
+}
+
+#[test]
 fn a_material_env_copy_is_never_compared_raw() {
     // A plain literal that reproduces a material env value is a copy of
     // material: two such copies must conflict like a secret would, and the

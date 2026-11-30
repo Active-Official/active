@@ -489,6 +489,63 @@ fn a_half_millisecond_locator_text_is_folded() {
 }
 
 #[test]
+fn an_environment_fold_is_the_same_in_a_cone_and_a_full_run() {
+    // Material text is path-independent: a secret outside the demanded
+    // cone still classifies a demanded merge, so a cone must report the
+    // conflict a full run reports (round-16 review).
+    let src = "let a = \"${env.A == \\\"x\\\"}\"\nloud = secret(a)\n\
+               keep = { x = \"true\" } + { x = \"true\" }\n";
+    let module = parse(src, "comp").expect("parses");
+    let engine = Engine::hermetic().with_env_fallback(std::sync::Arc::new(|name: &str| {
+        (name == "A").then(|| "x".to_string())
+    }));
+    let (_, full) = engine.evaluate(&module).expect("full");
+    assert!(full.iter().any(|d| d.code == "E046"), "{full:?}");
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("keep".to_string()))
+        .expect("cone");
+    assert!(
+        cone.diagnostics.iter().any(|d| d.code == "E046"),
+        "the cone lost the conflict: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
+fn an_unrelated_key_does_not_redact_a_legitimate_value() {
+    // The secret's computed text is "true"; a legitimate "false" under a
+    // non-material key is not material (round-16 control).
+    let src = "loud = secret(\"${env.A == \\\"x\\\"}\")\n\
+               a = { k = \"false\" }\nb = { k = \"false\" }\nout = a + b\n";
+    let module = parse(src, "comp").expect("parses");
+    let engine = Engine::hermetic().with_env(HashMap::from([("A".to_string(), "x".to_string())]));
+    let (value, diags) = engine.evaluate(&module).expect("resilient");
+    assert!(
+        diags.iter().all(|d| d.code != "E046"),
+        "a legitimate value must not conflict: {diags:?}"
+    );
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("\"k\": \"false\""), "{json}");
+}
+
+#[test]
+fn an_absent_env_read_does_not_invent_material_text() {
+    // The eager snapshot lacks A, but the lazy fallback supplies "x", so
+    // the secret is "true". An unresolved read must stay unknown while the
+    // profile is built; folding it as null would make the word "false"
+    // material (round-16 review).
+    let src = "loud = secret(\"${env.A == \\\"x\\\"}\")\nlabel = \"false\"\n";
+    let module = parse(src, "comp").expect("parses");
+    let engine = Engine::hermetic().with_env_fallback(std::sync::Arc::new(|name: &str| {
+        (name == "A").then(|| "x".to_string())
+    }));
+    let (value, _, seeds) = engine.evaluate_with_seeds(&module).expect("eval");
+    let profile = active_core::secret::SecretProfile::for_engine(&module, &engine, &seeds);
+    let json = active_core::convert::value_to_pretty_json_with(&profile, &value);
+    assert!(json.contains("\"label\": \"false\""), "{json}");
+}
+
+#[test]
 fn a_bare_number_locator_does_not_redact_its_digits() {
     // Only text-producing contexts seed text: a numeric locator has no
     // string form to copy, so the string "7" elsewhere stays readable

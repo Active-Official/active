@@ -1446,18 +1446,15 @@ fn static_value(
             let right = static_value(module, *rhs, depth + 1, env)?;
             crate::eval::eval_binary(*op, &left, &right).ok()
         }
-        Node::Env { name, default } => {
-            // A comparison or interpolation over an environment read is
-            // material at its computed text when the snapshot is known
-            // (round-15 review). Without the snapshot the fold stops.
+        Node::Env { name, .. } => {
+            // An environment read is material at its computed text only
+            // when the snapshot actually has the value. An absent name is
+            // *unknown*, not null: a lazy fallback or an evaluation-time
+            // default may supply it, and folding `null` here would invent
+            // material text (round-16 review).
             let key = crate::eval::canonical_env_name(name);
-            match env.and_then(|env| env.get(&key)) {
-                Some(text) => Some(Value::String(text.clone())),
-                None => match default {
-                    Some(default) => static_value(module, *default, depth + 1, env),
-                    None => Some(Value::Null),
-                },
-            }
+            env.and_then(|env| env.get(&key).cloned())
+                .map(Value::String)
         }
         Node::Ref(target) => static_value(module, *target, depth + 1, env),
         Node::Ident(name) => {

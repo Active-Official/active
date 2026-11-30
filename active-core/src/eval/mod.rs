@@ -3531,13 +3531,15 @@ impl Engine {
             profile.absorb_environment(&self.env);
             // A lazy host fallback answers reads the snapshot cannot, and a
             // material value it supplies is just as material (L-P12 review):
-            // resolve every demanded material name once, absorb the values,
-            // and reuse this snapshot for the read itself so the redactor
-            // and the evaluated text can never disagree. Names no demanded
-            // node reads are left to the lazy path, so a cone stays inside
-            // its closure.
+            // resolve every material name once, absorb the values, and reuse
+            // this snapshot for the read itself so the redactor and the
+            // evaluated text can never disagree. Every material name is
+            // resolved, not only the demanded ones: material text is
+            // path-independent, so a cone must classify a demanded merge the
+            // same way a full run does even when the secret sits outside the
+            // cone (round-16 review).
             if let Some(lookup) = &self.env_fallback {
-                for (index, node) in module.arena.iter().enumerate() {
+                for node in &module.arena {
                     let Node::Env { name, .. } = node else {
                         continue;
                     };
@@ -3545,7 +3547,6 @@ impl Engine {
                     if !profile.env_is_material(&key)
                         || self.env.contains_key(&key)
                         || material_fallback.contains_key(&key)
-                        || !demand.contains(NodeId(index as u32))
                     {
                         continue;
                     }

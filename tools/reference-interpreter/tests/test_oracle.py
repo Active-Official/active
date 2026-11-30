@@ -1085,6 +1085,41 @@ class NumericParityTests(unittest.TestCase):
                 [d.code for d in outcome.diagnostics], ["T001"], expression
             )
 
+    def test_integer_millisecond_literals_are_exact(self) -> None:
+        ordering = evaluate_source(
+            "out = 9007199254740993ms > 9007199254740992ms\n", "exact"
+        )
+        self.assertEqual(ordering.diagnostics, [])
+        self.assertEqual(to_json_value(ordering.value), {"out": True})
+        rendered = evaluate_source('out = "${18446744073709551614ms}"\n', "exact")
+        self.assertEqual(
+            to_json_value(rendered.value), {"out": "18446744073709551614ms"}
+        )
+
+    def test_only_milliseconds_use_the_u64_integer_range(self) -> None:
+        for suffix in ("B", "Hz", "s"):
+            outcome = evaluate_source(f"out = 9223372036854775808{suffix}\n", "range")
+            self.assertIsNone(outcome.value, suffix)
+            self.assertEqual([d.code for d in outcome.diagnostics], ["E023"], suffix)
+
+    def test_finite_quantity_literal_overflow_is_t001(self) -> None:
+        huge = "1" + "0" * 308 + ".0"
+        outcome = evaluate_source(f"out = {huge}GHz\n", "overflow")
+        self.assertIsNone(outcome.value)
+        self.assertEqual([d.code for d in outcome.diagnostics], ["T001"])
+
+    def test_negation_of_affine_and_log_quantities(self) -> None:
+        cases = [
+            ('out = "${-3dB}"\n', "-3dB"),
+            ('out = "${-0K}"\n', "0K"),
+            ('out = "${-0.0Hz}"\n', "0Hz"),
+            ('out = "${0.0Hz * -1}"\n', "0Hz"),
+        ]
+        for source, expected in cases:
+            outcome = evaluate_source(source, "neg")
+            self.assertEqual(outcome.diagnostics, [], source)
+            self.assertEqual(to_json_value(outcome.value), {"out": expected}, source)
+
 
 class DifferentialSchemaTests(unittest.TestCase):
     """Round-18: the harness refuses to certify incomplete vectors."""

@@ -1512,14 +1512,9 @@ class Evaluator:
         if node.unit.suffix in ("Cel", "Fahr"):
             # Affine temperatures take the sign in source spelling, before
             # the affine conversion (Rust renders -40Fahr as 233.15K); the
-            # absolute floor still applies to the resulting Kelvin value
-            # (round-18 review).
-            canon = canonicalize(-float(node.value), node.unit)
-            if canon.unit.suffix == "K" and canon.value < 0.0:
-                raise EvalError(
-                    "T001", "negation produced a value below absolute zero", span
-                )
-            return Value.quantity(canon.value, canon.unit)
+            # absolute floor and finite checks still apply to the result
+            # (round-18/19 reviews).
+            return self._canonical_quantity(-float(node.value), node.unit, span)
         if node.unit.kind == "duration":
             positive = canonicalize(float(node.value), node.unit)
             if int(positive.value) != 0:
@@ -1631,6 +1626,12 @@ class Evaluator:
             return Value.integer(int(canon.value))
         if canon.unit.suffix == "K" and canon.value < 0.0:
             raise EvalError("T001", "value below absolute zero", span)
+        if not math.isfinite(canon.value):
+            # A finite source literal can still overflow during unit
+            # scaling; never construct an infinite quantity (round-19).
+            raise EvalError(
+                "T001", "float overflow: the result is not representable", span
+            )
         return Value.quantity(canon.value, canon.unit)
 
     def _interpolate_value(self, value: Value) -> str:
@@ -2343,7 +2344,7 @@ def _quantity_result(value: float, unit, span: Span | None) -> Value:
     """Quantity arithmetic never produces NaN or infinity (round-18)."""
     if not math.isfinite(value):
         raise EvalError("T001", "quantity arithmetic produced a non-finite value", span)
-    return Value.quantity(value, unit)
+    return Value.quantity(0.0 if value == 0.0 else value, unit)
 
 
 def _compare(op: str, left: Value, right: Value, span: Span | None) -> bool:
@@ -2395,11 +2396,15 @@ def _unary_op(op: str, value: Value, span: Span | None) -> Value:
                 return value
             raise EvalError("T001", "negated duration", span)
         if value.kind == "quantity":
-            if affine_or_log(value.unit):
+            negated = -value.data
+            if value.unit.suffix == "K" and negated < 0.0:
                 raise EvalError(
-                    "T001", "affine/log quantities have no arithmetic", span
+                    "T001", "negation produced a value below absolute zero", span
                 )
-            return Value.quantity(-value.data, value.unit)
+            # Canonical zero: -0.0 is 0.0 in the value projection and the
+            # hash (round-19 review). Decibels negate their amount; only
+            # binary arithmetic is prohibited for affine/log units.
+            return Value.quantity(0.0 if negated == 0.0 else negated, value.unit)
         raise EvalError("T001", f"unsupported unary - on {type_name(value)}", span)
     raise EvalError("T001", f"unknown unary operator {op}")
 

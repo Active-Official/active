@@ -1025,9 +1025,10 @@ class Parser:
             # must not hide an out-of-range literal (round-18 review).
             if tok.kind == T.INT:
                 number = tok.value
-                # A unit-suffixed integer may use the whole u64 range (a
-                # duration literal is a u64); a bare integer is i64.
-                limit = U64_MAX if tok.unit else I64_MAX
+                # A unit-suffixed integer may use the whole u64 range only
+                # for `ms` (a duration literal is a u64); every other unit
+                # and a bare integer stay i64 (round-19 review).
+                limit = U64_MAX if tok.unit == "ms" else I64_MAX
                 if number > limit:
                     self.diagnostics.append(
                         error(
@@ -1050,6 +1051,13 @@ class Parser:
                         )
                     )
                     number = sys.float_info.max
+            if tok.unit == "ms" and tok.kind == T.INT:
+                # An integer millisecond literal is exact in Rust (P38-F2);
+                # converting through f64 would round beyond 2^53
+                # (round-19 review).
+                return self.module.add(
+                    Node("literal", Value.duration(int(number)), span=tok.span)
+                )
             if tok.unit:
                 return self.module.add(
                     Node(

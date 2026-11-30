@@ -1013,5 +1013,125 @@ class ComprehensionAndMergeTests(unittest.TestCase):
         self.assertEqual(to_json_value(below.value), {"out": "0ms"})
 
 
+class NumericParityTests(unittest.TestCase):
+    """Round-18: exact numeric semantics shared with the Rust evaluator."""
+
+    def test_exact_integer_and_duration_ordering(self) -> None:
+        cases = [
+            ("out = 9007199254740992 < 9007199254740993\n", True),
+            ("out = 9007199254740993 > 9007199254740992.0\n", True),
+            (
+                "out = (9007199254740992ms + 1ms) > 9007199254740992ms\n",
+                True,
+            ),
+        ]
+        for source, expected in cases:
+            outcome = evaluate_source(source, "order")
+            self.assertEqual(outcome.diagnostics, [], source)
+            self.assertEqual(to_json_value(outcome.value), {"out": expected}, source)
+
+    def test_duration_scaling_and_division(self) -> None:
+        cases = [
+            ('out = "${1ms * 0.5}"\n', "1ms"),
+            ('out = "${5ms / 2}"\n', "3ms"),
+            ('out = "${2 * 1ms}"\n', "2ms"),
+            (
+                'out = "${(9007199254740992ms + 1ms) / 1ms}"\n',
+                "9007199254740993",
+            ),
+            (
+                'out = "${18446744073709551615ms / 1ms}"\n',
+                "9223372036854775807",
+            ),
+        ]
+        for source, expected in cases:
+            outcome = evaluate_source(source, "dur")
+            self.assertEqual(outcome.diagnostics, [], source)
+            self.assertEqual(to_json_value(outcome.value), {"out": expected}, source)
+
+    def test_duration_scaling_overflow_saturates_and_nan_is_t001(self) -> None:
+        huge = evaluate_source(
+            'out = "${18446744073709551615ms * 1.7976931348623157}"\n', "over"
+        )
+        self.assertEqual(huge.diagnostics, [])
+        self.assertEqual(to_json_value(huge.value), {"out": "18446744073709551615ms"})
+        negative = evaluate_source('out = "${1ms * -1}"\n', "neg")
+        self.assertEqual([d.code for d in negative.diagnostics], ["T001"])
+
+    def test_byte_negation_ties_and_saturation(self) -> None:
+        cases = [
+            ('out = "${-2.5B}"\n', "-3"),
+            ('out = "${-0.5B}"\n', "-1"),
+            ('out = "${-20000000TiB}"\n', "-9223372036854775807"),
+        ]
+        for source, expected in cases:
+            outcome = evaluate_source(source, "bytes")
+            self.assertEqual(outcome.diagnostics, [], source)
+            self.assertEqual(to_json_value(outcome.value), {"out": expected}, source)
+
+    def test_out_of_range_unit_literals_are_e023(self) -> None:
+        huge = "9" * 400
+        for suffix in (".0ms", ".0B", ".0Hz", ".0"):
+            outcome = evaluate_source(f'out = "${{{huge}{suffix}}}"\n', "range")
+            self.assertIsNone(outcome.value, suffix)
+            self.assertEqual([d.code for d in outcome.diagnostics], ["E023"], suffix)
+
+    def test_quantity_arithmetic_never_exports_infinity(self) -> None:
+        huge = "1" + "0" * 308 + ".0"
+        for expression in (f"{huge}Hz + {huge}Hz", f"{huge}Hz * 2"):
+            outcome = evaluate_source(f'out = "${{{expression}}}"\n', "inf")
+            self.assertIsNone(outcome.value, expression)
+            self.assertEqual(
+                [d.code for d in outcome.diagnostics], ["T001"], expression
+            )
+
+
+class DifferentialSchemaTests(unittest.TestCase):
+    """Round-18: the harness refuses to certify incomplete vectors."""
+
+    def test_an_mc_record_missing_projections_fails(self) -> None:
+        import diff
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "mc.jsonl"
+            dump.write_text(
+                json.dumps(
+                    {
+                        "family": 0,
+                        "case": 0,
+                        "source": "out = 1\n",
+                        "ok": True,
+                        "codes": [],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            passed, total, failures = diff.run_mc(dump)
+        self.assertEqual((passed, total), (0, 1))
+        self.assertTrue(failures)
+
+    def test_a_complete_mc_record_passes(self) -> None:
+        import diff
+
+        source = "out = 1\n"
+        outcome = evaluate_source(source, "mc-0-0")
+        record = {
+            "family": 0,
+            "case": 0,
+            "source": source,
+            "ok": True,
+            "codes": [],
+            "diag_records": [],
+            "content_hash": content_hash(outcome.value, seeds=outcome.seeds),
+            "value": to_json_value(outcome.value, seeds=outcome.seeds),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "mc.jsonl"
+            dump.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            passed, total, failures = diff.run_mc(dump)
+        self.assertEqual((passed, total, failures), (1, 1, []))
+
+
 if __name__ == "__main__":
     unittest.main()

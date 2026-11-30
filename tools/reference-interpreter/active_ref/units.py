@@ -192,21 +192,30 @@ def canonical_unit(unit: Unit) -> Unit:
     return UNITS[_CANONICAL_UNIT.get(unit.suffix, unit.suffix)]
 
 
-def _round_half_away(value: float) -> int:
-    """Rust's `f64::round`: halfway cases go away from zero (round(0.5) is 1).
+U64_MAX = 18446744073709551615
 
-    The fractional comparison is done without adding 0.5, which is not
-    exact: the largest float below 0.5 would otherwise round up.
+
+def _round_half_away(value: float) -> int:
+    """Rust's `f64::round` plus its saturating `as u64` cast.
+
+    `math.modf` splits the exact fractional part without the rounding that
+    `value - floor` introduces (the float just below 0.5 must round down).
+    NaN is not representable here; callers raise a controlled T001 first.
+    Infinities saturate like `scaled.round() as u64`.
     """
-    if not math.isfinite(value):
+    if math.isnan(value):
         return 0
-    floor = math.floor(value)
-    fraction = value - floor
-    if fraction > 0.5:
-        return floor + 1
-    if fraction < 0.5:
-        return floor
-    return floor + 1 if value >= 0 else floor
+    if value == math.inf:
+        return U64_MAX
+    if value == -math.inf:
+        return -U64_MAX
+    fraction, whole = math.modf(value)
+    whole_int = int(whole)
+    if fraction > 0:
+        return whole_int + 1 if fraction >= 0.5 else whole_int
+    if fraction < 0:
+        return whole_int - 1 if fraction <= -0.5 else whole_int
+    return whole_int
 
 
 def canonicalize(amount: float, unit: Unit) -> Canonical:
@@ -233,6 +242,7 @@ def canonical_amount(value: float, unit: Unit) -> float:
         return float(max(0, _round_half_away(value * unit.factor)))
     if unit.kind == "bytes":
         return float(max(0, _round_half_away(value * unit.factor)))
+
     if unit.suffix == "Cel":
         return value + 273.15
     if unit.suffix == "Fahr":

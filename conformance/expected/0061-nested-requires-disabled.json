@@ -1,0 +1,6 @@
+{
+  "server": {
+    "tls": false,
+    "cert": "c"
+  }
+}

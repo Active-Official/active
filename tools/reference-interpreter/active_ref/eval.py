@@ -20,6 +20,7 @@ from .units import (
     I64_MAX,
     I64_MIN,
     U64_MAX,
+    _round_half_away,
     affine_or_log,
     canonicalize,
     format_amount,
@@ -1480,14 +1481,14 @@ class Evaluator:
             result.material = material
             return result
         if kind == "quantity":
-            canon = canonicalize(float(node.value), node.unit)
-            if canon.kind == "duration":
-                return Value.duration(int(canon.value))
-            if canon.kind == "int":
-                return Value.integer(int(canon.value))
-            if canon.unit.suffix == "K" and canon.value < 0.0:
-                raise EvalError("T001", "value below absolute zero", node.span)
-            return Value.quantity(canon.value, canon.unit)
+            amount = float(node.value)
+            if amount < 0:
+                # A signed quantity literal canonicalizes its magnitude
+                # first and is then negated, exactly like Rust's unary
+                # minus outside the quantity node (round-18 review).
+                positive = self._canonical_quantity(abs(amount), node.unit, node.span)
+                return _unary("-", positive, node.span)
+            return self._canonical_quantity(amount, node.unit, node.span)
         if kind == "content_addressed":
             media = self.eval_node(node.children[0])
             data = self.eval_node(node.children[1])
@@ -1508,20 +1509,30 @@ class Evaluator:
             if node.unit.kind == "quantity" and node.unit.suffix in ("Cel", "Fahr")
             else op_span
         )
-        amount = -float(node.value)
-        unit = node.unit
-        if unit.kind == "duration":
-            if amount != 0:
+        if node.unit.suffix in ("Cel", "Fahr"):
+            # Affine temperatures take the sign in source spelling, before
+            # the affine conversion (Rust renders -40Fahr as 233.15K); the
+            # absolute floor still applies to the resulting Kelvin value
+            # (round-18 review).
+            canon = canonicalize(-float(node.value), node.unit)
+            if canon.unit.suffix == "K" and canon.value < 0.0:
+                raise EvalError(
+                    "T001", "negation produced a value below absolute zero", span
+                )
+            return Value.quantity(canon.value, canon.unit)
+        if node.unit.kind == "duration":
+            positive = canonicalize(float(node.value), node.unit)
+            if int(positive.value) != 0:
                 raise EvalError("T001", "negated duration", span)
             return Value.duration(0)
-        if unit.kind == "bytes":
-            return Value.integer(_clamp_i64(round(amount * unit.factor)))
-        canon = canonicalize(amount, unit)
-        if canon.unit.suffix == "K" and canon.value < 0.0:
-            raise EvalError(
-                "T001", "negation produced a value below absolute zero", span
-            )
-        return Value.quantity(canon.value, canon.unit)
+        if node.unit.kind == "bytes":
+            # Canonicalize the positive magnitude, then negate the integer:
+            # rounding a negative scaled float independently would round
+            # ties the wrong way (round-18 review).
+            positive = canonicalize(float(node.value), node.unit)
+            return Value.integer(_clamp_i64(-int(positive.value)))
+        positive = canonicalize(float(node.value), node.unit)
+        return _unary("-", Value.quantity(positive.value, positive.unit), span)
 
     def _secret_literals(self) -> list[str]:
         out: list[str] = []
@@ -1610,6 +1621,17 @@ class Evaluator:
                 "blake3:" + hasher.hexdigest(), len(payload), media_text, tainted, None
             )
         )
+
+    def _canonical_quantity(self, amount: float, unit, span: Span | None) -> Value:
+        """One quantity literal's canonical value (round-18 review)."""
+        canon = canonicalize(amount, unit)
+        if canon.kind == "duration":
+            return Value.duration(int(canon.value))
+        if canon.kind == "int":
+            return Value.integer(int(canon.value))
+        if canon.unit.suffix == "K" and canon.value < 0.0:
+            raise EvalError("T001", "value below absolute zero", span)
+        return Value.quantity(canon.value, canon.unit)
 
     def _interpolate_value(self, value: Value) -> str:
         if value.kind in ("string",):
@@ -1971,10 +1993,18 @@ def _static_value(
     if node.kind == "literal":
         return node.value
     if node.kind == "quantity":
-        canon = canonicalize(float(node.value), node.unit)
+        amount = float(node.value)
+        negated = amount < 0
+        canon = canonicalize(abs(amount), node.unit)
         if canon.unit is not None and canon.unit.suffix == "K" and canon.value < 0.0:
             return None
-        return _canonical_value(canon)
+        value = _canonical_value(canon)
+        if not negated:
+            return value
+        try:
+            return _unary("-", value, node.span)
+        except EvalError:
+            return None
     if node.kind == "env":
         # An absent name is unknown, not null: a default or a host
         # fallback may supply it (round-16 review).
@@ -2214,7 +2244,10 @@ def _binary_op(op: str, left: Value, right: Value, span: Span | None) -> Value:
     if left.kind in ("int", "float") and right.kind == "duration" and op == "/":
         if right.data == 0:
             raise EvalError("T001", "division by zero", span)
-        return _float_result(float(left.data) / (float(right.data) / 1000.0))
+        return _float_result(float(left.data) * 1000.0 / float(right.data))
+    if left.kind in ("int", "float") and right.kind == "duration" and op == "*":
+        # A scalar times a duration is symmetric (spec 3.3, round-18).
+        return _duration_arith(op, right, left, span)
     if left.kind == "duration":
         return _duration_arith(op, left, right, span)
     if left.kind == "quantity":
@@ -2241,6 +2274,24 @@ def _int_arith(op: str, a: int, b: int, span: Span | None) -> Value:
     raise EvalError("T001", f"unsupported operator {op}")
 
 
+def _scale_dur(ms: int, factor: float, span: Span | None) -> int:
+    """Rust's `scale_dur`: exact integral factors, half-away otherwise.
+
+    Negative results are refused (not clamped to zero), NaN is a controlled
+    T001, and positive overflow saturates at u64::MAX (round-18 review).
+    """
+    if math.isnan(factor):
+        raise EvalError("T001", "float operation produced NaN", span)
+    if math.isfinite(factor) and factor.is_integer() and 0 <= factor <= float(U64_MAX):
+        return min(U64_MAX, ms * int(factor))
+    scaled = float(ms) * factor
+    if math.isnan(scaled):
+        raise EvalError("T001", "float operation produced NaN", span)
+    if scaled < 0:
+        raise EvalError("T001", "negative duration result", span)
+    return min(U64_MAX, _round_half_away(scaled))
+
+
 def _duration_arith(op: str, left: Value, right: Value, span: Span | None) -> Value:
     a = int(left.data)
     if op in ("+", "-") and right.kind == "duration":
@@ -2250,21 +2301,17 @@ def _duration_arith(op: str, left: Value, right: Value, span: Span | None) -> Va
             raise EvalError("T001", "negative duration result", span)
         return Value.duration(_clamp_u64(result))
     if op == "*" and right.kind in ("int", "float"):
-        result = a * float(right.data)
-        if result < 0:
-            raise EvalError("T001", "negative duration result", span)
-        return Value.duration(_clamp_u64(round(result)))
+        return Value.duration(_scale_dur(a, float(right.data), span))
     if op == "/" and right.kind in ("int", "float"):
         if right.data == 0:
             raise EvalError("T001", "division by zero", span)
-        result = a / float(right.data)
-        if result < 0:
-            raise EvalError("T001", "negative duration result", span)
-        return Value.duration(_clamp_u64(round(result)))
+        return Value.duration(_scale_dur(a, 1.0 / float(right.data), span))
     if op == "/" and right.kind == "duration":
         if right.data == 0:
             raise EvalError("T001", "division by zero", span)
-        return Value.integer(int(a / int(right.data)))
+        # Nonnegative exact integer division, clamped to the Int storage
+        # range like Rust's i64::try_from(..).unwrap_or(i64::MAX).
+        return Value.integer(_clamp_i64(a // int(right.data)))
     raise _type_error(op, left, right, span)
 
 
@@ -2276,13 +2323,13 @@ def _quantity_arith(op: str, left: Value, right: Value, span: Span | None) -> Va
             raise _type_error(op, left, right, span)
         b = right.data
         result = left.data + b if op == "+" else left.data - b
-        return Value.quantity(result, left.unit)
+        return _quantity_result(result, left.unit, span)
     if op == "*" and right.kind in ("int", "float"):
-        return Value.quantity(float(left.data) * float(right.data), left.unit)
+        return _quantity_result(float(left.data) * float(right.data), left.unit, span)
     if op == "/" and right.kind in ("int", "float"):
         if right.data == 0:
             raise EvalError("T001", "division by zero", span)
-        return Value.quantity(float(left.data) / float(right.data), left.unit)
+        return _quantity_result(float(left.data) / float(right.data), left.unit, span)
     if op == "/" and right.kind == "quantity":
         if not same_dimension(left.unit, right.unit):
             raise _type_error(op, left, right, span)
@@ -2292,18 +2339,29 @@ def _quantity_arith(op: str, left: Value, right: Value, span: Span | None) -> Va
     raise _type_error(op, left, right, span)
 
 
+def _quantity_result(value: float, unit, span: Span | None) -> Value:
+    """Quantity arithmetic never produces NaN or infinity (round-18)."""
+    if not math.isfinite(value):
+        raise EvalError("T001", "quantity arithmetic produced a non-finite value", span)
+    return Value.quantity(value, unit)
+
+
 def _compare(op: str, left: Value, right: Value, span: Span | None) -> bool:
-    if left.kind in ("int", "float") and right.kind in ("int", "float"):
-        a = float(left.data)
-        b = float(right.data)
-    elif (
-        left.kind == "duration"
-        and right.kind == "duration"
-        or left.kind == "quantity"
-        and right.kind == "quantity"
-        and same_dimension(left.unit, right.unit)
+    # Exact comparison (spec/specification.md 3.3): Python's native
+    # int/int and int/float comparisons are exact beyond 2^53, so do not
+    # coerce to float (round-18 review).
+    if (
+        left.kind in ("int", "float")
+        and right.kind in ("int", "float")
+        or (
+            left.kind == "duration"
+            and right.kind == "duration"
+            or left.kind == "quantity"
+            and right.kind == "quantity"
+            and same_dimension(left.unit, right.unit)
+        )
     ):
-        a, b = float(left.data), float(right.data)
+        a, b = left.data, right.data
     else:
         raise _type_error(op, left, right, span)
     if op == "<":

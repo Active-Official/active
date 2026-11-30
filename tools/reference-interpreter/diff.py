@@ -265,6 +265,11 @@ def run_corpus(
                 outcome.value is not None
                 and to_json_value(outcome.value, seeds=outcome.seeds) == expected
             )
+        elif outcome.value is not None:
+            # Fail closed (conformance/NORMALIZATION.md): a case that
+            # produces a value must carry an `expected/` sidecar; otherwise
+            # its tree would be certified unexamined (round-18 review).
+            value_ok = False
         if code_ok and value_ok:
             passed += 1
         else:
@@ -295,10 +300,27 @@ def run_mc(dump_path: Path) -> tuple[int, int, list[str]]:
         failures.extend(scan_dump_messages(case_id, record, outcome.seeds))
         got_codes = codes(outcome)
         want_codes = sorted(record.get("codes") or [])
+        # Validate the dump schema before comparing: a record that omits a
+        # projection cannot certify it (round-18 review).
+        succeeded = bool(record.get("ok"))
+        schema_issues: list[str] = []
+        if "diag_records" not in record:
+            schema_issues.append("missing diag_records")
+        if succeeded:
+            if record.get("content_hash") is None:
+                schema_issues.append("missing content_hash")
+            if record.get("value") is None:
+                schema_issues.append("missing value")
+        else:
+            if record.get("content_hash") is not None:
+                schema_issues.append("failed record carries content_hash")
+            if record.get("value") is not None:
+                schema_issues.append("failed record carries value")
+        schema_ok = not schema_issues
         records_ok = True
         if "diag_records" in record:
             records_ok = diag_records(outcome) == record["diag_records"]
-        ok_ok = (outcome.value is not None) == bool(record.get("ok"))
+        ok_ok = (outcome.value is not None) == succeeded
         hash_ok = True
         if record.get("content_hash") is not None:
             hash_ok = (
@@ -312,13 +334,21 @@ def run_mc(dump_path: Path) -> tuple[int, int, list[str]]:
                 outcome.value is not None
                 and to_json_value(outcome.value, seeds=outcome.seeds) == record["value"]
             )
-        if got_codes == want_codes and records_ok and ok_ok and hash_ok and value_ok:
+        if (
+            got_codes == want_codes
+            and records_ok
+            and ok_ok
+            and hash_ok
+            and value_ok
+            and schema_ok
+        ):
             passed += 1
         else:
             failures.append(
                 f"{case_id}: codes {got_codes} want {want_codes}; "
                 f"records_ok={records_ok}; ok_ok={ok_ok}; "
-                f"hash_ok={hash_ok}; value_ok={value_ok}"
+                f"hash_ok={hash_ok}; value_ok={value_ok}; "
+                f"schema={schema_issues}"
             )
     return passed, total, failures
 

@@ -27,7 +27,7 @@ from .model import (
     SchemaType,
     Value,
 )
-from .units import I64_MAX, UNITS
+from .units import I64_MAX, U64_MAX, UNITS
 
 I64_MIN = -(2**63)
 
@@ -1021,17 +1021,14 @@ class Parser:
             return self._string_node(tok)
         if tok.kind in (T.INT, T.FLOAT):
             self.cur.next()
-            if tok.unit:
-                return self.module.add(
-                    Node(
-                        "quantity",
-                        value=float(tok.value),
-                        unit=UNITS[tok.unit],
-                        span=tok.span,
-                    )
-                )
+            # Range-check the token before the unit branch: a unit suffix
+            # must not hide an out-of-range literal (round-18 review).
             if tok.kind == T.INT:
-                if tok.value > I64_MAX:
+                number = tok.value
+                # A unit-suffixed integer may use the whole u64 range (a
+                # duration literal is a u64); a bare integer is i64.
+                limit = U64_MAX if tok.unit else I64_MAX
+                if number > limit:
                     self.diagnostics.append(
                         error(
                             "E023",
@@ -1040,25 +1037,34 @@ class Parser:
                             file=self.name,
                         )
                     )
-                    return self.module.add(
-                        Node("literal", Value.integer(I64_MAX), span=tok.span)
+                    number = limit
+            else:
+                number = float(tok.value)
+                if math.isinf(number):
+                    self.diagnostics.append(
+                        error(
+                            "E023",
+                            "float literal out of range; saturating",
+                            span=tok.span,
+                            file=self.name,
+                        )
                     )
+                    number = sys.float_info.max
+            if tok.unit:
                 return self.module.add(
-                    Node("literal", Value.integer(tok.value), span=tok.span)
-                )
-            value = float(tok.value)
-            if math.isinf(value):
-                self.diagnostics.append(
-                    error(
-                        "E023",
-                        "float literal out of range; saturating",
+                    Node(
+                        "quantity",
+                        value=float(number),
+                        unit=UNITS[tok.unit],
                         span=tok.span,
-                        file=self.name,
                     )
                 )
-                value = sys.float_info.max
+            if tok.kind == T.INT:
+                return self.module.add(
+                    Node("literal", Value.integer(number), span=tok.span)
+                )
             return self.module.add(
-                Node("literal", Value.floating(value), span=tok.span)
+                Node("literal", Value.floating(number), span=tok.span)
             )
         if tok.kind == T.BOOL:
             self.cur.next()

@@ -1413,6 +1413,42 @@ const MAX_STATIC_BYTES: usize = 16 * 1024 * 1024;
 /// Recursion bound for one chain. Cycles are detected exactly by the
 /// `visiting` set; this keeps a crafted deep chain off the stack.
 /// Exceeding it fails the whole analysis closed, like the other bounds.
+/// The static scalar value of a node, for material-text seeding: literals,
+/// quantities, unary and binary constant expressions, and references to
+/// them. `None` when any part needs runtime input (env, a call, a binding
+/// that is not statically known), a cycle is met, or a fold is invalid.
+fn static_value(module: &Module, id: NodeId, depth: usize) -> Option<Value> {
+    if depth > MAX_STATIC_DEPTH {
+        return None;
+    }
+    match module.get(id)? {
+        Node::Literal(value) => Some(value.clone()),
+        Node::Quantity { value, unit } => {
+            let Node::Literal(number @ (Value::Int(_) | Value::Float(_))) = module.get(*value)?
+            else {
+                return None;
+            };
+            crate::eval::normalize_quantity(number, unit).ok()
+        }
+        Node::Unary { op, expr } => {
+            let inner = static_value(module, *expr, depth + 1)?;
+            crate::eval::eval_unary(*op, &inner).ok()
+        }
+        Node::Binary { op, lhs, rhs } => {
+            let left = static_value(module, *lhs, depth + 1)?;
+            let right = static_value(module, *rhs, depth + 1)?;
+            crate::eval::eval_binary(*op, &left, &right).ok()
+        }
+        Node::Ref(target) => static_value(module, *target, depth + 1),
+        Node::Ident(name) => {
+            let target = *module.bindings.get(name)?;
+            static_value(module, target, depth + 1)
+        }
+        Node::Semantic { inner, .. } => static_value(module, *inner, depth + 1),
+        _ => None,
+    }
+}
+
 const MAX_STATIC_DEPTH: usize = 1024;
 
 /// The interpolation text of a scalar literal, exactly as the evaluator
@@ -1481,34 +1517,18 @@ impl StaticStrings {
             return None;
         }
         let resolved: Option<Rc<str>> = match module.get(id) {
-            Some(Node::Literal(value)) => static_literal_text(value).and_then(|text| {
+            // Only text-producing nodes seed material *text*. A bare number
+            // has no string form to copy; its value matters only inside an
+            // interpolation, where the Interpolate arm renders it
+            // (round-15 review).
+            Some(Node::Literal(Value::String(text))) => {
                 if self.charge(text.len()) {
-                    Some(Rc::from(text))
+                    Some(Rc::from(text.as_str()))
                 } else {
                     None
                 }
-            }),
-            Some(Node::Ref(target)) => self.get_at(module, *target, depth + 1),
-            Some(Node::Quantity { value, unit }) => {
-                // A quantity literal is its own node kind: fold the child
-                // number, normalize exactly as evaluation does, and render
-                // the canonical value (round-15 review).
-                let resolved = match module.get(*value) {
-                    Some(Node::Literal(number @ (Value::Int(_) | Value::Float(_)))) => {
-                        crate::eval::normalize_quantity(number, unit)
-                            .ok()
-                            .and_then(|value| static_literal_text(&value))
-                    }
-                    _ => None,
-                };
-                resolved.and_then(|text| {
-                    if self.charge(text.len()) {
-                        Some(Rc::from(text))
-                    } else {
-                        None
-                    }
-                })
             }
+            Some(Node::Ref(target)) => self.get_at(module, *target, depth + 1),
             Some(Node::Ident(name)) => match module.bindings.get(name) {
                 Some(target) => self.get_at(module, *target, depth + 1),
                 None => None,
@@ -1527,7 +1547,15 @@ impl StaticStrings {
                             out.push_str(text);
                         }
                         crate::ir::InterpPart::Expr(expr) => {
-                            match self.get_at(module, *expr, depth + 1) {
+                            let text = self.get_at(module, *expr, depth + 1).or_else(|| {
+                                // A numeric or arithmetic part has no
+                                // text of its own but renders inside the
+                                // interpolation (`2 + 3` is `5`).
+                                static_value(module, *expr, depth + 1)
+                                    .and_then(|value| static_literal_text(&value))
+                                    .map(Rc::from)
+                            });
+                            match text {
                                 // The child charged its own text; the
                                 // concatenation adds the same bytes
                                 // again to the retained output.

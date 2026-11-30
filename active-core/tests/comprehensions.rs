@@ -429,6 +429,45 @@ fn a_quantity_locator_text_is_folded() {
 }
 
 #[test]
+fn a_constant_expression_locator_text_is_folded() {
+    // Interpolation can embed an expression; the fold renders it exactly as
+    // evaluation does, so a copy of the computed secret conflicts
+    // (round-15 review).
+    for (src, copy) in [
+        (
+            "let t = secret(\"x${2 + 3}\")\nlet a = { x = \"x5\" }\n\
+             let b = { x = \"x5\" }\nout = a + b\n",
+            "x5",
+        ),
+        (
+            "let t = secret(\"y${-5}\")\nlet a = { x = \"y-5\" }\n\
+             let b = { x = \"y-5\" }\nout = a + b\n",
+            "y-5",
+        ),
+    ] {
+        let module = parse(src, "comp").expect("parses");
+        let (value, diags) = Engine::new().evaluate(&module).expect("resilient");
+        assert!(
+            diags.iter().any(|d| d.code == "E046"),
+            "the copy {copy} must conflict: {diags:?}"
+        );
+        assert!(active_core::convert::value_to_pretty_json(&value).contains("***SECRET***"));
+    }
+}
+
+#[test]
+fn a_bare_number_locator_does_not_redact_its_digits() {
+    // Only text-producing contexts seed text: a numeric locator has no
+    // string form to copy, so the string "7" elsewhere stays readable
+    // (round-15 over-redaction control).
+    let src = "let s = secret(7)\nlabel = \"7\"\n";
+    let module = parse(src, "comp").expect("parses");
+    let (value, _) = Engine::new().evaluate(&module).expect("resilient");
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("\"label\": \"7\""), "{json}");
+}
+
+#[test]
 fn a_material_env_copy_is_never_compared_raw() {
     // A plain literal that reproduces a material env value is a copy of
     // material: two such copies must conflict like a secret would, and the

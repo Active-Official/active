@@ -926,6 +926,34 @@ class ComprehensionAndMergeTests(unittest.TestCase):
             to_json_value(blob.value)["b"]["$active.blob"]["tainted"], True
         )
 
+    def test_constant_expression_locator_text_is_folded(self) -> None:
+        for source, copy in [
+            (
+                'let t = secret("x${2 + 3}")\n'
+                'let a = { x = "x5" }\n'
+                'let b = { x = "x5" }\n'
+                "out = a + b\n",
+                "x5",
+            ),
+            (
+                'let t = secret("y${-5}")\n'
+                'let a = { x = "y-5" }\n'
+                'let b = { x = "y-5" }\n'
+                "out = a + b\n",
+                "y-5",
+            ),
+        ]:
+            outcome = evaluate_source(source, "merge-expr")
+            self.assertEqual(records(outcome), [("E046", "x")], copy)
+            self.assertEqual(
+                to_json_value(outcome.value), {"out": {"x": "***SECRET***"}}
+            )
+
+    def test_a_bare_number_locator_does_not_redact_its_digits(self) -> None:
+        outcome = evaluate_source('let s = secret(7)\nlabel = "7"\n', "num")
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(to_json_value(outcome.value), {"label": "7"})
+
 
 if __name__ == "__main__":
     unittest.main()

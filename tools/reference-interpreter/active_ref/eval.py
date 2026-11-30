@@ -1931,29 +1931,59 @@ def _static_value_text(value: Value) -> str | None:
     return None
 
 
-def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
-    """Static interpolation text of a node, as the evaluator renders it."""
+def _canonical_value(canon) -> Value:
+    """The value a canonicalized quantity becomes in evaluation."""
+    if canon.kind == "duration":
+        return Value.duration(int(canon.value))
+    if canon.kind == "int":
+        return Value.integer(int(canon.value))
+    return Value.quantity(canon.value, canon.unit)
+
+
+def _static_value(module: Module, node_id: int, seen: set[int]) -> Value | None:
+    """Static scalar value of a node, for material-text seeding.
+
+    Literals, quantities, unary and binary constant expressions, and
+    references to them. `None` when any part needs runtime input, a cycle
+    is met, or the fold would fail in evaluation.
+    """
     node = module.get(node_id)
     if node.kind == "literal":
-        return _static_value_text(node.value)
+        return node.value
     if node.kind == "quantity":
-        # A quantity literal is its own node kind; evaluation canonicalizes
-        # it (bytes, duration, or a canonical unit) before rendering
-        # (round-15 review).
         canon = canonicalize(float(node.value), node.unit)
-        if canon.kind == "duration":
-            return f"{int(canon.value)}ms"
-        if canon.kind == "int":
-            return str(int(canon.value))
         if canon.unit is not None and canon.unit.suffix == "K" and canon.value < 0.0:
             return None
-        return format_amount(canon.value, canon.unit)
+        return _canonical_value(canon)
+    if node.kind == "unary":
+        inner = _static_value(module, node.children[0], seen)
+        if inner is None:
+            return None
+        try:
+            return _unary(node.op, inner, node.span)
+        except EvalError:
+            return None
+    if node.kind == "binary":
+        left = _static_value(module, node.children[0], seen)
+        right = _static_value(module, node.children[1], seen)
+        if left is None or right is None:
+            return None
+        try:
+            return _binary(node.op, left, right, node.span)
+        except EvalError:
+            return None
     if node.kind == "ident":
         target = getattr(module, "ident_target", {}).get(node_id)
         if target is None or target in seen:
             return None
         seen.add(target)
-        return _static_text(module, target, seen)
+        return _static_value(module, target, seen)
+    return None
+
+
+def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
+    """Static interpolation text of a node, as the evaluator renders it."""
+    node = module.get(node_id)
     if node.kind == "interpolate":
         out: list[str] = []
         for kind, part in node.parts:
@@ -1965,7 +1995,10 @@ def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
                     return None
                 out.append(text)
         return "".join(out)
-    return None
+    value = _static_value(module, node_id, seen)
+    if value is None:
+        return None
+    return _static_value_text(value)
 
 
 def _static_float_text(value: float) -> str:
@@ -1992,9 +2025,6 @@ def _structural_material_texts(module: Module, env: dict[str, str | None]) -> li
     for node_id, node in enumerate(module.nodes):
         if node.kind != "secret" or not node.children:
             continue
-        folded = _static_text(module, node.children[0], set())
-        if folded:
-            texts.append(folded)
         seen: set[int] = set()
         stack = [node.children[0]]
         while stack:
@@ -2003,7 +2033,14 @@ def _structural_material_texts(module: Module, env: dict[str, str | None]) -> li
                 continue
             seen.add(current_id)
             current = module.nodes[current_id]
-            if current.kind == "literal" and current.value.kind == "string":
+            if current.kind == "interpolate":
+                # Only text-producing nodes seed text: a bare number has no
+                # string form, but an interpolation of numbers does
+                # (round-15 review).
+                folded = _static_text(module, current_id, set())
+                if folded:
+                    texts.append(folded)
+            elif current.kind == "literal" and current.value.kind == "string":
                 texts.append(current.value.data)
             elif current.kind == "env":
                 name = (current.name or "").upper()

@@ -502,6 +502,25 @@ fn a_quantity_locator_text_taints_a_blob() {
 }
 
 #[test]
+fn a_constant_expression_locator_text_taints_a_blob() {
+    // A payload embedding the computed text of an interpolated expression
+    // (`2 + 3`) is tainted (round-15 review).
+    let src = "token = secret(\"x${2 + 3}\")\nb = blob(\"text/plain\", \"aax5bb\")\n";
+    let module = parse(src, "blob").expect("must parse");
+    let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    match &value {
+        Value::Table(map) => match map.get("b") {
+            Some(Value::Blob { tainted, .. }) => {
+                assert!(*tainted, "a constant-expression secret must taint")
+            }
+            other => panic!("blob expected: {other:?}"),
+        },
+        other => panic!("table expected: {other:?}"),
+    }
+}
+
+#[test]
 fn a_short_authored_secret_taints_a_blob() {
     // The constructor's any-length rule covers an authored secret: a
     // one-byte secret embedded in a payload taints it (round-14 review).

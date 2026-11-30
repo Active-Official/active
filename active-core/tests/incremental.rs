@@ -860,6 +860,63 @@ fn a_changed_lazy_material_value_invalidates_the_memo() {
 }
 
 #[test]
+fn a_blob_salt_change_clears_the_memo() {
+    // A tainted blob's identity is salted by the host override or a
+    // document digest. Neither enters a node fingerprint, so the memo
+    // configuration must carry the effective salt or a warm hit serves an
+    // identity from the previous salt.
+    let src = "s = secret(\"payload\")\nb = blob(\"text/plain\", \"payload\")\n";
+    let module = parse(src, "inc").expect("parses");
+    let mut memo = IncrementalMemo::default();
+    let mut first = Engine::hermetic();
+    first.blob_salt = Some([1u8; 32]);
+    let (warm, _) = first
+        .evaluate_incremental(&module, &mut memo)
+        .expect("warm");
+    let mut second = Engine::hermetic();
+    second.blob_salt = Some([2u8; 32]);
+    let (value, _) = second
+        .evaluate_incremental(&module, &mut memo)
+        .expect("warm under the new salt");
+    let (fresh, _) = second.evaluate(&module).expect("fresh");
+    assert_eq!(
+        json(&value),
+        json(&fresh),
+        "a salt change must not serve an old blob identity"
+    );
+    assert_ne!(
+        json(&warm),
+        json(&value),
+        "the identity must actually depend on the salt"
+    );
+}
+
+#[test]
+fn an_edit_that_changes_the_document_salt_refreshes_a_tainted_blob() {
+    // Without a host override the salt digests the document; an edit
+    // elsewhere changes it. The blob's own fingerprint cannot see that,
+    // so the configuration carries the effective salt too.
+    let src = "s = secret(\"payload\")\nb = blob(\"text/plain\", \"payload\")\nother = 1\n";
+    let edited = src.replace("other = 1", "other = 2");
+    let module = parse(src, "inc").expect("parses");
+    let edited_module = parse(&edited, "inc").expect("parses");
+    let engine = Engine::hermetic();
+    let mut memo = IncrementalMemo::default();
+    engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("warm");
+    let (value, _) = engine
+        .evaluate_incremental(&edited_module, &mut memo)
+        .expect("warm after the edit");
+    let (fresh, _) = engine.evaluate(&edited_module).expect("fresh");
+    assert_eq!(
+        json(&value),
+        json(&fresh),
+        "the blob identity must match a cold run after an edit"
+    );
+}
+
+#[test]
 fn a_warm_memo_hit_replays_table_merge_provenance() {
     // `+` records provenance as an evaluation side effect. While a recorder
     // is active a memo hit is bypassed, so a warm audit sees the same

@@ -2043,6 +2043,11 @@ type MemoConfig = (
     bool,
     bool,
     crate::authority::CapabilitySet,
+    // Effective tainted-blob salt (host override or document digest),
+    // present only when the document builds a blob. A blob's identity
+    // depends on it but no node fingerprint does, so a salt change must
+    // clear the store.
+    Option<[u8; 32]>,
 );
 
 /// Memo store for incremental evaluation (C-055, spec/performance.md
@@ -3146,6 +3151,17 @@ impl Engine {
             self.pure,
             // L-P35: a different authority set may refuse the document.
             self.capabilities,
+            // A tainted blob's identity is salted by the host override or a
+            // document digest. Both are invisible to node fingerprints, so
+            // a warm hit could serve an identity from the previous salt.
+            module
+                .arena
+                .iter()
+                .any(|node| matches!(node, Node::ContentAddressed { .. }))
+                .then(|| {
+                    self.blob_salt
+                        .unwrap_or_else(|| crate::blob::document_salt(module))
+                }),
         );
         if memo.config.as_ref() != Some(&token) {
             memo.map.clear();

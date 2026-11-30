@@ -1922,11 +1922,13 @@ def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
         if value.kind == "int":
             return str(value.data)
         if value.kind == "float":
-            return repr(value.data)
+            return _static_float_text(value.data)
         if value.kind == "bool":
             return "true" if value.data else "false"
         if value.kind == "duration":
             return f"{value.data}ms"
+        if value.kind == "quantity":
+            return format_amount(value.data, value.unit)
         if value.kind == "null":
             return "null"
         return None
@@ -1948,6 +1950,17 @@ def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
                 out.append(text)
         return "".join(out)
     return None
+
+
+def _static_float_text(value: float) -> str:
+    """A float as interpolation renders it (same rules as `_interpolate_value`)."""
+    if not math.isfinite(value):
+        return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+    if value == int(value):
+        return str(int(value))
+    from .export import float_text
+
+    return float_text(value)
 
 
 def _structural_material_texts(module: Module, env: dict[str, str | None]) -> list[str]:

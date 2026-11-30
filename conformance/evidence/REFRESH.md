@@ -13,7 +13,7 @@ SHA-256 pin for each unchanged artifact.
 | `output-schema.log` | `python conformance/evidence/output_schema_check.py` | `1647A4418EF38296` | regenerated for L-P16 (2026-11-18); 11/11 outputs (diff, plan, and plan-receipt added) |
 | `catalog-diff.log` | `python conformance/evidence/catalog_diff.py` | `D5A909141B29AC94` | byte-identical to the `e06df6d` capture; 89/90/0 |
 | `agentkit-eval.json` / `agentkit.log` | `python agent-kit/eval/run.py --out conformance/evidence/agentkit-eval.json` | `1B40F36277FE5158` | byte-identical to the `204af76` capture; `ok: true` |
-| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `81FFC4407038FB38` (`.json`), `9F9D55879A21CFBD` (`.log`) | regenerated at `9d8d96e` (2026-11-29, L-P12); 28/28 pass, 0 skipped, 90 cases / 12 pinned |
+| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `81FFC4407038FB38` (`.json`), `00431E8076A49F4A` (`.log`) | regenerated at `ca2f762` (2026-11-30, L-P12); 28/28 pass, 0 skipped, 90 cases / 12 pinned |
 | `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | - | regenerated; 3,250 tests, all exit 0 |
 | `harness-tests.log` | `test_run.py`, `test_diff_vectors.py`, `run.py --self-check`, `test_capability.py`, `test_short_circuit.py` | - | regenerated |
 | `miri.log` | `cargo +nightly miri test -p active-core --lib trace::` and `--lib blob` | - | regenerated; 3/3 and 3/3 |

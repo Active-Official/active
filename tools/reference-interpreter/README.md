@@ -48,6 +48,16 @@ residuals are filed in `audit-pack/BLOCKS-L-P37.md` (sender signature
 verification, T006 cap, receipt-budget equality, exact nested patch
 accounting, wall clock).
 
+One export-fidelity residual is deliberate and visible in the L-P12 work:
+the oracle models authored secret values, material env text, and static
+locator folds for merges and blobs, but it does not yet redact a *derived*
+structural value (an operator or interpolation over a locator) from the
+final exported tree, and plain copies of authored secret text stay raw in
+the export. The shipped engine redacts both. No corpus or Monte Carlo
+family exercises those shapes, so the differential stays faithful; a new
+family that does should land with export-side redaction in the oracle
+first.
+
 ## Layout
 
 ```

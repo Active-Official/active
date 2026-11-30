@@ -192,14 +192,21 @@ def canonical_unit(unit: Unit) -> Unit:
     return UNITS[_CANONICAL_UNIT.get(unit.suffix, unit.suffix)]
 
 
+def _round_half_away(value: float) -> int:
+    """Rust's `f64::round`: halfway cases go away from zero (round(0.5) is 1)."""
+    if value >= 0:
+        return math.floor(value + 0.5)
+    return math.ceil(value - 0.5)
+
+
 def canonicalize(amount: float, unit: Unit) -> Canonical:
     """Canonical form of a non-negative literal amount in `unit`."""
     if unit.kind == "duration":
-        ms = round(amount * unit.factor)
+        ms = _round_half_away(amount * unit.factor)
         return Canonical("duration", float(_clamp_u64(ms)))
     if unit.kind == "bytes":
-        n = round(amount * unit.factor)
-        return Canonical("int", float(_clamp_i64(n)))
+        n = _round_half_away(amount * unit.factor)
+        return Canonical("int", float(_clamp_u64(n)))
     if unit.special == "percent":
         return Canonical("quantity", amount * unit.factor, canonical_unit(unit))
     if unit.suffix == "Cel":
@@ -212,9 +219,9 @@ def canonicalize(amount: float, unit: Unit) -> Canonical:
 def canonical_amount(value: float, unit: Unit) -> float:
     """Canonical numeric magnitude for a value already in `unit`."""
     if unit.kind == "duration":
-        return float(round(value * unit.factor))
+        return float(max(0, _round_half_away(value * unit.factor)))
     if unit.kind == "bytes":
-        return float(round(value * unit.factor))
+        return float(max(0, _round_half_away(value * unit.factor)))
     if unit.suffix == "Cel":
         return value + 273.15
     if unit.suffix == "Fahr":
@@ -243,9 +250,9 @@ def format_amount(value: float, unit: Unit) -> str:
     if unit.suffix == "%":
         return _number(value * 100.0) + "%"
     if unit.kind == "duration":
-        return str(round(value)) + unit.suffix
+        return str(_round_half_away(value)) + unit.suffix
     if unit.kind == "bytes":
-        return str(round(value)) + unit.suffix
+        return str(_round_half_away(value)) + unit.suffix
     return _number(value) + unit.suffix
 
 

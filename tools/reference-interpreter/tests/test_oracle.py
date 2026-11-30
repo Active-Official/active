@@ -929,17 +929,21 @@ class ComprehensionAndMergeTests(unittest.TestCase):
     def test_constant_expression_locator_text_is_folded(self) -> None:
         for source, copy in [
             (
-                'let t = secret("x${2 + 3}")\n'
-                'let a = { x = "x5" }\n'
-                'let b = { x = "x5" }\n'
-                "out = a + b\n",
+                (
+                    'let t = secret("x${2 + 3}")\n'
+                    'let a = { x = "x5" }\n'
+                    'let b = { x = "x5" }\n'
+                    "out = a + b\n"
+                ),
                 "x5",
             ),
             (
-                'let t = secret("y${-5}")\n'
-                'let a = { x = "y-5" }\n'
-                'let b = { x = "y-5" }\n'
-                "out = a + b\n",
+                (
+                    'let t = secret("y${-5}")\n'
+                    'let a = { x = "y-5" }\n'
+                    'let b = { x = "y-5" }\n'
+                    "out = a + b\n"
+                ),
                 "y-5",
             ),
         ]:
@@ -953,6 +957,52 @@ class ComprehensionAndMergeTests(unittest.TestCase):
         outcome = evaluate_source('let s = secret(7)\nlabel = "7"\n', "num")
         self.assertEqual(outcome.diagnostics, [])
         self.assertEqual(to_json_value(outcome.value), {"label": "7"})
+
+    def test_a_derived_value_from_a_locator_is_material(self) -> None:
+        # The upward closure: a comparison that reads a locator-reachable
+        # value is material, so two copies in a union conflict in the
+        # shipped engine (round-15 review).
+        outcome = evaluate_source(
+            'pw = "hunter2"\nk = secret(pw)\nguess = pw == "hunter2"\n'
+            "a = { x = guess }\nb = { x = guess }\nout = a + b\n",
+            "merge-derived",
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        self.assertEqual(to_json_value(outcome.value)["out"], {"x": "***SECRET***"})
+
+    def test_an_environment_comparison_is_material(self) -> None:
+        engine = Engine(env={"CHOICE": "foo"})
+        outcome = evaluate_source(
+            'choice = env.CHOICE\ntoken = secret("${choice == "foo"}")\n'
+            'a = { x = "true" }\nb = { x = "true" }\nout = a + b\n',
+            "merge-env",
+            engine,
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        blob = evaluate_source(
+            'choice = env.CHOICE\ntoken = secret("${choice == "foo"}")\n'
+            'b = blob("xxtrueyy", "true")\n',
+            "blob-env",
+            Engine(env={"CHOICE": "foo"}),
+        )
+        self.assertEqual(blob.diagnostics, [])
+        self.assertEqual(
+            to_json_value(blob.value)["b"]["$active.blob"]["tainted"], True
+        )
+
+    def test_half_away_quantity_rounding_matches_rust(self) -> None:
+        # Rust rounds 0.5ms up (half away from zero); Python's round() is
+        # banker's (round-15 review).
+        rounded = evaluate_source('out = "d${0.5ms}"\n', "round")
+        self.assertEqual(to_json_value(rounded.value), {"out": "d1ms"})
+        folded = evaluate_source(
+            'let t = secret("d${0.5ms}")\n'
+            'let a = { x = "d1ms" }\n'
+            'let b = { x = "d1ms" }\n'
+            "out = a + b\n",
+            "merge-round",
+        )
+        self.assertEqual(records(folded), [("E046", "x")])
 
 
 if __name__ == "__main__":

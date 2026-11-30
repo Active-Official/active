@@ -1886,12 +1886,26 @@ def _redact_operand(
 def _structural_material_nodes(module: Module) -> set[int]:
     """Nodes the shipped profile marks by locator structure (L-P12).
 
-    Every value reachable from a `secret(...)` locator, following resolved
-    names: a plain copy of a value that feeds a secret is material even
-    when its kind is benign (for example `n = 1; secret(n)`).
+    The seeds are every value reachable from a `secret(...)` locator
+    (following resolved names downward). From there the profile marks
+    every node that depends on a seed — an operator, interpolation, or
+    container — because a value derived from material is material
+    (round-15 review). A sibling that merely shares a container is not
+    marked: the upward walk visits parents, not their other children.
     """
-    out: set[int] = set()
     targets = getattr(module, "ident_target", {})
+    deps: dict[int, list[int]] = {}
+    parents: dict[int, list[int]] = {}
+    for index, node in enumerate(module.nodes):
+        edges = list(node.children) + list(node.fields.values())
+        edges.extend(part for kind, part in node.parts if kind == "expr")
+        target = targets.get(index)
+        if target is not None:
+            edges.append(target)
+        deps[index] = edges
+        for edge in edges:
+            parents.setdefault(edge, []).append(index)
+    out: set[int] = set()
     stack = [
         node.children[0]
         for node in module.nodes
@@ -1902,13 +1916,16 @@ def _structural_material_nodes(module: Module) -> set[int]:
         if node_id in out or not 0 <= node_id < len(module.nodes):
             continue
         out.add(node_id)
-        node = module.nodes[node_id]
-        stack.extend(node.children)
-        stack.extend(node.fields.values())
-        stack.extend(part for kind, part in node.parts if kind == "expr")
-        target = targets.get(node_id)
-        if target is not None:
-            stack.append(target)
+        stack.extend(deps.get(node_id, ()))
+    # Upward: a derived value is material, but a container's other
+    # children are not.
+    ancestors = list(out)
+    while ancestors:
+        node_id = ancestors.pop()
+        for parent in parents.get(node_id, ()):
+            if parent not in out:
+                out.add(parent)
+                ancestors.append(parent)
     return out
 
 
@@ -1940,12 +1957,15 @@ def _canonical_value(canon) -> Value:
     return Value.quantity(canon.value, canon.unit)
 
 
-def _static_value(module: Module, node_id: int, seen: set[int]) -> Value | None:
+def _static_value(
+    module: Module, node_id: int, seen: set[int], env: dict[str, str | None]
+) -> Value | None:
     """Static scalar value of a node, for material-text seeding.
 
-    Literals, quantities, unary and binary constant expressions, and
-    references to them. `None` when any part needs runtime input, a cycle
-    is met, or the fold would fail in evaluation.
+    Literals, quantities, unary and binary constant expressions,
+    environment reads, and references to them. `None` when any part needs
+    input the snapshot cannot give, a cycle is met, or the fold would fail
+    in evaluation (round-15 review).
     """
     node = module.get(node_id)
     if node.kind == "literal":
@@ -1955,8 +1975,11 @@ def _static_value(module: Module, node_id: int, seen: set[int]) -> Value | None:
         if canon.unit is not None and canon.unit.suffix == "K" and canon.value < 0.0:
             return None
         return _canonical_value(canon)
+    if node.kind == "env":
+        raw = env.get((node.name or "").upper())
+        return Value.string(raw) if raw is not None else Value.null()
     if node.kind == "unary":
-        inner = _static_value(module, node.children[0], seen)
+        inner = _static_value(module, node.children[0], seen, env)
         if inner is None:
             return None
         try:
@@ -1964,8 +1987,8 @@ def _static_value(module: Module, node_id: int, seen: set[int]) -> Value | None:
         except EvalError:
             return None
     if node.kind == "binary":
-        left = _static_value(module, node.children[0], seen)
-        right = _static_value(module, node.children[1], seen)
+        left = _static_value(module, node.children[0], seen, env)
+        right = _static_value(module, node.children[1], seen, env)
         if left is None or right is None:
             return None
         try:
@@ -1977,11 +2000,13 @@ def _static_value(module: Module, node_id: int, seen: set[int]) -> Value | None:
         if target is None or target in seen:
             return None
         seen.add(target)
-        return _static_value(module, target, seen)
+        return _static_value(module, target, seen, env)
     return None
 
 
-def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
+def _static_text(
+    module: Module, node_id: int, seen: set[int], env: dict[str, str | None]
+) -> str | None:
     """Static interpolation text of a node, as the evaluator renders it."""
     node = module.get(node_id)
     if node.kind == "interpolate":
@@ -1990,12 +2015,12 @@ def _static_text(module: Module, node_id: int, seen: set[int]) -> str | None:
             if kind == "lit":
                 out.append(part)
             else:
-                text = _static_text(module, part, seen)
+                text = _static_text(module, part, seen, env)
                 if text is None:
                     return None
                 out.append(text)
         return "".join(out)
-    value = _static_value(module, node_id, seen)
+    value = _static_value(module, node_id, seen, env)
     if value is None:
         return None
     return _static_value_text(value)
@@ -2037,7 +2062,7 @@ def _structural_material_texts(module: Module, env: dict[str, str | None]) -> li
                 # Only text-producing nodes seed text: a bare number has no
                 # string form, but an interpolation of numbers does
                 # (round-15 review).
-                folded = _static_text(module, current_id, set())
+                folded = _static_text(module, current_id, set(), env)
                 if folded:
                     texts.append(folded)
             elif current.kind == "literal" and current.value.kind == "string":

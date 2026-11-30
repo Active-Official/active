@@ -745,5 +745,74 @@ class IncludeModuleTests(unittest.TestCase):
         self.assertIn(("T004", "lib.a"), records(outcome))
 
 
+class ComprehensionAndMergeTests(unittest.TestCase):
+    """L-P12: array comprehensions and the `+` table union.
+
+    The differential covers the corpus; these pin the clause spans, the
+    binder shadowing, the static-source refusal classes, and the conflict
+    record shape so a regression fails here first.
+    """
+
+    def test_expands_over_a_let_alias(self) -> None:
+        outcome = evaluate_source(
+            "let nums = [10, 20, 30]\nout = [ x + 1 for x in nums ]\n", "comp"
+        )
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(to_json_value(outcome.value), {"out": [11, 21, 31]})
+
+    def test_inline_source_and_nested_expansion(self) -> None:
+        inline = evaluate_source("out = [ x * 2 for x in [1, 2, 3] ]\n", "comp")
+        self.assertEqual(to_json_value(inline.value), {"out": [2, 4, 6]})
+        nested = evaluate_source(
+            "out = [ [ y for y in [1, 2] ] for x in [7, 8] ]\n", "comp"
+        )
+        self.assertEqual(to_json_value(nested.value), {"out": [[1, 2], [1, 2]]})
+
+    def test_binder_shadows_a_let_of_the_same_name(self) -> None:
+        outcome = evaluate_source("let x = 100\nout = [ x for x in [1, 2] ]\n", "comp")
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(to_json_value(outcome.value), {"out": [1, 2]})
+
+    def test_material_element_exports_the_marker(self) -> None:
+        outcome = evaluate_source(
+            'out = [ secret("hunter2") for x in [1, 2] ]\n', "comp"
+        )
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(
+            to_json_value(outcome.value), {"out": ["***SECRET***", "***SECRET***"]}
+        )
+
+    def test_non_static_source_is_e050_at_the_clause(self) -> None:
+        outcome = evaluate_source("nums = [1, 2]\nout = [ x for x in nums ]\n", "comp")
+        self.assertIsNone(outcome.value)
+        self.assertEqual(records(outcome), [("E050", None)])
+        self.assertEqual(outcome.diagnostics[0].span.as_tuple(), (2, 11, 2, 14))
+
+    def test_cyclic_sources_report_e051_at_the_clause(self) -> None:
+        for source, span in [
+            ("let a = a\nout = [ x for x in a ]\n", (2, 11, 2, 14)),
+            ("let a = b\nlet b = a\nout = [ x for x in a ]\n", (3, 11, 3, 14)),
+        ]:
+            outcome = evaluate_source(source, "comp")
+            self.assertIsNone(outcome.value)
+            self.assertEqual(records(outcome), [("E051", None)])
+            self.assertEqual(outcome.diagnostics[0].span.as_tuple(), span)
+
+    def test_table_union_agrees_and_keeps_both_sides(self) -> None:
+        outcome = evaluate_source(
+            "let a = { x = 1 }\nlet b = { y = 2 }\nout = a + b\n", "merge"
+        )
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(to_json_value(outcome.value), {"out": {"x": 1, "y": 2}})
+
+    def test_table_union_conflict_is_e046_and_left_wins(self) -> None:
+        outcome = evaluate_source(
+            "let a = { x = 1 }\nlet b = { x = 2 }\nout = a + b\n", "merge"
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        self.assertEqual(outcome.diagnostics[0].span.as_tuple(), (3, 9, 3, 10))
+        self.assertEqual(to_json_value(outcome.value), {"out": {"x": 1}})
+
+
 if __name__ == "__main__":
     unittest.main()

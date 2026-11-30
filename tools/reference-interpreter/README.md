@@ -14,11 +14,14 @@ not guessed.
 
 ## Status
 
-Implemented and green at the L-P37 commit: **69/69 corpus cases and
-300/300 Monte Carlo documents, zero divergences** (the corpus reference
-is the committed `expected/`/`errors/` sidecars; MC uses the Rust
-sweep's deterministic dump). Two consecutive runs produce byte-identical
-reports. The package is written from the spec chapters listed in the
+Implemented and green at L-P12: **90/90 corpus cases and 300/300 Monte
+Carlo documents, zero divergences** (the corpus reference is the committed
+`expected/`/`errors/` sidecars; MC uses the Rust sweep's deterministic
+dump). Two consecutive runs produce byte-identical reports. The corpus
+includes the L-P12 comprehension and `+` table-union vectors (0078-0090):
+the oracle expands comprehensions in a fixed point before its cycle check,
+with the same clause-spanned E050/E051 refusals, and merges two tables with
+the same E046 conflict record and left-value-wins rule. The package is written from the spec chapters listed in the
 design §3.1, never from `active-core/src` while a behaviour is being
 implemented.
 
@@ -56,6 +59,7 @@ active_ref/
   parser.py      Statements, expressions, schemas, profiles, patches
   units.py       Unit table, canonicalization, dimensional rules
   eval.py        Evaluation, names, profiles, patches, budgets, taint
+  desugar.py     L-P12 comprehension expansion (fixed point, E050/E051)
   validate.py    Schema validation, defaults, checks, closed tables
   export.py      Redacted canonical JSON bytes and content hashes
   includes.py    Include resolution, pins, merge order

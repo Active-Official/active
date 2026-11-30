@@ -116,11 +116,16 @@ class Parser:
         self.nesting = 0
         self.repeated_bodies: set[int] = set()
         self.block_bases: list[TBuilder] = []
+        # L-P12: element identifiers the binder shadows. They are not
+        # resolved (the binder owns the name) and are not reported as
+        # unresolved at parse; expansion substitutes them.
+        self.binder_occurrences: set[int] = set()
 
     # -- entry ------------------------------------------------------------
     def parse(self) -> Module:
         self._document(body_end=None)
         self.module.root = self._materialize(self.root_builder, None, "")
+        self.module.binder_occurrences = self.binder_occurrences
         self._resolve_all()
         self._attach_immutables()
         diags = list(self.diagnostics) + list(self.module.diagnostics)
@@ -1170,7 +1175,53 @@ class Parser:
             )
         try:
             open_tok = self.cur.next()  # [
-            items: list[int] = []
+            self.cur.skip_newlines()
+            if self.cur.at_punct("]"):
+                self.cur.next()
+                return self.module.add(Node("array", children=[], span=open_tok.span))
+            first = self._expression()
+            self.cur.skip_newlines()
+            if self.cur.at(T.IDENT, "for"):
+                # L-P12 (spec/grammar.md 2.6): `[ E for x in S ]`. The
+                # comprehension is the array's sole element; `for` and `in`
+                # are contextual keywords, so both lex as identifiers. The
+                # node span is the `for` token: expansion diagnostics are
+                # attributed to the clause, like the shipped engine.
+                for_tok = self.cur.next()
+                self.cur.skip_newlines()
+                binder = self.cur.expect(T.IDENT, code="E002").value
+                self.cur.skip_newlines()
+                if not self.cur.at(T.IDENT, "in"):
+                    raise ParseFailure(
+                        [
+                            error(
+                                "E002",
+                                "expected `in` after the comprehension binder",
+                                span=self.cur.peek().span,
+                                file=self.name,
+                            )
+                        ]
+                    )
+                self.cur.next()
+                self.cur.skip_newlines()
+                source = self._expression()
+                self.cur.skip_newlines()
+                self.cur.expect_punct("]")
+                comp = self.module.add(
+                    Node(
+                        "comprehension",
+                        children=[first, source],
+                        name=binder,
+                        span=for_tok.span,
+                    )
+                )
+                self._mark_binder_occurrences(first, binder)
+                return self.module.add(
+                    Node("array", children=[comp], span=open_tok.span)
+                )
+            items: list[int] = [first]
+            self.cur.skip_newlines()
+            self.cur.accept_punct(",")
             while not self.cur.at_punct("]"):
                 self.cur.skip_newlines()
                 if self.cur.at_punct("]"):
@@ -1183,6 +1234,31 @@ class Parser:
             return self.module.add(Node("array", children=items, span=open_tok.span))
         finally:
             self.nesting -= 1
+
+    def _mark_binder_occurrences(self, root: int, binder: str) -> None:
+        """Record the element identifiers the binder shadows (L-P12).
+
+        A bare `x` is the binder. `x.a` heads a dotted name — R1 has no
+        field access on an item — so it is marked inert and left
+        unresolved. `a.x` merely ends in the binder's name and is an
+        ordinary member read that keeps its resolution.
+        """
+        seen: set[int] = set()
+        stack = [root]
+        while stack:
+            node_id = stack.pop()
+            if node_id in seen:
+                continue
+            seen.add(node_id)
+            node = self.module.get(node_id)
+            if node.kind == "ident":
+                name = node.name or ""
+                if name == binder or name.startswith(f"{binder}."):
+                    self.binder_occurrences.add(node_id)
+                continue
+            stack.extend(node.children)
+            stack.extend(node.fields.values())
+            stack.extend(part for kind, part in node.parts if kind == "expr")
 
     def _inline_table(self) -> int:
         self.nesting += 1
@@ -1387,6 +1463,10 @@ class Parser:
                 self._propagate_scope(expr, root_scope, "")
         for node_id, node in enumerate(self.module.nodes):
             if node.kind != "ident":
+                continue
+            if node_id in self.binder_occurrences:
+                # The binder shadows the name; expansion substitutes a
+                # source item or leaves a dotted head inert.
                 continue
             scope = self.module._scope_of.get(node_id)
             self_name = self.module._self_of.get(node_id, (None, ""))[1]

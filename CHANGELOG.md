@@ -47,7 +47,10 @@ resilient evaluation keeps the left value and reports E046. Table-merge
 redaction absorbs every material env value, including one a lazy host
 fallback supplies (pinned once per evaluation and reused for the read), and
 a memo entry is invalidated when that material snapshot changes, so a warm
-incremental run answers exactly like a cold one.
+incremental run answers exactly like a cold one. The Python reference
+interpreter (L-P37) implements both forms — comprehension expansion with
+clause-spanned E050/E051 and the table union with E046 — so the
+differential keeps 90/90 corpus and 300/300 Monte Carlo agreement.
 
 ### Security: ed25519-dalek 3 (RUSTSEC-2026-0620)
 

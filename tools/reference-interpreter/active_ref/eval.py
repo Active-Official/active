@@ -13,6 +13,7 @@ from typing import Any
 
 from blake3 import blake3
 
+from .desugar import ComprehensionRefusal, expand_comprehensions
 from .diag import Diagnostic, Span
 from .model import Blob, Module, Node, Value
 from .units import (
@@ -167,6 +168,13 @@ class Evaluator:
         # refuse before the graph walk; the cycle check precedes the
         # static shape budgets (G16).
         self._reader_checks()
+        # L-P12: expand comprehensions before the cycle check and the
+        # walk, exactly like the shipped engine. A refused source is fatal
+        # (E050/E051) and is attributed to the `for` clause.
+        try:
+            expand_comprehensions(self.module)
+        except ComprehensionRefusal as refusal:
+            raise EvalError(refusal.code, refusal.message, refusal.span) from None
         self._cycle_check()
         self._static_budgets()
         root = self.module.root
@@ -1343,6 +1351,19 @@ class Evaluator:
         if node.kind == "ident":
             target = getattr(self.module, "ident_target", {}).get(node_id)
             if target is None:
+                # A copied dotted binder head has no authored node that
+                # resolves at parse, so the walk reports it (R1: no field
+                # access on an item).
+                if node_id in getattr(self.module, "walk_w001_idents", ()):
+                    self.diagnostics.append(
+                        Diagnostic(
+                            "W001",
+                            "warning",
+                            f"unresolved identifier `{node.name}`",
+                            path=node.name,
+                            span=node.span,
+                        )
+                    )
                 return Value.null()
             value = self.eval_node(target)
             self.values[node_id] = value
@@ -1380,6 +1401,11 @@ class Evaluator:
         if kind == "binary":
             left = self.eval_node(node.children[0])
             right = self.eval_node(node.children[1])
+            # L-P12: `+` on two tables is the L-P09 union, not arithmetic.
+            # A disagreement is E046 and keeps the left value (resilient);
+            # the diagnostic is anchored to the operator.
+            if node.op == "+" and left.kind == "table" and right.kind == "table":
+                return _merge_tables(left, right, "", node.span, self.diagnostics)
             return _binary(node.op, left, right, node.span)
         if kind == "unary":
             child = self.module.get(node.children[0])
@@ -1707,6 +1733,99 @@ class Evaluator:
 
 
 # -- operators ------------------------------------------------------------
+
+
+def _join_path(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
+def _merge_equal(left: Value, right: Value) -> bool:
+    """Raw-tree agreement for a `+` union (spec/specification.md 2.3).
+
+    Material is never compared: a secret, a material scalar, and a tainted
+    blob are unequal to everything, including themselves. Floats agree on
+    NaN with NaN (the merge is not `==`). Blob identity is hash, size,
+    media type, and taint; the retained payload is a cache.
+    """
+    if left.material or right.material:
+        return False
+    if left.kind != right.kind:
+        return False
+    kind = left.kind
+    if kind == "null":
+        return True
+    if kind in ("bool", "int", "string", "duration"):
+        return left.data == right.data
+    if kind == "float":
+        return left.data == right.data or (
+            math.isnan(left.data) and math.isnan(right.data)
+        )
+    if kind == "quantity":
+        return left.unit == right.unit and (
+            left.data == right.data
+            or (math.isnan(left.data) and math.isnan(right.data))
+        )
+    if kind == "blob":
+        a, b = left.data, right.data
+        return (
+            not a.tainted
+            and not b.tainted
+            and a.hash == b.hash
+            and a.size == b.size
+            and a.media_type == b.media_type
+        )
+    if kind == "array":
+        return len(left.data) == len(right.data) and all(
+            _merge_equal(a, b) for a, b in zip(left.data, right.data)
+        )
+    if kind == "table":
+        if set(left.data) != set(right.data):
+            return False
+        return all(_merge_equal(left.data[key], right.data[key]) for key in left.data)
+    # A secret (or any other material kind) never agrees.
+    return False
+
+
+def _merge_tables(
+    left: Value,
+    right: Value,
+    path: str,
+    span: Span | None,
+    diags: list[Diagnostic],
+) -> Value:
+    """Recursive Local-priority union of two tables (L-P12).
+
+    Equal leaves agree and are kept; a path disagreement is E046 (error,
+    left value wins) and the union continues, so resilient evaluation
+    keeps its tree. Both operands are the author's own document, so no
+    right-hand override is possible.
+    """
+    out = dict(left.data)
+    spans = dict(left.field_spans or {})
+    for key, right_value in right.data.items():
+        if key not in out:
+            out[key] = right_value
+            spans.setdefault(key, (right.field_spans or {}).get(key))
+            continue
+        left_value = out[key]
+        if left_value.kind == "table" and right_value.kind == "table":
+            out[key] = _merge_tables(
+                left_value, right_value, _join_path(path, key), span, diags
+            )
+            continue
+        if _merge_equal(left_value, right_value):
+            continue
+        conflict_path = _join_path(path, key)
+        diags.append(
+            Diagnostic(
+                "E046",
+                "error",
+                f"merge conflict at '{conflict_path}'",
+                path=conflict_path or None,
+                span=span,
+            )
+        )
+    return Value.table(out, field_spans=spans)
 
 
 def _binary(op: str, left: Value, right: Value, span: Span | None) -> Value:

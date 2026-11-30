@@ -8,7 +8,7 @@
 //! switches clear the memo; a steady-state re-evaluation serves
 //! everything from the memo with zero recomputes.
 
-use active_core::{parse, Engine, IncrementalMemo, Value};
+use active_core::{parse, Budget, Demand, Engine, IncrementalMemo, Value};
 use std::collections::HashMap;
 
 /// 50 tables × 200 chained keys, mirroring `benches/eval.rs` so the
@@ -400,6 +400,73 @@ fn moved_ident_serves_the_current_span() {
 }
 
 #[test]
+fn moved_table_merge_serves_the_current_locations() {
+    // L-P12: a table `+` conflict is anchored to the `+` node and its
+    // message names both operand positions (unify::describe_source).
+    // Memoized diagnostics carry positions from an earlier parse, so a
+    // pure line shift must re-derive the span AND the message — the
+    // W001 stale-span bug's merge-side twin.
+    let first = "a = { k = 1 }\nb = { k = 2 }\nc = a + b\n";
+    let module = parse(first, "incremental").expect("must parse");
+    let engine = Engine::new();
+    let mut memo = IncrementalMemo::default();
+    let (_, diags1) = engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("must evaluate");
+    let conflict1 = diags1
+        .iter()
+        .find(|d| d.code == "E046")
+        .expect("a conflict is reported");
+    assert_eq!(
+        conflict1.span.as_ref().map(|s| s.line),
+        Some(3),
+        "{conflict1:?}"
+    );
+    assert!(conflict1.message.contains("line 3"), "{conflict1:?}");
+
+    let shifted = "\n\na = { k = 1 }\nb = { k = 2 }\nc = a + b\n";
+    let module2 = parse(shifted, "incremental").expect("must parse");
+    let (_, diags2) = engine
+        .evaluate_incremental(&module2, &mut memo)
+        .expect("must evaluate");
+    assert!(
+        memo.last_memo_hits > 0,
+        "a line shift must still serve the untouched operands from the memo"
+    );
+    // Positions are not fingerprinted, so a pure shift recomputes nothing —
+    // which is what forces the hit path to re-render the conflict message
+    // rather than serve the cached one.
+    assert_eq!(
+        memo.last_eval_count, 0,
+        "a pure line shift must be a memo no-op"
+    );
+    let (_, fresh) = engine.evaluate(&module2).expect("must evaluate");
+    let conflict2 = diags2
+        .iter()
+        .find(|d| d.code == "E046")
+        .expect("a conflict is reported");
+    let expected = fresh
+        .iter()
+        .find(|d| d.code == "E046")
+        .expect("a conflict is reported");
+    assert_eq!(
+        conflict2.span.as_ref().map(|s| (s.line, s.column)),
+        expected.span.as_ref().map(|s| (s.line, s.column)),
+        "stale merge span served: {conflict2:?}"
+    );
+    assert_eq!(
+        conflict2.message, expected.message,
+        "stale merge message served"
+    );
+    assert_eq!(
+        conflict2.span.as_ref().map(|s| s.line),
+        Some(5),
+        "{conflict2:?}"
+    );
+    assert!(conflict2.message.contains("line 5"), "{conflict2:?}");
+}
+
+#[test]
 fn errors_match_between_full_and_incremental() {
     // Hard failures abort before any memo write, but pin it: a
     // cyclic document fails identically on both paths, and the
@@ -605,5 +672,336 @@ fn memo_eviction_keeps_a_working_set_instead_of_clearing() {
         memo.len() <= 1024 + 8,
         "{} entries past the cap",
         memo.len()
+    );
+}
+
+#[test]
+fn a_memo_hit_replays_the_union_growth_charge() {
+    // L-P12 review: two structurally identical `+` nodes share one memo
+    // entry. The accountant is a walk side effect, so a hit must replay the
+    // charge the minting evaluation paid; otherwise the second union is free
+    // and an incremental run accepts a document a fresh run refuses (X006).
+    let src = "let a = { x = env.PAD }\nlet b = { y = 2 }\nout1 = a + b\nout2 = a + b\n";
+    let module = parse(src, "inc").expect("parses");
+    let env = HashMap::from([("PAD".to_string(), "x".repeat(41))]);
+    let engine = Engine::hermetic().with_env(env.clone());
+    let total = engine
+        .evaluate_demanded(&module, &Demand::All)
+        .expect("evaluates")
+        .charge
+        .total;
+    // The ceiling admits one union's growth but not both.
+    let mut tight = Engine::hermetic().with_env(env);
+    tight.budget = Budget {
+        max_total_value_size: total - 1,
+        ..Budget::unlimited()
+    };
+    assert_eq!(
+        tight
+            .evaluate(&module)
+            .expect_err("a fresh run pays both unions")
+            .code(),
+        "X006"
+    );
+    let mut memo = IncrementalMemo::default();
+    assert_eq!(
+        tight
+            .evaluate_incremental(&module, &mut memo)
+            .expect_err("the second union is a memo hit, not a free pass")
+            .code(),
+        "X006"
+    );
+}
+
+#[test]
+fn a_capped_merge_diagnostic_is_not_memoized_away() {
+    // The 1024 global E046 cap suppresses the last conflict in traversal
+    // order. That node must not be memoized with an empty diagnostic slice:
+    // after an edit frees one slot, a warm run must report the same 1024
+    // conflicts a fresh run does.
+    let mut src = String::new();
+    for i in 0..1025 {
+        src.push_str(&format!("out{i} = {{ k{i} = 1 }} + {{ k{i} = 2 }}\n"));
+    }
+    let module = parse(&src, "inc").expect("parses");
+    let mut engine = Engine::hermetic();
+    engine.budget.max_wall_ms = 60_000;
+    let mut memo = IncrementalMemo::default();
+    let (_, first) = engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("resilient evaluation");
+    let reported: std::collections::HashSet<String> = first
+        .iter()
+        .filter(|d| d.code == "E046")
+        .filter_map(|d| d.path.clone())
+        .collect();
+    assert_eq!(reported.len(), 1024, "the cap fills");
+    let suppressed = (0..1025)
+        .map(|i| format!("k{i}"))
+        .find(|key| !reported.contains(key))
+        .expect("one conflict is suppressed");
+    // Make a different conflict agree, freeing the slot the suppressed node
+    // needs without touching that node's structure.
+    let edited_key = (0..1025)
+        .map(|i| format!("k{i}"))
+        .find(|key| *key != suppressed && reported.contains(key))
+        .expect("another conflict");
+    let index: usize = edited_key[1..].parse().expect("index");
+    let edited = src.replace(
+        &format!("{{ k{index} = 2 }}"),
+        &format!("{{ k{index} = 1 }}"),
+    );
+    let edited_module = parse(&edited, "inc").expect("parses");
+    let (_, fresh) = engine.evaluate(&edited_module).expect("resilient");
+    let fresh_conflicts = fresh.iter().filter(|d| d.code == "E046").count();
+    let (_, warm) = engine
+        .evaluate_incremental(&edited_module, &mut memo)
+        .expect("resilient");
+    let warm_conflicts = warm.iter().filter(|d| d.code == "E046").count();
+    assert_eq!(fresh_conflicts, 1024, "one slot was freed");
+    assert_eq!(
+        warm_conflicts, fresh_conflicts,
+        "a capped diagnostic must not be memoized away"
+    );
+}
+
+#[test]
+fn a_moved_material_key_conflict_keeps_a_stable_diagnostic() {
+    // A collapsed table conflict sits at the union root, which has no stable
+    // document path. A memo hit on a moved expression must serve the same
+    // path and message a fresh run produces (L-P12 review).
+    let src = "let pw = \"hunter2\"\nlet k = secret(pw)\n\
+               let a = { hunter2 = 1 }\nlet b = { hunter2 = 2 }\nout = a + b\n";
+    let moved = src.replace("out = a + b", "other = a + b");
+    let module = parse(src, "inc").expect("parses");
+    let moved_module = parse(&moved, "inc").expect("parses");
+    let engine = Engine::new();
+    let mut memo = IncrementalMemo::default();
+    let (_, cold) = engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("resilient");
+    let (_, warm) = engine
+        .evaluate_incremental(&moved_module, &mut memo)
+        .expect("resilient");
+    let cold_conflict = cold.iter().find(|d| d.code == "E046").expect("cold E046");
+    let warm_conflict = warm.iter().find(|d| d.code == "E046").expect("warm E046");
+    assert_eq!(
+        warm_conflict.path, cold_conflict.path,
+        "a moved expression must not serve a stale path"
+    );
+    assert_eq!(
+        warm_conflict.message, cold_conflict.message,
+        "a moved expression must not serve a stale message"
+    );
+}
+
+#[test]
+fn a_material_env_edit_invalidates_a_redacted_merge() {
+    // Merge redaction consults every material env value, but no node
+    // fingerprint covers a value the expression does not read. A warm hit
+    // must not serve the previous env's tree (L-P12 review).
+    let src = "token = secret(env.PW)\na = { x = \"hunter2\" }\n\
+               b = { x = \"hunter2\" }\nout = a + b\n";
+    let module = parse(src, "inc").expect("parses");
+    let mut memo = IncrementalMemo::default();
+    let warm_engine =
+        Engine::hermetic().with_env(HashMap::from([("PW".to_string(), "hunter2".to_string())]));
+    let (_, warm) = warm_engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("warm");
+    assert!(
+        warm.iter().any(|d| d.code == "E046"),
+        "the copies are material under the first env: {warm:?}"
+    );
+    let changed =
+        Engine::hermetic().with_env(HashMap::from([("PW".to_string(), "other".to_string())]));
+    let (value, diags) = changed
+        .evaluate_incremental(&module, &mut memo)
+        .expect("incremental under the new env");
+    let (cold_value, cold_diags) = changed.evaluate(&module).expect("cold");
+    assert_eq!(
+        json(&value),
+        json(&cold_value),
+        "a warm hit must match a cold run after the env edit"
+    );
+    assert_eq!(
+        diags.len(),
+        cold_diags.len(),
+        "diagnostics must match the cold run: {diags:?}"
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn a_changed_lazy_material_value_invalidates_the_memo() {
+    // The same contract for a value the lazy host fallback supplies: the
+    // walk pins it for the profile, so a new fallback value is a new
+    // redaction input even though no node reads it (L-P12 review).
+    let src = "token = secret(env.PW)\na = { x = \"hunter2\" }\n\
+               b = { x = \"hunter2\" }\nout = a + b\n";
+    let module = parse(src, "inc").expect("parses");
+    let mut memo = IncrementalMemo::default();
+    let with_fallback = |value: &'static str| {
+        Engine::hermetic().with_env_fallback(std::sync::Arc::new(move |name: &str| {
+            (name == "PW").then(|| value.to_string())
+        }))
+    };
+    let (_, warm) = with_fallback("hunter2")
+        .evaluate_incremental(&module, &mut memo)
+        .expect("warm");
+    assert!(warm.iter().any(|d| d.code == "E046"), "{warm:?}");
+    let changed = with_fallback("other");
+    let (value, diags) = changed
+        .evaluate_incremental(&module, &mut memo)
+        .expect("incremental");
+    let (cold_value, cold_diags) = changed.evaluate(&module).expect("cold");
+    assert_eq!(json(&value), json(&cold_value), "warm must match cold");
+    assert_eq!(diags.len(), cold_diags.len(), "{diags:?}");
+}
+
+#[test]
+fn a_warm_memo_hit_replays_table_merge_provenance() {
+    // `+` records provenance as an evaluation side effect. While a recorder
+    // is active a memo hit is bypassed, so a warm audit sees the same
+    // winner/loser record a cold one does (L-P12 review).
+    let src = "let a = { x = 1 }\nlet b = { x = 2 }\nout = a + b\n";
+    let module = parse(src, "inc").expect("parses");
+    let engine = Engine::new();
+    let mut memo = IncrementalMemo::default();
+    let record = |memo: &mut IncrementalMemo| {
+        let owned = active_core::unify::begin_recording();
+        let _ = engine
+            .evaluate_incremental(&module, memo)
+            .expect("resilient");
+        active_core::unify::finish_recording(owned).expect("owned")
+    };
+    let cold = record(&mut memo);
+    assert!(cold.get("out.x").is_some(), "cold: {cold:?}");
+    let warm = record(&mut memo);
+    assert!(memo.last_memo_hits > 0, "the warm run must hit the memo");
+    assert!(
+        warm.get("out.x").is_some(),
+        "warm lost the record: {warm:?}"
+    );
+}
+
+#[test]
+fn a_comprehension_expansion_cannot_outgrow_the_memo_cap() {
+    // The memo cap must be measured against the arena the entries came
+    // from: a comprehension expands into a clone, and removing only half the
+    // store could leave it over the authored-arena cap (L-P12 review).
+    let mut element = String::from("x");
+    for _ in 0..50 {
+        element.push_str(" + 1");
+    }
+    let mut source = String::from("[");
+    for i in 0..500 {
+        if i > 0 {
+            source.push_str(", ");
+        }
+        source.push_str(&i.to_string());
+    }
+    source.push(']');
+    let src = format!("out = [ {element} for x in {source} ]\n");
+    let module = parse(&src, "inc").expect("parses");
+    let mut engine = Engine::hermetic();
+    engine.budget.max_wall_ms = 60_000;
+    let mut memo = IncrementalMemo::default();
+    engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect("evaluates");
+    let expanded = active_core::desugar::expand_if_needed(&module, &engine.budget.resolve(), None)
+        .expect("expands");
+    let cap = expanded.arena.len().saturating_mul(4).max(1024);
+    assert!(
+        memo.len() <= cap,
+        "memo holds {} entries against cap {cap}",
+        memo.len()
+    );
+    assert_eq!(
+        memo.last_evicted, 0,
+        "a store that fits the cap must not evict at all"
+    );
+}
+
+#[test]
+fn a_failed_incremental_walk_still_bounds_the_memo() {
+    // Eviction on the success path is skipped by any `?` after a node was
+    // memoized. A late type error over a large comprehension must not let
+    // repeated failing edits grow the store past the authored cap (L-P12
+    // review).
+    let mut element = String::from("x");
+    for _ in 0..50 {
+        element.push_str(" + 1");
+    }
+    let mut source = String::from("[");
+    for i in 0..500 {
+        if i > 0 {
+            source.push_str(", ");
+        }
+        source.push_str(&i.to_string());
+    }
+    source.push(']');
+    let src = format!("out = [ {element} for x in {source} ]\nbad = out + 1\n");
+    let module = parse(&src, "inc").expect("parses");
+    let mut engine = Engine::hermetic();
+    engine.budget.max_wall_ms = 60_000;
+    let mut memo = IncrementalMemo::default();
+    let err = engine
+        .evaluate_incremental(&module, &mut memo)
+        .expect_err("array + number is a type error");
+    assert_eq!(err.code(), "T001");
+    let cap = module.arena.len().saturating_mul(4).max(1024);
+    assert!(
+        memo.len() <= cap,
+        "a failed walk left {} entries against cap {cap}",
+        memo.len()
+    );
+    assert!(
+        memo.last_evicted > 0,
+        "the failure path must still evict past the cap"
+    );
+}
+
+#[test]
+fn a_memo_hit_restores_the_size_bookkeeping_for_new_dependents() {
+    // Warm `base = env.PAD`, then add `out = base`. The new `Ref` charges the
+    // clone growth it reads from the target's measured size; a hit must
+    // restore that size (and its dynamic override), or the warm run
+    // under-charges and accepts a document a fresh run refuses (X006).
+    let warm_src = "base = env.PAD\n";
+    let edited_src = "base = env.PAD\nout = base\n";
+    let env = HashMap::from([("PAD".to_string(), "x".repeat(200))]);
+    let warm_module = parse(warm_src, "inc").expect("parses");
+    let edited_module = parse(edited_src, "inc").expect("parses");
+    let unlimited = Engine::hermetic().with_env(env.clone());
+    let total = unlimited
+        .evaluate_demanded(&edited_module, &Demand::All)
+        .expect("evaluates")
+        .charge
+        .total;
+    let mut tight = Engine::hermetic().with_env(env);
+    tight.budget = Budget {
+        max_total_value_size: total - 1,
+        ..Budget::unlimited()
+    };
+    let mut memo = IncrementalMemo::default();
+    // The plain read fits under the ceiling and warms the node.
+    tight
+        .evaluate_incremental(&warm_module, &mut memo)
+        .expect("the plain read fits");
+    assert_eq!(
+        tight
+            .evaluate(&edited_module)
+            .expect_err("fresh evaluation pays the clone growth")
+            .code(),
+        "X006"
+    );
+    assert_eq!(
+        tight
+            .evaluate_incremental(&edited_module, &mut memo)
+            .expect_err("the hit must restore the target's measured size")
+            .code(),
+        "X006"
     );
 }

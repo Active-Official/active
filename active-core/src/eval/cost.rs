@@ -292,6 +292,10 @@ fn own_class(node: &Node) -> CostClass {
         Node::Ref(_)
         | Node::Table { .. }
         | Node::Array { .. }
+        // L-P12: a comprehension is a container shape (it becomes an
+        // array before the walk, so only a pre-desugar cost report can
+        // see one).
+        | Node::Comprehension { .. }
         | Node::SchemaTable { .. }
         | Node::SchemaArray { .. }
         | Node::SchemaField { .. } => CostClass::Alias,

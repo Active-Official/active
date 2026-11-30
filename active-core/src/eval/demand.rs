@@ -659,6 +659,20 @@ pub struct DemandOutcome {
     pub diagnostics: Vec<Diagnostic>,
     pub seeds: SecretRedactor,
     pub charge: ChargeReport,
+    /// L-P12: the module the walk actually evaluated, when it differs from
+    /// the authored one. A document with an array comprehension is expanded
+    /// into a clone before the walk (spec/budgets.md §1c), so its node count
+    /// and DP units belong to this module, not the shorthand. Reporting
+    /// surfaces (`viz::budget_data_*`) use it; the formatter, graph, doc, and
+    /// language-server surfaces keep the authored module. `None` means the
+    /// authored module was evaluated unchanged.
+    pub expanded: Option<Module>,
+    /// The demand the run actually used. A `Cone` that cannot be shaped
+    /// (a path that is not a document subtree) and any demand over a
+    /// comprehension document run as `All`; reporting surfaces must pass
+    /// this, not the requested demand, or the cost model describes a scope
+    /// the charge did not come from (L-P12).
+    pub effective_demand: Demand,
 }
 
 #[cfg(test)]

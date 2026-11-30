@@ -574,6 +574,14 @@ unary         = ( "-" | "!" ) unary | primary
 All binary levels are left-associative. Comparison and arithmetic are
 non-associative with respect to each other only through the rank above.
 
+When both operands of `+` are tables the operator merges them instead of
+adding: the operands unify recursively at Local priority (L-P09), equal
+values agree, and a scalar, array, or shape disagreement at a path is
+**E046 merge conflict**. There is no silent right-hand override — resilient
+evaluation keeps the left operand's value at the conflicting path. Merging is
+symmetric in `content_hash`: `a + b` and `b + a` produce the same bytes
+whenever the operands agree. See `spec/specification.md` for the lowering.
+
 `unary` recurses through itself, so `--x` and `!!x` are accepted (and type
 errors at evaluation).
 
@@ -648,16 +656,57 @@ exactly as if it appeared in expression position (C-023).
 ### 2.6 Arrays and inline tables
 
 ```
-array         = "[" [ newline ] [ expr-list [ "," ] [ newline ] ] "]"
+array         = "[" [ newline ] [ array-body [ newline ] ] "]"
+array-body    = expr-list [ "," ] | comprehension
+comprehension = expression "for" identifier "in" expression
 expr-list     = expression { [ newline ] "," [ newline ] expression }
 inline-table  = "{" [ newline ] [ kv-list [ "," ] [ newline ] ] "}"
 kv-list       = key-value { [ newline ] "," [ newline ] key-value }
 ```
 
 Arrays and inline tables may span lines freely. Leading, trailing, and
-repeated commas are tolerated (skipped, not errors). An empty array/table is
-valid. **[impl note]** Trailing-comma tolerance is deliberate alpha
-resilience; comma *insertion* diagnostics are a C-016 healing concern.
+repeated commas are tolerated (skipped, not errors) in a plain element list
+and in a table member list. A comprehension clause takes no trailing comma:
+the clause is the whole array body. An empty array/table is valid.
+**[impl note]** Trailing-comma tolerance is deliberate alpha resilience;
+comma *insertion* diagnostics are a C-016 healing concern.
+
+An array whose body is `expression "for" identifier "in" expression` is an
+**array comprehension**: `[ x + 1 for x in nums ]`. The identifier is the
+*binder*; the trailing expression is the *source*. Materialisation makes the
+array literal the source evaluates to, copying the element once per source
+item with every occurrence of the binder replaced by that item. The binder
+is a fresh local name: it shadows any `let` or sibling key of the same name
+anywhere inside the element, and it is not visible outside the comprehension.
+The binder is the innermost binding over the whole element, so a read of its
+name inside the element names the binder whether or not a same-named sibling
+key exists there. A malformed clause (a missing `for`, `in`, or binder) is
+**E002**.
+
+A **dotted name** is a name, not member access on a value. The binder shadows
+a whole name, never a member of another table, so `a.x` in an element reads
+`a.x` even when the binder is `x`. A dotted name whose *first* segment is the
+binder (`x.a`) would need a field of the current item, which this revision
+does not support; it stays unresolved (**W001**, `null`) and never reads a
+same-named outer binding.
+
+The clause is the whole body of its array. A `for` after a comma is **E002**
+("a comprehension clause cannot follow a comma"), and a comma after the
+source is a syntax error too, so a comprehension never shares its array with
+other elements. The clause also has meaning only in an array body: inside an
+inline table (`{ k = E for x in S }`) a `for` is no clause and the table is a
+syntax error. A comprehension may nest inside the element or the source; the
+pass expands in rounds, innermost source first.
+
+The source must resolve to a statically-known, reference-closed array — a
+literal `[ … ]` or an acyclic `let` chain to one; a sibling-key source or any
+other non-static source is **E050**, and a source whose `let` chain resolves
+through itself is **E051**. Because the source is read before evaluation it
+must be closed, so a source that reads an enclosing binder is **E050**. The
+materialised array is charged against the parse node cap (see
+`spec/budgets.md` §1c). Out of scope for this alpha: dynamic sources, multiple
+`for` clauses, `if` filters, a comprehension body written without brackets,
+and recursion through a comprehension.
 
 ### 2.7 Nesting limit
 
@@ -786,6 +835,9 @@ configuration. Unresolved identifiers warn (W001) in both modes.
 | E008 | `key:` header with no indented body | parser |
 | E010 | unexpected indentation | parser |
 | E023 | integer literal out of i64 range (saturates at `i64::MAX`) | parser |
+| E046 | merge conflict at a path (`+` on tables, includes) | evaluator |
+| E050 | comprehension source is not a statically-known array | evaluator |
+| E051 | comprehension source resolves through a cycle | evaluator |
 | H001–H004 | healing repairs | lexer/parser |
 | W001 | unresolved identifier | evaluator |
 

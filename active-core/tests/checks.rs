@@ -530,3 +530,40 @@ fn duplicate_check_names_are_refused() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn a_comprehension_in_a_check_predicate_stays_a_t009() {
+    // The main walk skips check predicates and the check phase evaluates
+    // them separately. Expansion must mark what it emits from a predicate so
+    // the copies cannot fail the walk as a fatal T001. `check_value` has no
+    // array form, so the rule's outcome is the usual T009 (L-P12 review).
+    let source = "schema { check { bad = [ x + true for x in [1] ] == 1 } }\nport = 1\n";
+    let module = parse(source, "checks").expect("parse");
+    let (_, diagnostics) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diagnostics.iter().any(|d| d.code == "T009"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics.iter().any(|d| d.code == "T001"),
+        "the predicate must not fail the main walk: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_comprehension_in_a_rejected_check_predicate_is_never_resolved() {
+    // A nested `check` is rejected (E020) and its predicate never runs, so
+    // the desugar must not resolve the dead comprehension's source: a
+    // non-static source there is not an E050 the author can act on.
+    let source = "server { schema { check { bad = [ x for x in missing ] } } }\n";
+    let (module, errors) =
+        active_core::parse_recovering(source, "checks", active_core::ParseOptions::default());
+    assert!(errors.iter().any(|d| d.code == "E020"), "{errors:?}");
+    let (_, diagnostics) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.code == "E050" || d.code == "E051"),
+        "a dead predicate's source must not be resolved: {diagnostics:?}"
+    );
+}

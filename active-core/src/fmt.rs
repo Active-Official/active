@@ -1787,6 +1787,21 @@ impl<'a> Formatter<'a> {
                 let parts: Vec<String> = elements.iter().map(|e| self.render_expr(*e)).collect();
                 format!("[{}]", parts.join(", "))
             }
+            // L-P12: re-formatting `[ E for x in S ]` re-emits the
+            // authored form, never the expansion (design §7). The
+            // enclosing array supplies the brackets: the parser admits a
+            // clause only as the sole element, so this text is always the
+            // body of one `[ ... ]`.
+            Some(Node::Comprehension {
+                element,
+                binder,
+                source,
+            }) => format!(
+                "{} for {} in {}",
+                self.render_expr(*element),
+                binder,
+                self.render_expr(*source)
+            ),
             Some(Node::Table { fields }) => {
                 let parts: Vec<String> = fields
                     .iter()

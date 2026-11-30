@@ -97,10 +97,16 @@ to explicit values.
 
 Every value a host can receive is reachable (LANG-G-007): an unresolved
 reference during evaluation is `UNRESOLVED_REF` (2), an include family
-failure (E015/E016/E017/E028/E041) is `INCLUDE_FAIL` (7), a merge conflict
-(E046, L-P09) is `PARSE` (1) because the document denotes no value, and a
-schema/unit/cycle/budget refusal is its own code. `active_check` and `active_validate`
-also report a class from the set they return: an error-severity diagnostic
+failure (E015/E016/E017/E028/E041) is `INCLUDE_FAIL` (7), and a source-layer
+refusal is `PARSE` (1) because the document then denotes no value. That
+class holds the parse budget's own `E029` — the input-size ceiling above, the
+parse clock, the arena cap, and an L-P12 comprehension expansion that
+outgrows that cap — plus a merge conflict (`E046`, L-P09) and a refused array
+comprehension (`E050`/`E051`, L-P12). A schema, unit, or cycle refusal keeps
+its own code, and so does an evaluation-budget trip (`X001`/`X002`):
+`SCHEMA_FAIL` (8), `UNIT_MISMATCH` (4), `CYCLE` (3), `BUDGET_EXCEEDED` (6).
+`active_check` and `active_validate` also report a class from the set they
+return: an error-severity diagnostic
 wins, and a set that carries only `W001` (unresolved identifier) reports 2,
 so a host polling `active_last_error` after a check sees the same verdict
 the CLI applies downstream. `ABI_MISMATCH` (11) is reserved: the v1

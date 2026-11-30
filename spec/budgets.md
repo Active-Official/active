@@ -104,6 +104,48 @@ Tuning:
 - The parse bounds and the evaluator budget are separate: a document can
   parse cleanly and still fail X001. Sizing a host means choosing both.
 
+## 1c. Array-comprehension expansion runs before budgeting
+
+An array comprehension (`[ E for x in S ]`, grammar §2.6) is materialised
+into a plain array literal at the head of the evaluation pipeline — after
+the authority gates, before the cycle check and the static shape budgets.
+The pass copies the element once per source item, so the expanded document
+can be far larger than the authored one.
+
+That work is charged against the **parse node cap**, not the runtime node
+budget: the synthetic nodes are counted against `ParseOptions::max_nodes`
+and against the arena the parser already filled, and tripping it emits
+**E029** (`parse budget exceeded: node limit <n> reached while expanding an
+array comprehension`) and refuses evaluation, exactly as a parse-time node
+trip does. Node ids, charges, and `Origin` records are a pure function of
+the authored document, so the pass is deterministic: two runs over the same
+document build the same arena and the same `content_hash`.
+
+The pass also honours the **evaluation wall clock** — the same resolved
+`Budget::max_wall_ms` deadline the walk shares (§2, §3). It reads the clock
+at each place it can spend real time without emitting: once per expansion
+round, once per hop of a source `let` alias chain, and once per source item;
+plus one sample every 64 emitted nodes. The node cap stays the
+load-independent ceiling; the clock is the host-dependent backstop. A trip
+there reports **X002** (`BudgetKind::WallClock`) rather than E029, because
+the pass runs inside the evaluation pipeline, and it is excluded from the
+determinism contract for the same reason as every other clock check (§3).
+An explicitly unlimited wall clock (`UNLIMITED`, i.e. `--max-wall-ms 0` on
+the CLI) hands the pass no deadline at all, so the pass spends no clock read
+on that path. The pass always sees a resolved budget: a library `Budget`
+zero field has already become the shipped default at the evaluation
+boundary, so a zero can never reach the pass as "no deadline" (§2).
+
+The rule generalises. **Sugar desugars after parsing and before the budget
+preflight, and the desugared tree is what every budget and the runtime
+accountant count.** A later desugaring must charge the tree it produces,
+never the authored shorthand, so no bound can be evaded by writing less —
+otherwise a document that fits on the page could still exhaust the process.
+
+Expansion is skipped for a document with no comprehension. The check is one
+linear scan of the arena, so existing documents pay that scan and nothing
+else — no clone, and no new nodes.
+
 ## 2. The seven runtime limits
 
 `Engine` carries a public `Budget`. A zero field means the shipped default,

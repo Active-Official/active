@@ -8,6 +8,7 @@ pub mod blob;
 pub mod cache;
 pub mod convert;
 pub mod debug;
+pub mod desugar;
 pub mod diag;
 pub mod diff;
 pub mod envelope;
@@ -39,8 +40,8 @@ pub use eval::{
 };
 pub use ir::{
     Annotation, AnnotationKind, Attachment, BinOp, DependsOn, IncludeStmt, InterpPart, Mode,
-    Module, Node, NodeId, PatchOp, SchemaField, SchemaMeta, SemanticTag, Style, TriviaComment,
-    UnOp, Value,
+    Module, Node, NodeId, Origin, PatchOp, SchemaField, SchemaMeta, SemanticTag, Style,
+    TriviaComment, UnOp, Value,
 };
 pub use lint::{lint, lint_with, LintOptions};
 pub use parser::{

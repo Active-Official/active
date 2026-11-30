@@ -55,7 +55,7 @@ fn explain_structured_matches_text_field_for_field() {
 
 #[test]
 fn explain_covers_every_documented_code() {
-    // The explainer's contract: these 44 codes always get canned
+    // The explainer's contract: these 70 codes always get canned
     // guidance; anything else must fall back explicitly. Adding a
     // diagnostic code requires updating this list AND the table —
     // silent fallback for a known code is a bug.
@@ -66,9 +66,9 @@ fn explain_covers_every_documented_code() {
         "E036", "E037", "E038", "E039", "L017", "T008", "H005", "H006", "H008", "S001", "B001",
         "B002", "B003", "B004", "B005", "C040", "C041", "C042", "C043", "C044", "E040", "E041",
         "E042", "E043", "E044", "E045", "E046", "E047", "E048", "E049", "W017", "W018", "W019",
-        "T009", "C045",
+        "T009", "C045", "E050", "E051",
     ];
-    assert_eq!(covered.len(), 68);
+    assert_eq!(covered.len(), 70);
     for code in covered {
         let g = explain_code(code);
         assert!(

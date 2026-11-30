@@ -43,6 +43,7 @@ Node = Literal(Value)                         // constant
      | Binary { op: BinOp, lhs: NodeId, rhs: NodeId }
      | Unary { op: UnOp, expr: NodeId }
      | Array { elements: Vec<NodeId> }
+     | Comprehension { element: NodeId, binder: String, source: NodeId }
      | Table { fields: IndexMap<String, NodeId> }
      | Quantity { value: NodeId, unit: Unit }
      | ApplyConstraint { target: NodeId, constraint: Constraint }
@@ -56,6 +57,17 @@ InterpPart = Literal(String) | Expr(NodeId)
 Schema, profile, include, annotation, and patch nodes are additional node
 kinds defined by their own specs (`spec/validation.md`,
 `spec/schema-evolution.md`, `spec/annotations.md`).
+
+A `Comprehension` node is an authored array comprehension (grammar §2.6):
+the parser emits it as the single element of the enclosing `Array`.
+Materialisation replaces it with one fresh copy of `element` per source item
+*before* evaluation (Chapter 3), so the node is unreachable at evaluation
+time; it exists so the authored form survives to the formatter, the language
+server, doc-gen, and viz. Each materialised node carries an
+`Origin::Comprehension { clause_span, binder }` in the module's `origins`
+map. The map is retained for a future diagnostic-attribution surface; no
+diagnostic reads it today, so a diagnostic on a materialised copy points at
+the authored element span it was copied from, not at the `for` clause.
 
 `BinOp = Add | Sub | Mul | Div | Eq | Ne | Lt | Le | Gt | Ge | And | Or`.
 `UnOp = Neg | Not`.
@@ -123,6 +135,7 @@ It is created last and becomes `module.root`.
 | `-x` / `!x` | `Unary { op, expr }` |
 | `n unit` | `Quantity { value: n, unit }` |
 | `[a, b]` | `Array { elements }` |
+| `[ E for x in S ]` | `Array { elements: [Comprehension { element: E, binder: x, source: S }] }` (materialised before evaluation) |
 | `{ k = v }` | `Table { fields }` |
 | `(e)` | `e` (transparent) |
 
@@ -136,6 +149,8 @@ dependencies first. `build_graph` records one edge per referenced child:
 - `Interpolate` → edge from each `Expr` part
 - `Quantity` → edge from `value`
 - `Array` → edge from each element
+- `Comprehension` → edge from `element` and from `source` (the materialisation
+  reads both; the materialised nodes are wired into the graph by the pass)
 - `Table` → edge from each field
 - `Secret` → edge from `locator`
 - `Env` → edge from `default` when present
@@ -244,6 +259,7 @@ detection and evaluation like ordinary values.
 
 ```
 evaluate(module):
+    module = expand_comprehensions(module)   # L-P12; E050/E051 on a bad source
     if graph has a cycle:            # is_cyclic_directed, checked FIRST
         return Err(CycleDetected)    # S001 — before any value is produced
     order = toposort(graph)          # dependencies first
@@ -253,6 +269,17 @@ evaluate(module):
         values[node_id] = v
     return values[root], diagnostics
 ```
+
+`expand_comprehensions` runs on a copy of the module at the head of the
+pipeline, before the cycle check. For each authored comprehension it resolves
+`source` to a statically-known array literal — a literal `[ … ]` or an acyclic
+`let` chain to one — copies `element` once per source item with each binder
+occurrence replaced by that item, and splices the copies into the enclosing
+array in place of the comprehension node. A source that is not a static array
+literal is **E050**; a `let` chain that resolves through itself is **E051**.
+When the module contains no comprehension the pass is skipped entirely. The
+copies are charged against the parse node cap (see `spec/budgets.md` §1c)
+and evaluation continues over the expanded module.
 
 `eval_node` per kind:
 
@@ -303,6 +330,16 @@ evaluate(module):
   `Float` are different structures even when numerically equal, while
   ordering between them is numeric. Float equality is exact, not an
   epsilon window.
+- `+` on two tables is the L-P09 merge, not arithmetic: the operands unify
+  recursively at Local priority (the same priority as a local leaf), equal
+  values agree, and a scalar, array, or shape disagreement at a path is
+  **E046 merge conflict**. There is no silent right-hand override — strict
+  evaluation refuses the document, and resilient evaluation keeps the left
+  operand's value at the conflicting path — and the result is symmetric in
+  `content_hash` when the operands agree (`a + b` and `b + a` hash the
+  same). A `+` that merges tables charges the growth against the runtime
+  accountant (LANG-C-001). Every other operand combination for `+` follows
+  the rules above.
 - Any unsupported operator/operand combination is a `TypeError` (T001) with
   the operator and both operand *kinds* in the message. Values never
   appear, so material assembled from a plain secret locator cannot leak

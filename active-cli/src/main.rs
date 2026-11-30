@@ -6801,8 +6801,16 @@ fn main() -> anyhow::Result<()> {
                 active_core::convert::project_path(&outcome.value, p)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
+            // L-P12: report the module the run evaluated. A comprehension
+            // is expanded into a clone before the walk, so its node count
+            // and DP units belong to the expanded arena (the same one X001
+            // bounded and the charge was seeded from). The effective demand
+            // is the one the walk used: a cone over a comprehension (or an
+            // unshapeable path) runs as the whole document, so the report
+            // must say so or its scope and charge disagree.
+            let evaluated = outcome.expanded.as_ref().unwrap_or(&module);
             let data = active_core::viz::budget_data_with_seeds_demand(
-                &module,
+                evaluated,
                 &outcome.value,
                 &evaluation_engine.budget,
                 &outcome.diagnostics,
@@ -6811,7 +6819,7 @@ fn main() -> anyhow::Result<()> {
                     env: Some(&evaluation_engine.env),
                     seeds: Some(&outcome.seeds),
                 },
-                &demand,
+                &outcome.effective_demand,
                 Some(outcome.charge),
             );
             if format == "text" {
@@ -7146,11 +7154,14 @@ fn main() -> anyhow::Result<()> {
                     let outcome = evaluation_engine
                         .evaluate_with_seeds_demanded(&module, &active_core::Demand::All)
                         .map_err(|e| anyhow::anyhow!("cannot evaluate: {e}"))?;
+                    // L-P12: report the module the run evaluated (the
+                    // comprehension-expanded clone when one exists).
+                    let evaluated = outcome.expanded.as_ref().unwrap_or(&module);
                     outln!(
                         "{}",
                         serde_json::to_string_pretty(
                             &active_core::viz::budget_data_with_seeds_demand(
-                                &module,
+                                evaluated,
                                 &outcome.value,
                                 &evaluation_engine.budget,
                                 &outcome.diagnostics,
@@ -7159,7 +7170,7 @@ fn main() -> anyhow::Result<()> {
                                     env: Some(&evaluation_engine.env),
                                     seeds: Some(&outcome.seeds),
                                 },
-                                &active_core::Demand::All,
+                                &outcome.effective_demand,
                                 Some(outcome.charge),
                             )
                         )

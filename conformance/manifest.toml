@@ -546,3 +546,102 @@ reason = "only the reference core test honours `path`/`budget`; the Python diff 
 [[pins]]
 id = "0077-cone-suppresses-undemanded-schema-trip"
 reason = "only the reference core test honours `path`/`budget`; the Python diff harness, the WASM runner, and the shim embeddings skip these vectors entirely (L-P40 §2.4)"
+
+# L-P12: array comprehensions and the `+` table merge. A comprehension
+# `[ E for x in S ]` materialises to the array `S` enumerates (spec/grammar.md
+# section 2.6): the source must be a statically-known array literal or a `let`
+# alias chain to one (E050 otherwise), and a chain that resolves through a
+# cycle is refused (E051). `+` on two tables is the L-P09 union at Local
+# priority (spec/specification.md): disjoint keys merge, a leaf disagreement
+# is E046 and keeps the left. Every case is hermetic and unpinned: the pass
+# runs inside the core, so the WASM- and C-ABI-backed embeddings agree with no
+# host entry.
+[[cases]]
+id = "0078-comprehension-expand"
+file = "cases/0078-comprehension-expand.active"
+kind = "clean"
+
+[[cases]]
+id = "0079-table-add-merge"
+file = "cases/0079-table-add-merge.active"
+kind = "clean"
+
+[[cases]]
+id = "0080-comprehension-non-static-source"
+file = "cases/0080-comprehension-non-static-source.active"
+kind = "refused"
+
+[[cases]]
+id = "0081-table-add-conflict"
+file = "cases/0081-table-add-conflict.active"
+kind = "refused"
+
+[[cases]]
+id = "0082-comprehension-cyclic-source"
+file = "cases/0082-comprehension-cyclic-source.active"
+kind = "refused"
+
+# (a) An inline array literal is a statically-known source, exactly like a
+# `let` alias to one, so the element copies once per item.
+[[cases]]
+id = "0083-comprehension-inline-source"
+file = "cases/0083-comprehension-inline-source.active"
+kind = "clean"
+
+# (b) A comprehension nested inside another's element expands inner-first:
+# both sources are inline literals, so both levels materialise and each
+# outer item yields its own copy of the inner array.
+[[cases]]
+id = "0084-comprehension-nested-expand"
+file = "cases/0084-comprehension-nested-expand.active"
+kind = "clean"
+
+# (c) The binder shadows an outer `let` of the same name: only a binder
+# occurrence is substituted, so the outer `x = 100` never reaches the
+# element and the result is the source array itself.
+[[cases]]
+id = "0085-comprehension-binder-shadows-let"
+file = "cases/0085-comprehension-binder-shadows-let.active"
+kind = "clean"
+
+# (d) A two-link alias chain that closes on itself is refused the same way
+# a self-cycle is (E051): the resolver walks the whole chain before it
+# gives up, so a longer loop cannot slip past the check.
+[[cases]]
+id = "0086-comprehension-two-link-cycle"
+file = "cases/0086-comprehension-two-link-cycle.active"
+kind = "refused"
+
+# (e) An overlap where both sides agree is not a conflict: `+` is the L-P09
+# union at Local priority, so equal leaves merge to one. Order-independent
+# `content_hash`, the both-operand provenance record, and the reversed
+# operand order are separate vectors: the hash and provenance live in
+# `active-core/tests/comprehensions.rs`, the reversed order is 0089 below.
+[[cases]]
+id = "0087-table-add-overlap-agrees"
+file = "cases/0087-table-add-overlap-agrees.active"
+kind = "clean"
+# (f) A `secret(...)` element stays material through the copy the pass makes
+# per item: every copy is a secret value, so the exported JSON renders the
+# marker at each index. Unpinned, so the case runs on all embedding legs and
+# the harness fails on any raw secret in captured output.
+[[cases]]
+id = "0088-comprehension-secret-material"
+file = "cases/0088-comprehension-secret-material.active"
+kind = "clean"
+
+# (g) Reversed operands of 0087: `b + a` records the same agreement, so the
+# union is symmetric at Local priority. (The provenance record's winner and
+# loser labels are asserted in `active-core/tests/comprehensions.rs`.)
+[[cases]]
+id = "0089-table-add-overlap-reversed"
+file = "cases/0089-table-add-overlap-reversed.active"
+kind = "clean"
+
+# (h) A type error inside the element copy is reported once, at the authored
+# element span, never once per materialised copy: three source items still
+# yield one T001.
+[[cases]]
+id = "0090-comprehension-element-type-error"
+file = "cases/0090-comprehension-element-type-error.active"
+kind = "refused"

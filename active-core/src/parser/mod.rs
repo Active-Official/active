@@ -690,6 +690,9 @@ fn parse_recovering_impl(
     // this bounds total work before a byte is lexed. Without it a peer
     // can hand the embedder an arbitrarily large body and pin the
     // serving thread.
+    // L-P12: the desugar pass charges emitted nodes against this cap, so
+    // capture it before `options` moves into the parser (0 = uncapped).
+    let parse_node_cap = options.max_nodes;
     if options.max_input_bytes != 0 && source.len() > options.max_input_bytes {
         return parse_budget_exceeded(
             name,
@@ -738,6 +741,8 @@ fn parse_recovering_impl(
         module: Module::new(name),
         errors: Vec::new(),
         ident_scopes: Vec::new(),
+        binder_occurrences: std::collections::HashSet::new(),
+        ref_spellings: std::collections::HashMap::new(),
         parent_field_scopes: Vec::new(),
         depth: 0,
         diag_truncated: false,
@@ -775,6 +780,9 @@ fn parse_recovering_impl(
         merge_scopes: Vec::new(),
     };
     parser.module.source_sha256 = crate::provenance::sha256_hex(source.as_bytes());
+    // L-P12: the desugar pass charges emitted nodes against the parse-phase
+    // arena cap, so it needs the resolved value here (0 = uncapped).
+    parser.module.parse_node_cap = parse_node_cap;
     // Lexer diagnostics carry no file; stamp the session file (includes
     // attribute their own file when their sub-parse runs).
     let lex_file = parser.current_file_name();
@@ -1104,6 +1112,17 @@ struct Parser {
     /// table). The owning key prevents a key's own value from resolving to
     /// itself.
     ident_scopes: Vec<Vec<(String, NodeId)>>,
+    /// Node ids of `Ident` occurrences a comprehension binder owns. Every
+    /// `Ident` registers as a sibling-reference candidate, but inside an
+    /// element expression the binder shadows a sibling key of the same name
+    /// (L-P12), so `resolve_sibling_refs` leaves these as `Ident` for the
+    /// desugar pass instead of rewriting them to `Ref`.
+    binder_occurrences: std::collections::HashSet<NodeId>,
+    /// The authored spelling of each `Ident` the parser rewrote to a `Ref`
+    /// (L-P12). A bare `x` and a dotted `a.x` both become `Ref` nodes, but a
+    /// comprehension binder shadows only the former; without the spelling a
+    /// shadow rewrite cannot tell `a.x` from a read of the binder.
+    ref_spellings: std::collections::HashMap<NodeId, String>,
     /// Enclosing tables' field maps, innermost last. Lets a nested table
     /// reference a key defined in an enclosing table (LANG-A-002 parent
     /// fallback): `[t] x = a` resolves `a` from the root when `t` has no
@@ -5263,6 +5282,15 @@ impl Parser {
     ) -> Vec<(String, NodeId)> {
         let mut leftover = Vec::new();
         for (owner_key, id) in idents {
+            // A comprehension binder shadows every sibling key of the same
+            // name inside its element expression (L-P12 §3.4). The node
+            // stays an `Ident` so the desugar pass substitutes the current
+            // item for it; resolving it here, or handing it to an enclosing
+            // scope, would bind it to a same-named sibling instead. It is
+            // dropped rather than left over: no outer scope may claim it.
+            if self.binder_occurrences.contains(&id) {
+                continue;
+            }
             let name = match self.module.get(id) {
                 Some(Node::Ident(n)) => n.clone(),
                 _ => continue,
@@ -5280,6 +5308,9 @@ impl Parser {
                 if let Some(slot) = self.module.get_mut(id) {
                     *slot = Node::Ref(target);
                 }
+                // Keep the authored spelling: a later comprehension binder
+                // shadow must tell a bare `x` from a dotted `a.x`.
+                self.ref_spellings.insert(id, name);
                 self.module.add_edge(target, id);
             } else {
                 leftover.push((owner_key, id));
@@ -5489,6 +5520,8 @@ impl Parser {
                 }),
             errors: Vec::new(),
             ident_scopes: self.ident_scopes.clone(),
+            binder_occurrences: self.binder_occurrences.clone(),
+            ref_spellings: self.ref_spellings.clone(),
             parent_field_scopes: self.parent_field_scopes.clone(),
             depth: self.depth,
             diag_truncated: false,
@@ -5628,6 +5661,10 @@ impl Parser {
         if let Some(scope) = self.ident_scopes.last_mut() {
             scope.extend(new_idents);
         }
+        self.binder_occurrences
+            .extend(std::mem::take(&mut sub.binder_occurrences));
+        self.ref_spellings
+            .extend(std::mem::take(&mut sub.ref_spellings));
         Some(id)
     }
 
@@ -8074,6 +8111,8 @@ impl Parser {
                 }),
             errors: Vec::new(),
             ident_scopes: std::mem::take(&mut self.ident_scopes),
+            binder_occurrences: std::mem::take(&mut self.binder_occurrences),
+            ref_spellings: std::mem::take(&mut self.ref_spellings),
             parent_field_scopes: std::mem::take(&mut self.parent_field_scopes),
             depth: self.depth,
             diag_truncated: false,
@@ -8217,6 +8256,10 @@ impl Parser {
             scope.extend(new_idents);
         }
         self.ident_scopes = idents;
+        self.binder_occurrences
+            .extend(std::mem::take(&mut sub.binder_occurrences));
+        self.ref_spellings
+            .extend(std::mem::take(&mut sub.ref_spellings));
         let mut parents = std::mem::take(&mut sub.parent_field_scopes);
         parents.truncate(inherited_parents);
         self.parent_field_scopes = parents;
@@ -8331,6 +8374,77 @@ impl Parser {
             }
             elements.push(self.parse_expression());
             self.skip_newlines();
+            // L-P12: a comprehension clause (spec/grammar.md §2.6). `for`
+            // and `in` are contextual identifiers, not keywords: a clause
+            // begins only here, after a complete element expression and
+            // before any comma. `[for]` and `{ for = 1 }` are untouched
+            // because the element expression is already consumed.
+            if self.peek_ident_text_is("for") {
+                if elements.len() == 1 {
+                    let element = elements.pop().expect("just pushed one element");
+                    let comprehension = self.parse_comprehension_clause(element);
+                    self.skip_newlines();
+                    if !matches!(
+                        self.peek_kind(),
+                        TokenKind::RBracket | TokenKind::RBrace | TokenKind::Eof
+                    ) {
+                        let tok = self.peek().clone();
+                        self.error_at(
+                            "E002",
+                            format!(
+                                "expected `]` to close the comprehension, found {:?}",
+                                tok.kind
+                            ),
+                            &tok,
+                        );
+                    }
+                    elements.push(comprehension);
+                    break;
+                }
+                // The comma already committed this construct to a plain
+                // array, so the clause is a shape error here (design §7).
+                // Consume it anyway so the array recovers at its `]`.
+                let tok = self.peek().clone();
+                self.error_at(
+                    "E002",
+                    "a comprehension clause cannot follow a comma: \
+                     `[ E for x in S ]` takes exactly one element expression",
+                    &tok,
+                );
+                self.parse_for_clause();
+                self.skip_newlines();
+                continue;
+            }
+            // L-P12: `[ E in S ]` is a comprehension that lost its `for`.
+            // `in` is a contextual identifier, so without this branch the
+            // parser reads it as an element and reports two missing commas
+            // (H003) plus two unresolved identifiers on a tree that never
+            // existed. The clause is the shape error (spec/grammar.md §2.6),
+            // so name it: one E002 at the `in`, one element slot, no
+            // follow-on warning.
+            if elements.len() == 1 && self.peek_ident_text_is("in") {
+                let tok = self.peek().clone();
+                self.error_at(
+                    "E002",
+                    "expected `for` in the comprehension clause: `[ E for x in S ]`",
+                    &tok,
+                );
+                self.bump(); // `in`
+                self.skip_newlines();
+                // Consume the source so the array recovers at its `]` and a
+                // shape error inside the source still surfaces. Both the
+                // element and the source are discarded, so neither leaves a
+                // live node behind: the element becomes the array's one inert
+                // slot and the source is inert at its own id.
+                let source = self.parse_expression();
+                self.skip_newlines();
+                self.neutralise_subtree(source);
+                if let Some(element) = elements.pop() {
+                    self.neutralise_subtree(element);
+                    elements.push(element);
+                }
+                continue;
+            }
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 let comma = self.bump();
                 self.skip_newlines();
@@ -8401,6 +8515,223 @@ impl Parser {
         self.expect_closing_healing(TokenKind::RBracket, "H004");
         self.array_depth = self.array_depth.saturating_sub(1);
         self.add_spanned(Node::Array { elements }, &open)
+    }
+
+    /// L-P12: `[ E for x in S ]` (spec/grammar.md §2.6). `element` is the
+    /// already-parsed element expression; this consumes the `for` clause
+    /// and builds the comprehension node. The node's span is the `for`
+    /// token, so a structural complaint about the comprehension points at
+    /// the clause and names the construct, never at the expansion it
+    /// becomes (design §7).
+    fn parse_comprehension_clause(&mut self, element: NodeId) -> NodeId {
+        let clause = self.peek().clone();
+        let (binder, source) = self.parse_for_clause();
+        self.shadow_binder_occurrences(element, &binder);
+        self.add_spanned(
+            Node::Comprehension {
+                element,
+                binder,
+                source,
+            },
+            &clause,
+        )
+    }
+
+    /// Mark every free occurrence of the binder `binder` in the element
+    /// expression as binder-owned, so the desugar pass substitutes the
+    /// current item for it.
+    ///
+    /// The element is parsed before the binder is known (it precedes the
+    /// `for` clause), so the shadowing is applied once the clause is
+    /// complete. The binder is the innermost binding over the element: it
+    /// shadows every `let` and every sibling key of the same name, at any
+    /// depth inside the element.
+    ///
+    /// A `let` of the same name leaves an `Ident` for the pass to find. An
+    /// inline table is different: it resolves a read of its own sibling keys
+    /// as it parses, before the clause is seen, so a read of a same-named
+    /// sibling key is already a `Ref` to that key's value. Such a read is an
+    /// occurrence of the binder too, so it is turned back into a free
+    /// `Ident` and its now-stale dependency edge is dropped.
+    fn shadow_binder_occurrences(&mut self, element: NodeId, binder: &str) {
+        enum Shadow {
+            /// Mark the node as a binder occurrence; it keeps its text.
+            Mark,
+            /// Rewrite a resolved `Ref` back to this free `Ident` text and
+            /// drop the now-stale dependency edge.
+            Rewrite(String),
+        }
+        if binder.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![element];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            // Decide from an immutable borrow, then act: a rewrite mutates
+            // the node and its edge.
+            let action = match self.module.get(id) {
+                Some(Node::Ident(name)) if name == binder => Some(Shadow::Mark),
+                // `x.a`: the binder heads a dotted name. R1 has no field
+                // access on the item (L-P12 design §3.4), so the name stays
+                // unresolved; shielding it also stops an outer scope from
+                // reading the shadowed name it merely starts with.
+                Some(Node::Ident(name)) if Self::dotted_binder_head(name, binder) => {
+                    Some(Shadow::Mark)
+                }
+                // A bare read of a shadowed sibling/outer key is an
+                // occurrence of the binder; a dotted `a.x` that merely ends
+                // in the binder's name is an ordinary member read and keeps
+                // its target and edge.
+                Some(Node::Ref(_)) => match self.ref_spellings.get(&id).map(String::as_str) {
+                    Some(name) if name == binder => Some(Shadow::Rewrite(binder.to_string())),
+                    Some(name) if Self::dotted_binder_head(name, binder) => {
+                        Some(Shadow::Rewrite(name.to_string()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            match action {
+                Some(Shadow::Mark) => {
+                    self.binder_occurrences.insert(id);
+                }
+                Some(Shadow::Rewrite(text)) => {
+                    if let Some(Node::Ref(target)) = self.module.get(id) {
+                        self.module.remove_edge(*target, id);
+                    }
+                    if let Some(slot) = self.module.get_mut(id) {
+                        *slot = Node::Ident(text);
+                    }
+                    self.binder_occurrences.insert(id);
+                }
+                None => {
+                    // Value children only, never a `Ref` target: a reference
+                    // that left the element reads a shared `let` or an outer
+                    // key, which the binder does not shadow.
+                    let children = match self.module.get(id) {
+                        Some(Node::Ident(_)) | Some(Node::Ref(_)) => Vec::new(),
+                        Some(node) => crate::secret::node_children(node),
+                        None => Vec::new(),
+                    };
+                    stack.extend(children);
+                }
+            }
+        }
+    }
+
+    /// True when `name` is `binder` followed by a dot: the binder heads a
+    /// dotted name (`x.a`). A field of the current item is out of scope for
+    /// R1 (L-P12 design §3.4).
+    fn dotted_binder_head(name: &str, binder: &str) -> bool {
+        name.strip_prefix(binder)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    /// L-P12: make a discarded expression subtree inert.
+    ///
+    /// Mirror of `shadow_binder_occurrences`'s walk: value children only,
+    /// never a `Ref` target, because a resolved reference points at a shared
+    /// `let` or sibling key the rest of the document still uses. Every
+    /// visited node becomes `null`, so a malformed clause that never became a
+    /// comprehension leaves no live node behind.
+    fn neutralise_subtree(&mut self, root: NodeId) {
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let children = match self.module.get(id) {
+                Some(Node::Ref(_)) => Vec::new(),
+                Some(node) => crate::secret::node_children(node),
+                None => Vec::new(),
+            };
+            if let Some(slot) = self.module.get_mut(id) {
+                *slot = Node::Literal(Value::Null);
+            }
+            stack.extend(children);
+        }
+    }
+
+    /// Consume `for <ident> in <source>` and return `(binder, source)`.
+    /// Shape errors reuse the generic syntax code E002 and still return,
+    /// so recovery has one path and the caller's `]` check stands.
+    fn parse_for_clause(&mut self) -> (String, NodeId) {
+        // Consume `for`.
+        self.bump();
+        // The clause may span lines (L-P12 design §3.1) the same way an
+        // array body may: the binder may open the next line after `for`.
+        self.skip_newlines();
+        // A contextual `in` immediately after `for` is the clause keyword
+        // unless a second `in` follows (a binder literally named `in`).
+        // Without this lookahead `[ x for in [1] ]` consumes `in` as the
+        // binder and blames the source's `[` for the missing keyword
+        // (L-P12 review): the defect is the missing binder, at the first
+        // `in`.
+        if self.peek_ident_text_is("in") && !self.next_non_newline_ident_is("in") {
+            let tok = self.peek().clone();
+            self.error_at("E002", "expected a binder identifier after `for`", &tok);
+            self.bump(); // the clause keyword
+            self.skip_newlines();
+            let source = self.parse_expression();
+            return (String::new(), source);
+        }
+        let binder = if matches!(self.peek_kind(), TokenKind::Ident) {
+            self.bump().text
+        } else {
+            let tok = self.peek().clone();
+            self.error_at(
+                "E002",
+                format!(
+                    "expected a binder identifier after `for`, found {:?}",
+                    tok.kind
+                ),
+                &tok,
+            );
+            String::new()
+        };
+        self.skip_newlines();
+        if self.peek_ident_text_is("in") {
+            self.bump();
+        } else {
+            let tok = self.peek().clone();
+            self.error_at(
+                "E002",
+                format!(
+                    "expected `in` in the comprehension clause, found {:?}",
+                    tok.kind
+                ),
+                &tok,
+            );
+        }
+        self.skip_newlines();
+        let source = self.parse_expression();
+        (binder, source)
+    }
+
+    /// True when the next token is an identifier spelling `text`. `for`
+    /// and `in` are contextual: they lex as ordinary identifiers, so this
+    /// is a text comparison rather than a keyword check.
+    fn peek_ident_text_is(&self, text: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident) && self.peek().text == text
+    }
+
+    /// True when the first non-newline token after the current one is an
+    /// identifier spelling `text`. The clause may break lines between the
+    /// binder and `in`, so the lookahead must skip newlines.
+    fn next_non_newline_ident_is(&self, text: &str) -> bool {
+        let mut offset = 1;
+        while let Some(tok) = self.peek_at(offset) {
+            if matches!(tok.kind, TokenKind::Newline) {
+                offset += 1;
+                continue;
+            }
+            return matches!(tok.kind, TokenKind::Ident) && tok.text == text;
+        }
+        false
     }
 
     fn parse_inline_table(&mut self) -> NodeId {
@@ -8558,6 +8889,15 @@ impl Parser {
             let node = self.module.get(id).cloned();
             match node {
                 Some(Node::Ident(name)) => {
+                    // L-P12: a comprehension binder occurrence is not a free
+                    // identifier. The desugar pass substitutes the current
+                    // item for it; binding it here to a same-named `let` would
+                    // make the element read the outer binding, and when that
+                    // `let` owns the comprehension it is a false self-cycle
+                    // (the fixed point then reports E051).
+                    if self.binder_occurrences.contains(&id) {
+                        continue;
+                    }
                     if let Some(&target) = bindings.get(&name) {
                         if let Some(slot) = self.module.get_mut(id) {
                             *slot = Node::Ref(target);
@@ -8620,6 +8960,16 @@ impl Parser {
                     for e in &elements {
                         self.module.add_edge(*e, id);
                     }
+                }
+                Some(Node::Comprehension {
+                    element, source, ..
+                }) => {
+                    // L-P12: the authored form's two subexpressions.
+                    // Desugar replaces this node before evaluation, so
+                    // these edges shape only the parsed document's graph
+                    // (viz, cycle detection over the authored tree).
+                    self.module.add_edge(element, id);
+                    self.module.add_edge(source, id);
                 }
                 Some(Node::Table { fields }) => {
                     for (_, fid) in &fields {

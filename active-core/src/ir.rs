@@ -121,6 +121,19 @@ pub struct Module {
     /// smell the linter reports (L015). Included files are counted in
     /// their own parse, so this reflects the root file only.
     pub mixed_syntax: bool,
+    /// L-P12: the comprehension each desugared node was materialised from,
+    /// keyed by the emitted node. Empty for every document without a
+    /// comprehension. No value path reads it; it is the trace a diagnostic
+    /// surface can use to name the clause instead of the copy. Parallel to
+    /// `node_spans`/`node_files`.
+    pub origins: HashMap<NodeId, Origin>,
+    /// L-P12: the parse-phase arena cap (`ParseOptions::max_nodes`), copied
+    /// here by the parser once `resolve()` has run. The desugar pass charges
+    /// every node it emits against exactly this cap, because a comprehension
+    /// is charged for the tree it becomes, not the source it was typed as
+    /// (`spec/budgets.md` §1c). `0` means the parse was uncapped; the desugar
+    /// pass treats that as no limit, mirroring the parse.
+    pub parse_node_cap: usize,
 }
 
 /// A parsed `# @…` annotation attached to a node (spec/annotations.md).
@@ -726,6 +739,8 @@ impl Module {
             mode_marker: false,
             capabilities: Vec::new(),
             mixed_syntax: false,
+            origins: HashMap::new(),
+            parse_node_cap: 0,
         }
     }
 
@@ -745,6 +760,21 @@ impl Module {
         }
     }
 
+    /// Drop the dependency edge `from → to`, if one exists.
+    ///
+    /// The parser adds edges eagerly as it resolves names. A later step can
+    /// change its mind about a node — L-P12 binder shadowing turns a
+    /// sibling read the parser already resolved back into a free identifier
+    /// — and the edge the earlier resolution added is then no longer true,
+    /// so it must not keep an ordering or a viz dependency alive.
+    pub fn remove_edge(&mut self, from: NodeId, to: NodeId) {
+        if let (Some(&f), Some(&t)) = (self.node_to_graph.get(&from), self.node_to_graph.get(&to)) {
+            if let Some(edge) = self.graph.find_edge(f, t) {
+                self.graph.remove_edge(edge);
+            }
+        }
+    }
+
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.arena.get(id.0 as usize)
     }
@@ -761,6 +791,14 @@ impl Module {
     /// Record the source file of a node (includes, C-025).
     pub fn record_file(&mut self, id: NodeId, file: String) {
         self.node_files.insert(id, file);
+    }
+
+    /// L-P12: the comprehension a desugared node was materialised from, if
+    /// any. Nothing consults it yet; it exists so a diagnostic surface can
+    /// name the `for`/`in` clause rather than the emitted copy. Value paths
+    /// never read it.
+    pub fn origin(&self, id: NodeId) -> Option<&Origin> {
+        self.origins.get(&id)
     }
 
     /// Dotted paths for value nodes walked from the document root
@@ -865,6 +903,23 @@ pub enum Node {
     Array {
         elements: Vec<NodeId>,
     },
+    /// L-P12: an array comprehension `[ E for x in S ]` as authored
+    /// (spec/grammar.md §2.6). The parser emits this node as the single
+    /// element of the enclosing array; the desugar pass replaces it with
+    /// the `N` materialised element nodes after parse and before the
+    /// budget preflight (spec/budgets.md §1c). The node never reaches
+    /// evaluation, so every valuation path treats it as unreachable; it
+    /// exists so the authored form survives to the formatter, the
+    /// language server, doc-gen, and viz.
+    Comprehension {
+        /// The element expression, with free occurrences of `binder`.
+        element: NodeId,
+        /// The binder identifier introduced by the `for` clause.
+        binder: String,
+        /// The source expression; must resolve to a statically-known
+        /// array literal, else the desugar pass refuses it (E050/E051).
+        source: NodeId,
+    },
     Table {
         fields: IndexMap<String, NodeId>,
     },
@@ -912,6 +967,25 @@ pub enum Node {
     Semantic {
         tag: SemanticTag,
         inner: NodeId,
+    },
+}
+
+/// L-P12: where a desugared node came from, recorded for diagnostics.
+///
+/// Array comprehensions expand after the parse and before the budget
+/// preflight (spec/budgets.md §1c). A node the expansion emitted is
+/// ordinary arena content: it evaluates, it is charged, and it hashes like
+/// anything else. This table records which comprehension produced it, so a
+/// diagnostic surface can name the `for`/`in` clause instead of the copy.
+/// No value path reads it today, and it never changes a value, a charge, or
+/// a hash.
+#[derive(Debug, Clone)]
+pub enum Origin {
+    /// Materialised from the comprehension whose `for <binder> in <source>`
+    /// clause sits at `clause_span`.
+    Comprehension {
+        clause_span: Option<Span>,
+        binder: String,
     },
 }
 

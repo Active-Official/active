@@ -300,6 +300,84 @@ fn deprecated_fields_warn_with_migration_message() {
 }
 
 #[test]
+fn comprehension_bodies_reach_the_scoping_and_complexity_rules() {
+    // L002: a reference inside the element is a real dependency, so an
+    // empty depends_on set must report it.
+    let diags = lint(&parse_ok(
+        "let max = 4\n[server]\ndepends_on = []\nport = [ x + max for x in [1, 2] ]\n",
+    ));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "L002" && d.message.contains("'max'")),
+        "{diags:?}"
+    );
+    // L002 negative: a body that uses only its binder and literals
+    // adds no dependency.
+    let diags = lint(&parse_ok(
+        "let max = 4\n[server]\ndepends_on = []\nport = [ x * 2 for x in [1, 2] ]\n",
+    ));
+    assert!(diags.iter().all(|d| d.code != "L002"), "{diags:?}");
+
+    // L003: a 101-operator element trips the limit, exactly as the
+    // inline expression it materialises would.
+    let mut terms = String::from("out = [ 1");
+    for _ in 0..101 {
+        terms.push_str(" + 1");
+    }
+    terms.push_str(" for x in [7] ]\n");
+    let diags = lint(&parse_ok(&terms));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "L003" && d.message.contains("101")),
+        "{diags:?}"
+    );
+    // L003 negative: a large data source is free; only the element's
+    // own operators count.
+    let mut big = String::from("out = [ x for x in [");
+    for i in 0..200 {
+        big.push_str(&format!("{i},"));
+    }
+    big.push_str("] ]\n");
+    assert!(lint(&parse_ok(&big)).is_empty(), "source data is free");
+
+    // L004: a credential-named key whose element is a literal string
+    // fires, and the value never appears in the message.
+    let diags = lint(&parse_ok(
+        "passwords = [ \"s3cr3t-hunter2\" for i in [1, 2] ]\n",
+    ));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, "L004");
+    assert_eq!(diags[0].path.as_deref(), Some("passwords[0]"));
+    assert!(!diags[0].message.contains("s3cr3t"), "{:?}", diags[0]);
+    // L004 negative: an innocent element stays quiet, and a proper
+    // secret() in the element is not a hard-coded literal.
+    assert!(lint(&parse_ok("out = [ \"hello world\" for i in [1, 2] ]\n")).is_empty());
+    assert!(lint(&parse_ok(
+        "passwords = [ secret(\"hunter2\") for i in [1, 2] ]\n"
+    ))
+    .is_empty());
+}
+
+#[test]
+fn deprecated_pairing_sees_a_comprehension_element() {
+    // A schema array of tables pairs with a comprehension whose
+    // element is that table; the deprecated field inside must fire.
+    let src = "schema = { certs = Array<Table { name = String(deprecated = \"use id\") }> }\n\
+               certs = [ { name = \"x\" } for i in [1, 2] ]\n";
+    let diags = lint(&parse_ok(src));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, "L005");
+    assert_eq!(diags[0].path.as_deref(), Some("certs[0].name"));
+    assert!(diags[0].message.contains("use id"), "{:?}", diags[0]);
+    // Negative: no deprecated field in the element stays silent.
+    let src = "schema = { certs = Array<Table { name = String }> }\n\
+               certs = [ { name = \"x\" } for i in [1, 2] ]\n";
+    assert!(lint(&parse_ok(src)).is_empty(), "no deprecated field");
+}
+
+#[test]
 fn depends_on_blocks_round_trip_through_the_formatter() {
     let src = "[server]\ndepends_on = [\"db\"]\nport = 1\n[db]\nhost = \"h\"\n";
     for style in [active_core::Style::Brace, active_core::Style::Indent] {

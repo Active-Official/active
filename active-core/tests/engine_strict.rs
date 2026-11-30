@@ -54,6 +54,34 @@ fn the_strict_constructor_fails_closed_on_the_same_document() {
 }
 
 #[test]
+fn a_direct_table_merge_conflict_fails_strict() {
+    // E046 is collected as the walk proceeds; the strict constructor turns
+    // every Error-severity diagnostic into a refusal, including a direct
+    // `+` conflict the walk reached rather than a predicate one (L-P12
+    // review).
+    let src = "a = { x = 1 }\nb = { x = 2 }\nout = a + b\n";
+    let module = parse(src, "strict-merge").expect("parse");
+    let err = Engine::strict()
+        .evaluate(&module)
+        .expect_err("strict must refuse a direct merge conflict");
+    match err {
+        EvalError::ValidationFailed { diagnostics } => assert!(
+            diagnostics.iter().any(|d| d.code == "E046"),
+            "{diagnostics:?}"
+        ),
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+
+    let (value, diags) = Engine::new()
+        .evaluate(&module)
+        .expect("resilient keeps the first value");
+    assert!(diags.iter().any(|d| d.code == "E046"), "{diags:?}");
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("\"out\""), "{json}");
+    assert!(json.contains("\"x\": 1"), "the left value wins: {json}");
+}
+
+#[test]
 fn a_zeroed_budget_does_not_disable_limits() {
     // LANG-C-015: zero means "shipped default", so a zeroed struct cannot
     // silently lift a ceiling; disabling one takes the explicit sentinel.

@@ -976,6 +976,12 @@ fn ref_targets(module: &Module, id: NodeId) -> HashSet<NodeId> {
                 stack.push(*media_type);
                 stack.push(*data);
             }
+            Some(Node::Comprehension {
+                element, source, ..
+            }) => {
+                stack.push(*element);
+                stack.push(*source);
+            }
             _ => {}
         }
     }
@@ -1183,6 +1189,15 @@ fn operator_count(module: &Module, id: NodeId) -> u64 {
             Some(Node::Semantic { inner, .. }) => {
                 stack.push(*inner);
             }
+            Some(Node::Comprehension {
+                element, source, ..
+            }) => {
+                // The comprehension node itself is free, like the
+                // literal-array it desugars from; the element and the
+                // source are its operands and carry the cost.
+                stack.push(*element);
+                stack.push(*source);
+            }
             _ => {}
         }
     }
@@ -1354,6 +1369,22 @@ fn hardcoded_secrets(module: &Module) -> Vec<Diagnostic> {
                         }
                     }
                 }
+                Some(Node::Comprehension {
+                    element, source, ..
+                }) => {
+                    // The element materialises at every index, so it sits
+                    // at the same key path the array handed down; the
+                    // source is an ordinary value list. Source first, so
+                    // the element pops first and source order survives.
+                    for child in [*source, *element] {
+                        match module.get(child) {
+                            Some(Node::Literal(Value::String(text))) => {
+                                literals.push((path.clone(), child, text.clone()));
+                            }
+                            _ => stack.push((child, path.clone())),
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1404,6 +1435,13 @@ fn deprecated(module: &Module) -> Vec<Diagnostic> {
     // (schema node, value node, path) worklist.
     let mut stack = vec![(schema_id, root, String::new())];
     while let Some((schema, value, path)) = stack.pop() {
+        // L-P12: a comprehension materialises its element at every
+        // index, so pair the schema with the authored element rather
+        // than the comprehension wrapper, which is not a table.
+        let value = match module.get(value) {
+            Some(Node::Comprehension { element, .. }) => *element,
+            _ => value,
+        };
         let (
             Some(Node::SchemaTable {
                 fields: schema_fields,

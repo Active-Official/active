@@ -63,6 +63,14 @@ pub fn node_children(node: &Node) -> Vec<NodeId> {
         Node::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
         Node::Unary { expr, .. } => vec![*expr],
         Node::Array { elements } => elements.clone(),
+        // L-P12: a comprehension is a container of the values its element
+        // expression produces. Post-desugar trees never hold one; a
+        // pre-desugar surface that walks the authored document (hover,
+        // inspect, viz) still follows both children, so a secret inside
+        // the element or the source stays material there.
+        Node::Comprehension {
+            element, source, ..
+        } => vec![*element, *source],
         Node::Table { fields } => fields.values().copied().collect(),
         Node::Quantity { value, .. } => vec![*value],
         Node::ApplyConstraint { target, .. } => vec![*target],

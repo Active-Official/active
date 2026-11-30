@@ -612,3 +612,109 @@ fn budget_data_reports_the_run_charge_and_scope() {
     );
     assert!(structural["charge"].is_null(), "{structural}");
 }
+
+#[test]
+fn budget_data_describes_the_expanded_comprehension_run() {
+    // L-P12 / review F5: a comprehension is expanded into a clone before
+    // the walk, so the dashboard must report the expanded module's node
+    // count and DP units, not the authored shorthand. The outcome carries
+    // that clone; the formatter and graph surfaces keep the shorthand.
+    let module = parse(
+        "let base = [1, 2, 3]\nout = [ x * 2 for x in base ]\n",
+        "viz-expanded",
+    )
+    .expect("parse");
+    assert!(active_core::desugar::has_comprehension(&module));
+    let authored = module.arena.len() as u64;
+    let engine = Engine::hermetic();
+    let demand = active_core::Demand::All;
+    let outcome = engine
+        .evaluate_with_seeds_demanded(&module, &demand)
+        .expect("evaluate");
+    let expanded = outcome.expanded.as_ref().expect("a comprehension expands");
+    assert!(
+        expanded.arena.len() as u64 > authored,
+        "the shorthand must expand (authored {authored}, expanded {})",
+        expanded.arena.len()
+    );
+    assert!(!active_core::desugar::has_comprehension(expanded));
+    let data = viz::budget_data_with_seeds_demand(
+        expanded,
+        &outcome.value,
+        &engine.budget,
+        &outcome.diagnostics,
+        viz::SeedContext {
+            seeds: Some(&outcome.seeds),
+            ..viz::SeedContext::default()
+        },
+        &demand,
+        Some(outcome.charge),
+    );
+    // `usage.nodes` is the X001 observation on the arena the run bounded.
+    assert_eq!(
+        data["usage"]["nodes"],
+        expanded.arena.len() as u64,
+        "{data}"
+    );
+    assert!(
+        data["usage"]["nodes"].as_u64().unwrap() > authored,
+        "nodes must describe the expanded arena: {data}"
+    );
+    // The cost model reports the same expanded scope, one class count per
+    // node, and reconciles with the charge: a literal comprehension's
+    // static bound is exact, so the charge is the summed DP units.
+    let cost = &data["cost_model"];
+    assert_eq!(cost["scope_nodes"], expanded.arena.len() as u64, "{cost}");
+    let classes = cost["classes"].as_array().expect("classes");
+    let class_nodes: u64 = classes
+        .iter()
+        .map(|c| c["nodes"].as_u64().expect("nodes"))
+        .sum();
+    let class_units: u64 = classes
+        .iter()
+        .map(|c| c["charged_units"].as_u64().expect("units"))
+        .sum();
+    assert_eq!(class_nodes, expanded.arena.len() as u64, "{cost}");
+    assert_eq!(data["charge"]["total"], class_units, "{data}");
+    assert_eq!(data["charge"]["total"], outcome.charge.total, "{data}");
+
+    // A cone cannot be sized against the authored arena (expansion happens
+    // inside the walk), so the run is the whole document and the outcome
+    // reports that effective demand. Reporting it keeps the cost model's
+    // scope in agreement with the charge instead of describing a cone the
+    // run never took.
+    let cone = active_core::Demand::Cone("out".to_string());
+    let coned = engine
+        .evaluate_with_seeds_demanded(&module, &cone)
+        .expect("evaluate");
+    assert_eq!(coned.effective_demand, active_core::Demand::All);
+    let coned_expanded = coned.expanded.as_ref().expect("a comprehension expands");
+    let coned_data = viz::budget_data_with_seeds_demand(
+        coned_expanded,
+        &coned.value,
+        &engine.budget,
+        &coned.diagnostics,
+        viz::SeedContext {
+            seeds: Some(&coned.seeds),
+            ..viz::SeedContext::default()
+        },
+        &coned.effective_demand,
+        Some(coned.charge),
+    );
+    assert_eq!(coned_data["cost_model"]["demand"], "all", "{coned_data}");
+    let coned_units: u64 = coned_data["cost_model"]["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|c| c["charged_units"].as_u64().expect("units"))
+        .sum();
+    assert_eq!(coned_data["charge"]["total"], coned_units, "{coned_data}");
+
+    // A shapable cone on a comprehension-free document keeps its demand.
+    let plain = parse("keep:\n  n: 1\nother:\n  m: 2\n", "viz-cone").expect("parse");
+    let keep = active_core::Demand::Cone("keep".to_string());
+    let plain_outcome = engine
+        .evaluate_with_seeds_demanded(&plain, &keep)
+        .expect("evaluate");
+    assert_eq!(plain_outcome.effective_demand, keep);
+}

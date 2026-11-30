@@ -60,6 +60,25 @@ pub(crate) fn record(provenance: &MergeProvenance) {
     });
 }
 
+/// True when an evaluation is collecting merge provenance. A surface that
+/// never asked pays nothing (no value-path map, no rebasing).
+pub(crate) fn is_recording() -> bool {
+    RECORDER.with(|slot| slot.borrow().is_some())
+}
+
+/// Absorb one merge's records under a document path. A table `+` merges
+/// values, not document paths, so each record's local key (`x`, or the empty
+/// union root) is rebased to `prefix` or `prefix.x` before it enters the
+/// global map. Without this every `+` site collides in one map and
+/// `inspect --path one.x` cannot find the merge it names (L-P12).
+pub(crate) fn record_under(provenance: &MergeProvenance, prefix: &str) {
+    RECORDER.with(|slot| {
+        if let Some(active) = slot.borrow_mut().as_mut() {
+            active.extend_ref_under(provenance, prefix);
+        }
+    });
+}
+
 /// Largest provenance map kept in memory. Beyond this the map reports
 /// truncation; a merge never fails just because provenance is large.
 pub const MAX_PROVENANCE_PATHS: usize = 65_536;
@@ -377,6 +396,33 @@ impl MergeProvenance {
         }
     }
 
+    /// Borrowing form of [`Self::extend_ref`] that rebases each record under
+    /// a document prefix: the empty union root becomes `prefix`, and `x`
+    /// becomes `prefix.x`.
+    fn extend_ref_under(&mut self, other: &MergeProvenance, prefix: &str) {
+        if other.truncated {
+            self.truncated = true;
+        }
+        for (path, record) in &other.records {
+            let rebased = if path.is_empty() {
+                prefix.to_string()
+            } else if prefix.is_empty() {
+                path.clone()
+            } else {
+                format!("{prefix}.{path}")
+            };
+            self.record(&rebased, &record.winner, None);
+            for loser in &record.losers {
+                self.record(&rebased, &record.winner, Some(loser));
+            }
+            if record.losers_truncated {
+                if let Some(stored) = self.records.get_mut(&rebased) {
+                    stored.losers_truncated = true;
+                }
+            }
+        }
+    }
+
     /// Record an equal-priority disagreement: the first source is the
     /// resilient winner and the second is a loser. Used when `unify`
     /// returns E046 (its own map is unchanged on failure).
@@ -596,16 +642,42 @@ struct MergeState<'a> {
 impl MergeState<'_> {
     /// Enter one table level. Input depth, node count, and bytes are
     /// checked up front by [`Precheck`]; the recursive walk only needs the
-    /// nesting guard for its own calls.
-    fn enter(&mut self, path: &str) -> Result<(), MergeError> {
+    /// nesting guard for its own calls. Only a limit can fail here, so the
+    /// error is [`MergeBudget`] alone: the merge walk never reports a
+    /// conflict as an error (see [`ConflictMode`]).
+    fn enter(&mut self, path: &str) -> Result<(), MergeBudget> {
         if self.depth > self.limits.max_depth {
-            return Err(MergeError::Budget(MergeBudget {
+            return Err(MergeBudget {
                 kind: MergeBudgetKind::Depth,
                 path: path.to_string(),
                 limit: self.limits.max_depth as u64,
-            }));
+            });
         }
         Ok(())
+    }
+}
+
+/// How one merge walk treats an equal-priority disagreement at a path.
+///
+/// The walk itself never fails on a disagreement; it stores it in the
+/// caller's `reported` slot, so one walk serves both the strict merge and
+/// L-P12's resilient `+`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictMode {
+    /// Report the first disagreement and keep the first source's value
+    /// (include and profile wiring). The caller turns the report into
+    /// E046 and discards the value the walk built.
+    Abort,
+    /// Keep the first source's value at the path and carry on, so a
+    /// second-source subtree that does not collide still contributes
+    /// (L-P12: `+` on two tables).
+    KeepLeft,
+}
+
+impl ConflictMode {
+    /// True when the first disagreement ends the walk.
+    fn aborts(self) -> bool {
+        matches!(self, ConflictMode::Abort)
     }
 }
 
@@ -633,7 +705,7 @@ struct Precheck<'a> {
 }
 
 impl Precheck<'_> {
-    fn walk(&mut self, value: &Value, path: &str) -> Result<(), MergeError> {
+    fn walk(&mut self, value: &Value, path: &str) -> Result<(), MergeBudget> {
         let mut frames: Vec<PreFrame<'_>> = vec![PreFrame {
             value,
             depth: 0,
@@ -651,19 +723,19 @@ impl Precheck<'_> {
                 reconstruct_path(&frames, index)
             };
             if depth > self.limits.max_depth {
-                return Err(MergeError::Budget(MergeBudget {
+                return Err(MergeBudget {
                     kind: MergeBudgetKind::Depth,
                     path,
                     limit: self.limits.max_depth as u64,
-                }));
+                });
             }
             self.nodes = self.nodes.saturating_add(1);
             if self.nodes > self.limits.max_nodes {
-                return Err(MergeError::Budget(MergeBudget {
+                return Err(MergeBudget {
                     kind: MergeBudgetKind::Nodes,
                     path,
                     limit: self.limits.max_nodes,
-                }));
+                });
             }
             let cost = match value {
                 Value::String(text) => text.len() as u64,
@@ -707,11 +779,11 @@ impl Precheck<'_> {
             };
             self.bytes = self.bytes.saturating_add(cost);
             if self.bytes > self.limits.max_bytes {
-                return Err(MergeError::Budget(MergeBudget {
+                return Err(MergeBudget {
                     kind: MergeBudgetKind::Bytes,
                     path,
                     limit: self.limits.max_bytes,
-                }));
+                });
             }
         }
         Ok(())
@@ -785,6 +857,88 @@ pub fn unify_or_left(
     }
 }
 
+/// Resilient per-path merge for L-P12's `+` on two tables.
+///
+/// [`unify_or_left`] keeps the whole first source when an equal-priority
+/// disagreement appears, so a second-source key that does not collide is
+/// dropped with it. `+` keeps the first source's value *at the conflicting
+/// path* (spec/specification.md), which needs a merge that recurses through
+/// tables and preserves both sides' disjoint subtrees. Every disagreement
+/// is recorded in `provenance` at its real path, and the returned conflict
+/// is the one at the smallest path, so the diagnostic does not depend on
+/// the order the two operands were authored in.
+///
+/// A limit is the only fatal outcome here: a disagreement is data, never an
+/// `Err`.
+pub fn unify_resilient(
+    left: &Value,
+    left_source: &MergeSource,
+    right: &Value,
+    right_source: &MergeSource,
+    path: &str,
+    provenance: &mut MergeProvenance,
+) -> Result<(Value, Option<Box<MergeConflict>>), MergeBudget> {
+    unify_resilient_with_limits(
+        left,
+        left_source,
+        right,
+        right_source,
+        path,
+        provenance,
+        &MergeLimits::default(),
+    )
+}
+
+/// [`unify_resilient`] with explicit limits. On `Err`, `provenance` is
+/// unchanged.
+pub fn unify_resilient_with_limits(
+    left: &Value,
+    left_source: &MergeSource,
+    right: &Value,
+    right_source: &MergeSource,
+    path: &str,
+    provenance: &mut MergeProvenance,
+    limits: &MergeLimits,
+) -> Result<(Value, Option<Box<MergeConflict>>), MergeBudget> {
+    // The same hostile-shape gate as the strict merge: both inputs are
+    // charged against one shared depth/node/byte ceiling before any clone.
+    let mut precheck = Precheck {
+        limits,
+        nodes: 0,
+        bytes: 0,
+    };
+    precheck.walk(left, path)?;
+    precheck.walk(right, path)?;
+    let mut walk = MergeWalk {
+        left_source,
+        right_source,
+        mode: ConflictMode::KeepLeft,
+        reported: None,
+        provenance: MergeProvenance::with_limits(provenance.limit, provenance.byte_limit),
+        state: MergeState {
+            depth: 0,
+            limits,
+            pruned: Vec::new(),
+        },
+    };
+    let value = unify_inner(&mut walk, left, right, path)?;
+    if walk.provenance.truncated() {
+        provenance.mark_truncated();
+    }
+    // A replacement at `path`, or at any conflicting path below it, drops
+    // the caller's records for that subtree: the value there is no longer
+    // the caller's.
+    let union = matches!((left, right), (Value::Table(_), Value::Table(_)));
+    if !union {
+        provenance.prune_subtree(path);
+    }
+    for replaced in &walk.state.pruned {
+        provenance.prune_subtree(replaced);
+    }
+    provenance.extend(walk.provenance);
+    Ok((value, walk.reported))
+}
+
 /// Unify with explicit limits. On `Err`, `provenance` is unchanged.
 pub fn unify_with_limits(
     left: &Value,
@@ -802,24 +956,28 @@ pub fn unify_with_limits(
         nodes: 0,
         bytes: 0,
     };
-    precheck.walk(left, path)?;
-    precheck.walk(right, path)?;
-    let mut local = MergeProvenance::with_limits(provenance.limit, provenance.byte_limit);
-    let mut state = MergeState {
-        depth: 0,
-        limits,
-        pruned: Vec::new(),
-    };
-    let value = unify_inner(
-        left,
+    precheck.walk(left, path).map_err(MergeError::Budget)?;
+    precheck.walk(right, path).map_err(MergeError::Budget)?;
+    let mut walk = MergeWalk {
         left_source,
-        right,
         right_source,
-        path,
-        &mut local,
-        &mut state,
-    )?;
-    if local.truncated() {
+        mode: ConflictMode::Abort,
+        reported: None,
+        provenance: MergeProvenance::with_limits(provenance.limit, provenance.byte_limit),
+        state: MergeState {
+            depth: 0,
+            limits,
+            pruned: Vec::new(),
+        },
+    };
+    let value = unify_inner(&mut walk, left, right, path).map_err(MergeError::Budget)?;
+    if let Some(conflict) = walk.reported {
+        // The strict merge stops at the first equal-priority
+        // disagreement. The walk-local provenance is dropped here, so the
+        // caller's map stays unchanged.
+        return Err(MergeError::Conflict(conflict));
+    }
+    if walk.provenance.truncated() {
         provenance.mark_truncated();
     }
     // A successful *replacement* at `path` drops descendant records; a
@@ -830,101 +988,153 @@ pub fn unify_with_limits(
     if !union {
         provenance.prune_subtree(path);
     }
-    for replaced in &state.pruned {
+    for replaced in &walk.state.pruned {
         provenance.prune_subtree(replaced);
     }
-    provenance.extend(local);
+    provenance.extend(walk.provenance);
     Ok(value)
 }
 
+/// One merge walk's shared state. Grouping the two operand sources, the
+/// conflict mode, the conflict found so far, the walk-local provenance and
+/// the depth/prune state keeps `unify_inner` small and makes the two
+/// callers' setup identical.
+struct MergeWalk<'a> {
+    left_source: &'a MergeSource,
+    right_source: &'a MergeSource,
+    mode: ConflictMode,
+    reported: Option<Box<MergeConflict>>,
+    provenance: MergeProvenance,
+    state: MergeState<'a>,
+}
+
+/// One merge walk. A limit is the only failure: an equal-priority
+/// disagreement is a result, not an error, and lands in `walk.reported`.
 fn unify_inner(
+    walk: &mut MergeWalk<'_>,
     left: &Value,
-    left_source: &MergeSource,
     right: &Value,
-    right_source: &MergeSource,
     path: &str,
-    provenance: &mut MergeProvenance,
-    state: &mut MergeState<'_>,
-) -> Result<Value, MergeError> {
-    state.enter(path)?;
+) -> Result<Value, MergeBudget> {
+    walk.state.enter(path)?;
     if let (Value::Table(left_table), Value::Table(right_table)) = (left, right) {
         let mut merged = left_table.clone();
         for (key, right_value) in right_table {
+            // An aborting walk reports the first disagreement and is
+            // discarded, so there is no reason to build the rest of the
+            // (possibly huge) union.
+            if walk.mode.aborts() && walk.reported.is_some() {
+                break;
+            }
             let child = join(path, key);
             match merged.get(key) {
                 Some(left_value) => {
-                    state.depth += 1;
-                    let value = unify_inner(
-                        left_value,
-                        left_source,
-                        right_value,
-                        right_source,
-                        &child,
-                        provenance,
-                        state,
-                    )?;
-                    state.depth -= 1;
+                    walk.state.depth += 1;
+                    let value = unify_inner(walk, left_value, right_value, &child)?;
+                    walk.state.depth -= 1;
                     merged.insert(key.clone(), value);
                 }
                 None => {
-                    state.depth += 1;
-                    record_leaves(right_value, right_source, &child, provenance, state)?;
-                    state.depth -= 1;
+                    walk.state.depth += 1;
+                    record_leaves(
+                        right_value,
+                        walk.right_source,
+                        &child,
+                        &mut walk.provenance,
+                        &mut walk.state,
+                    )?;
+                    walk.state.depth -= 1;
                     merged.insert(key.clone(), right_value.clone());
                 }
             }
         }
         for (key, left_value) in left_table {
+            if walk.mode.aborts() && walk.reported.is_some() {
+                break;
+            }
             if !right_table.contains_key(key) {
                 let child = join(path, key);
-                state.depth += 1;
-                record_leaves(left_value, left_source, &child, provenance, state)?;
-                state.depth -= 1;
+                walk.state.depth += 1;
+                record_leaves(
+                    left_value,
+                    walk.left_source,
+                    &child,
+                    &mut walk.provenance,
+                    &mut walk.state,
+                )?;
+                walk.state.depth -= 1;
             }
         }
         // The table path belongs to a side that actually contributed keys:
         // an empty stronger table inherits the lower table and must not
         // claim authorship of it.
         let table_winner = match (left_table.is_empty(), right_table.is_empty()) {
-            (true, true) => left_source,
-            (true, false) => right_source,
-            (false, true) => left_source,
+            (true, true) => walk.left_source,
+            (true, false) => walk.right_source,
+            (false, true) => walk.left_source,
             (false, false) => {
-                if right_source.priority > left_source.priority {
-                    right_source
+                if walk.right_source.priority > walk.left_source.priority {
+                    walk.right_source
                 } else {
-                    left_source
+                    walk.left_source
                 }
             }
         };
-        provenance.record(path, table_winner, None);
+        walk.provenance.record(path, table_winner, None);
         return Ok(Value::Table(merged));
     }
     if merge_agree(left, right) {
         // Agreement records the stronger side, never a weaker left just
         // because it was first.
-        let winner = if right_source.priority > left_source.priority {
-            right_source
+        let winner = if walk.right_source.priority > walk.left_source.priority {
+            walk.right_source
         } else {
-            left_source
+            walk.left_source
         };
-        provenance.record(path, winner, None);
+        walk.provenance.record(path, winner, None);
         return Ok(left.clone());
     }
-    if left_source.priority == right_source.priority {
-        return Err(MergeError::Conflict(Box::new(MergeConflict {
+    if walk.left_source.priority == walk.right_source.priority {
+        let conflict = Box::new(MergeConflict {
             path: path.to_string(),
-            left: left_source.clone(),
-            right: right_source.clone(),
-        })));
+            left: walk.left_source.clone(),
+            right: walk.right_source.clone(),
+        });
+        match walk.mode {
+            ConflictMode::Abort => {
+                // The first disagreement decides the strict merge, and
+                // the walk's value is discarded by the caller.
+                if walk.reported.is_none() {
+                    walk.reported = Some(conflict);
+                }
+            }
+            ConflictMode::KeepLeft => {
+                // Keep the first source's value at this path and carry
+                // on: the second source's non-colliding keys still
+                // contribute. The smallest path is the one reported, so
+                // the diagnostic does not depend on the order the two
+                // operands were authored in.
+                walk.state.pruned.push(path.to_string());
+                walk.provenance
+                    .record(path, walk.left_source, Some(walk.right_source));
+                let smaller = match walk.reported.as_ref() {
+                    None => true,
+                    Some(current) => conflict.path < current.path,
+                };
+                if smaller {
+                    walk.reported = Some(conflict);
+                }
+            }
+        }
+        return Ok(left.clone());
     }
-    let (winner, winner_source, loser) = if left_source.priority > right_source.priority {
-        (left, left_source, right_source)
+    let (winner, winner_source, loser) = if walk.left_source.priority > walk.right_source.priority {
+        (left, walk.left_source, walk.right_source)
     } else {
-        (right, right_source, left_source)
+        (right, walk.right_source, walk.left_source)
     };
-    state.pruned.push(path.to_string());
-    provenance.record(path, winner_source, Some(loser));
+    walk.state.pruned.push(path.to_string());
+    walk.provenance.record(path, winner_source, Some(loser));
     Ok(winner.clone())
 }
 
@@ -985,7 +1195,7 @@ fn record_leaves(
     path: &str,
     provenance: &mut MergeProvenance,
     state: &mut MergeState<'_>,
-) -> Result<(), MergeError> {
+) -> Result<(), MergeBudget> {
     state.enter(path)?;
     match value {
         Value::Table(map) if !map.is_empty() => {
@@ -1674,6 +1884,105 @@ mod tests {
         assert_eq!(diagnostic.code, "E046");
         assert_eq!(diagnostic.path.as_deref(), Some("port"));
         assert!(matches!(diagnostic.severity, crate::diag::Severity::Error));
+    }
+
+    #[test]
+    fn unify_resilient_keeps_every_non_colliding_key_at_both_sides() {
+        let mut provenance = MergeProvenance::new();
+        let (value, conflict) = unify_resilient(
+            &table(&[("x", Value::Int(1)), ("left_only", Value::Int(2))]),
+            &source(MergePriority::Local, "left"),
+            &table(&[("x", Value::Int(9)), ("right_only", Value::Int(3))]),
+            &source(MergePriority::Local, "right"),
+            "",
+            &mut provenance,
+        )
+        .expect("resilient");
+        // The conflicting path keeps the left value; both disjoint keys
+        // survive, which is the difference from `unify_or_left`.
+        let Value::Table(merged) = &value else {
+            panic!("expected a table, got {value:?}");
+        };
+        assert!(matches!(merged.get("x"), Some(Value::Int(1))));
+        assert!(matches!(merged.get("left_only"), Some(Value::Int(2))));
+        assert!(matches!(merged.get("right_only"), Some(Value::Int(3))));
+        let conflict = conflict.expect("the disagreement is reported");
+        assert_eq!(conflict.path, "x");
+        assert_eq!(conflict.code(), "E046");
+        // Provenance names the real path, not the merge root.
+        let record = provenance.get("x").expect("record");
+        assert_eq!(record.winner.label, "left");
+        assert_eq!(record.losers[0].label, "right");
+        let disjoint = provenance.get("right_only").expect("disjoint record");
+        assert_eq!(disjoint.winner.label, "right");
+    }
+
+    #[test]
+    fn unify_resilient_reports_the_smallest_conflicting_path() {
+        let left = table(&[("b", Value::Int(1)), ("a", Value::Int(1))]);
+        let right = table(&[("b", Value::Int(2)), ("a", Value::Int(2))]);
+        let mut reported = Vec::new();
+        for (first, second) in [(&left, &right), (&right, &left)] {
+            let mut provenance = MergeProvenance::new();
+            let (_, conflict) = unify_resilient(
+                first,
+                &source(MergePriority::Local, "one"),
+                second,
+                &source(MergePriority::Local, "two"),
+                "",
+                &mut provenance,
+            )
+            .expect("resilient");
+            reported.push(conflict.expect("conflict").path);
+            // Every disagreement is recorded, whichever path is reported.
+            assert!(provenance.get("a").is_some());
+            assert!(provenance.get("b").is_some());
+        }
+        // The reported path is the same for both operand orders.
+        assert_eq!(reported, vec!["a".to_string(), "a".to_string()]);
+    }
+
+    #[test]
+    fn unify_resilient_keeps_the_left_subtree_at_a_shape_disagreement() {
+        let mut provenance = MergeProvenance::new();
+        let (value, conflict) = unify_resilient(
+            &table(&[("x", Value::Int(1))]),
+            &source(MergePriority::Local, "left"),
+            &table(&[("x", table(&[("deep", Value::Int(2))]))]),
+            &source(MergePriority::Local, "right"),
+            "",
+            &mut provenance,
+        )
+        .expect("resilient");
+        let Value::Table(merged) = &value else {
+            panic!("expected a table, got {value:?}");
+        };
+        // The right subtree sat at the conflicting path, so both of its
+        // keys are gone: nothing silently overrides the left shape.
+        assert!(matches!(merged.get("x"), Some(Value::Int(1))));
+        assert_eq!(conflict.expect("conflict").path, "x");
+    }
+
+    #[test]
+    fn unify_resilient_reports_a_limit_as_an_error() {
+        let mut provenance = MergeProvenance::new();
+        let limits = MergeLimits {
+            max_depth: MAX_MERGE_DEPTH,
+            max_nodes: 2,
+            max_bytes: MAX_MERGE_BYTES,
+        };
+        let error = unify_resilient_with_limits(
+            &table(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
+            &source(MergePriority::Local, "left"),
+            &table(&[("a", Value::Int(3)), ("b", Value::Int(4))]),
+            &source(MergePriority::Local, "right"),
+            "",
+            &mut provenance,
+            &limits,
+        )
+        .expect_err("a limit is fatal even when the merge is resilient");
+        assert_eq!(error.kind, MergeBudgetKind::Nodes);
+        assert!(provenance.is_empty(), "provenance is unchanged on Err");
     }
 
     #[test]

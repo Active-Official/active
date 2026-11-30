@@ -1,0 +1,2 @@
+let nums = [10, 20, 30]
+out = [ x + 1 for x in nums ]

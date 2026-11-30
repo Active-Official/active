@@ -225,6 +225,13 @@ pub fn budget_data_with_seeds(
 /// used, so the report and the charge it explains agree. `charge` is
 /// `None` for a structural caller that never ran the accountant, and the
 /// dashboard then reports a `null` charge.
+///
+/// `module` must be the module the run evaluated. A document with an array
+/// comprehension is expanded into a clone before the walk (L-P12,
+/// spec/budgets.md §1c); [`crate::eval::DemandOutcome::expanded`] carries
+/// that clone. Passing the authored shorthand would report node counts and
+/// DP units for a tree the run never walked. The formatter, graph, and doc
+/// surfaces keep the authored module.
 pub fn budget_data_with_seeds_demand(
     module: &Module,
     value: &Value,
@@ -261,8 +268,9 @@ fn budget_data_with_redactor(
     // `usage.nodes` is the whole-document arena length, not the demanded
     // node count: `limits.nodes` (X001) bounds the arena, so this is the
     // X001 observation and its `headroom` for `All` and any cone alike.
-    // The number of nodes the demand materialises is
-    // `cost_model.scope_nodes` (L-P40 §3.2).
+    // The arena is the one the run evaluated (`module` is passed as the
+    // comprehension-expanded clone when one exists). The number of nodes
+    // the demand materialises is `cost_model.scope_nodes` (L-P40 §3.2).
     let nodes = module.arena.len() as u64;
     let mut keys = 0u64;
     let mut max_array = 0u64;

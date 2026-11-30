@@ -19,7 +19,9 @@ use crate::ir::*;
 use crate::parser::{validate_patch_path, PathSeg};
 use crate::secret::{SecretProfile, SecretRedactor};
 use crate::types::Unit;
-use crate::unify::{MergeBudgetKind, MergeError, MergeProvenance};
+use crate::unify::{
+    MergeBudget, MergeBudgetKind, MergeConflict, MergeError, MergeProvenance, MergeSource,
+};
 
 pub mod cost;
 pub mod demand;
@@ -104,6 +106,20 @@ pub enum EvalError {
     /// reason travel — never payload bytes.
     #[error("blob materialisation refused ({code}): {message}")]
     BlobError {
+        code: &'static str,
+        message: String,
+        span: Option<Span>,
+        file: Option<String>,
+    },
+    /// L-P12: a desugar-pass refusal. Array comprehensions expand after
+    /// the parse and before the budget preflight (spec/budgets.md §1c), so
+    /// a source that is not a statically-known array literal (E050), one
+    /// that resolves through a cycle (E051), and an expansion that would
+    /// push the arena past the parse node cap (E029) all fail closed here,
+    /// under the code the parse-phase family already uses. One refusal, one
+    /// code, no partial tree.
+    #[error("{message}")]
+    ExpansionRefused {
         code: &'static str,
         message: String,
         span: Option<Span>,
@@ -291,8 +307,8 @@ impl Budget {
             max_total_value_size: 10_000_000_000,
         }
     }
-    /// Absolute evaluation deadline, or None when the wall-clock
-    /// budget is disabled (`max_wall_ms == 0`). Saturating: absurd
+    /// Absolute evaluation deadline, or None when the wall-clock budget
+    /// is explicitly disabled (`max_wall_ms == UNLIMITED`). Saturating: absurd
     /// configured durations degrade to no deadline instead of
     /// panicking on `Instant` overflow.
     ///
@@ -352,6 +368,7 @@ impl EvalError {
             EvalError::PureRefused { .. } => "E047",
             EvalError::SecretLeak { .. } => "S004",
             EvalError::BlobError { code, .. } => code,
+            EvalError::ExpansionRefused { code, .. } => code,
             EvalError::BudgetExceeded { kind, .. } => match kind {
                 BudgetKind::Nodes => "X001",
                 BudgetKind::WallClock => "X002",
@@ -383,6 +400,7 @@ impl EvalError {
             | EvalError::SandboxRefused { span, .. }
             | EvalError::CapabilityDenied { span, .. } => span.as_ref(),
             EvalError::BlobError { span, .. } => span.as_ref(),
+            EvalError::ExpansionRefused { span, .. } => span.as_ref(),
             EvalError::BudgetExceeded { span, .. } => span.as_ref(),
             EvalError::ValidationFailed { diagnostics } => {
                 diagnostics.first().and_then(|d| d.span.as_ref())
@@ -402,6 +420,7 @@ impl EvalError {
             EvalError::PureRefused { file, .. } => file.as_deref(),
             EvalError::SandboxRefused { file, .. } => file.as_deref(),
             EvalError::SecretLeak { file } => file.as_deref(),
+            EvalError::ExpansionRefused { file, .. } => file.as_deref(),
             EvalError::BudgetExceeded { file, .. } => file.as_deref(),
             EvalError::ValidationFailed { diagnostics } => {
                 diagnostics.first().and_then(|d| d.file.as_deref())
@@ -437,6 +456,24 @@ impl EvalError {
             file: node.and_then(|n| module.node_files.get(&n).cloned()),
         }
     }
+
+    /// Attach a source position to a desugar refusal (L-P12). The node is
+    /// the comprehension clause, so the message and the position name the
+    /// construct the author wrote, never one of the copies it becomes.
+    pub(crate) fn expansion_refused(
+        code: &'static str,
+        message: impl Into<String>,
+        module: &Module,
+        node: NodeId,
+    ) -> Self {
+        EvalError::ExpansionRefused {
+            code,
+            message: message.into(),
+            span: module.node_spans.get(&node).cloned(),
+            file: module.node_files.get(&node).cloned(),
+        }
+    }
+
     /// Diagnostics that preceded an abort: the Data Mode progressive
     /// warnings (W013) collected before a budget trip. Empty for every
     /// other error kind, and for a clean evaluation.
@@ -889,6 +926,87 @@ pub(crate) struct BudgetCx<'a> {
 /// merge itself still runs for every entry; only the report is bounded.
 const MAX_MERGE_DIAGNOSTICS: usize = 1_024;
 
+/// The engine's ceilings applied to one table merge (L-P09, L-P12).
+///
+/// A merge may not outrun the budget the evaluation resolved: each limit is
+/// the budget's own, clamped by the merge's fixed maximum. A disabled budget
+/// field (`0`) falls back to that maximum, so "unlimited" on the budget never
+/// means "unlimited" inside a merge. Every merge site builds its limits here,
+/// so deferred same-priority merges, profile-override selection, and `+`
+/// cannot drift apart.
+pub(crate) fn merge_limits_for(budget: &Budget) -> crate::unify::MergeLimits {
+    crate::unify::MergeLimits {
+        max_depth: if budget.max_depth == 0 {
+            crate::unify::MAX_MERGE_DEPTH
+        } else {
+            (budget.max_depth as usize).min(crate::unify::MAX_MERGE_DEPTH)
+        },
+        max_nodes: if budget.max_nodes == 0 {
+            crate::unify::MAX_MERGE_NODES
+        } else {
+            budget.max_nodes.min(crate::unify::MAX_MERGE_NODES)
+        },
+        max_bytes: if budget.max_total_value_size == 0 {
+            crate::unify::MAX_MERGE_BYTES
+        } else {
+            budget
+                .max_total_value_size
+                .min(crate::unify::MAX_MERGE_BYTES)
+        },
+    }
+}
+
+#[cfg(test)]
+mod merge_limit_tests {
+    use super::*;
+
+    #[test]
+    fn merge_limits_take_the_budget_ceiling() {
+        let budget = Budget {
+            max_depth: 3,
+            max_nodes: 7,
+            max_total_value_size: 11,
+            ..Budget::default()
+        };
+        let limits = merge_limits_for(&budget);
+        assert_eq!(limits.max_depth, 3);
+        assert_eq!(limits.max_nodes, 7);
+        assert_eq!(limits.max_bytes, 11);
+    }
+
+    #[test]
+    fn a_zero_budget_field_means_the_fixed_maximum_not_unlimited() {
+        // `0` disables a budget limit (LANG-C-015), but a merge always has
+        // one: the field falls back to the merge's fixed maximum.
+        let budget = Budget {
+            max_depth: 0,
+            max_nodes: 0,
+            max_total_value_size: 0,
+            ..Budget::default()
+        };
+        let limits = merge_limits_for(&budget);
+        assert_eq!(limits.max_depth, crate::unify::MAX_MERGE_DEPTH);
+        assert_eq!(limits.max_nodes, crate::unify::MAX_MERGE_NODES);
+        assert_eq!(limits.max_bytes, crate::unify::MAX_MERGE_BYTES);
+    }
+
+    #[test]
+    fn a_budget_above_the_fixed_maximum_is_clamped_to_it() {
+        // A host may raise its own ceiling, but never above the merge's
+        // fixed maximum: the merge's cost model is the tighter contract.
+        let budget = Budget {
+            max_depth: u64::MAX,
+            max_nodes: u64::MAX,
+            max_total_value_size: u64::MAX,
+            ..Budget::default()
+        };
+        let limits = merge_limits_for(&budget);
+        assert_eq!(limits.max_depth, crate::unify::MAX_MERGE_DEPTH);
+        assert_eq!(limits.max_nodes, crate::unify::MAX_MERGE_NODES);
+        assert_eq!(limits.max_bytes, crate::unify::MAX_MERGE_BYTES);
+    }
+}
+
 /// Resolve one scope's deferred same-priority merges (L-P09). Equal
 /// values agree; a disagreement is E046 and keeps the first source in
 /// source order; tables union. Entries sharing a path are folded once in
@@ -976,27 +1094,8 @@ fn apply_pending_merges(
         }) {
             continue;
         }
-        // Engine ceilings apply to merges too; the fixed merge defaults
-        // are only fallbacks for a host that disabled a limit.
-        let merge_limits = crate::unify::MergeLimits {
-            max_depth: if budget.max_depth == 0 {
-                crate::unify::MAX_MERGE_DEPTH
-            } else {
-                (budget.max_depth as usize).min(crate::unify::MAX_MERGE_DEPTH)
-            },
-            max_nodes: if budget.max_nodes == 0 {
-                crate::unify::MAX_MERGE_NODES
-            } else {
-                budget.max_nodes.min(crate::unify::MAX_MERGE_NODES)
-            },
-            max_bytes: if budget.max_total_value_size == 0 {
-                crate::unify::MAX_MERGE_BYTES
-            } else {
-                budget
-                    .max_total_value_size
-                    .min(crate::unify::MAX_MERGE_BYTES)
-            },
-        };
+        // Engine ceilings apply to merges too (see `merge_limits_for`).
+        let merge_limits = merge_limits_for(budget);
         let mut candidates = candidates.iter();
         let Some(first) = candidates.next() else {
             continue;
@@ -1420,6 +1519,162 @@ fn redact_material_value(value: &Value) -> Value {
     }
 }
 
+/// Follow a value node through `Ref`s to the node that produced the value.
+/// The chain is bounded by the arena (an `S001` cycle is refused before the
+/// walk), so a long alias chain still reaches the producing node.
+fn resolve_value_node(module: &Module, mut node: NodeId) -> NodeId {
+    let limit = module.arena.len().saturating_add(1);
+    for _ in 0..limit {
+        match module.get(node) {
+            Some(Node::Ref(target)) => node = *target,
+            _ => break,
+        }
+    }
+    node
+}
+
+/// One table-merge operand with its material replaced by incomparable
+/// markers (L-P12 review).
+pub(crate) struct RedactedOperand {
+    pub value: Value,
+    /// True when any leaf was material (or a table with a material key
+    /// collapsed). A caller with no change can merge the authored operands.
+    pub changed: bool,
+}
+
+/// Redact the material of one table-merge operand (L-P12 review).
+///
+/// Material is never compared (`spec/secrets.md`): a merge that saw raw
+/// secret bytes could answer whether two such values are equal, because the
+/// presence of E046 would reveal the answer. Classification follows each
+/// value's IR node as well as its text, so a scalar derived from material
+/// (a `Bool` from a secret comparison) is material even though its evaluated
+/// value is plain; the outcome never depends on whether provenance recording
+/// is enabled.
+///
+/// A table holding a material key collapses to one opaque material value:
+/// unification compares key text to decide collisions, and keeping the key
+/// would let the result confirm a guessed key. Secret text is dropped, so the
+/// value never reaches the merge's byte precheck either. The redacted form is
+/// both the comparison and the result: a material subtree stays material, and
+/// a benign sibling keeps its authored value.
+pub(crate) fn redact_operand(
+    module: &Module,
+    value: &Value,
+    node: NodeId,
+    profile: &SecretProfile,
+    paths: Option<&HashMap<NodeId, String>>,
+) -> RedactedOperand {
+    let base = paths
+        .and_then(|paths| paths.get(&resolve_value_node(module, node)))
+        .map(String::as_str);
+    let ctx = RedactCtx {
+        module,
+        profile,
+        base,
+    };
+    let mut changed = false;
+    let value = redact_operand_at(value, Some(node), "", &ctx, &mut changed);
+    RedactedOperand { value, changed }
+}
+
+struct RedactCtx<'a> {
+    module: &'a Module,
+    profile: &'a SecretProfile,
+    base: Option<&'a str>,
+}
+
+fn material_marker() -> Value {
+    Value::Secret(zeroize::Zeroizing::new(String::new()))
+}
+
+fn redact_operand_at(
+    value: &Value,
+    node: Option<NodeId>,
+    relative: &str,
+    ctx: &RedactCtx<'_>,
+    changed: &mut bool,
+) -> Value {
+    let resolved = node.map(|node| resolve_value_node(ctx.module, node));
+    match value {
+        Value::Table(map) => {
+            if map.keys().any(|key| ctx.profile.redact_text(key).is_some()) {
+                *changed = true;
+                return material_marker();
+            }
+            let fields = match resolved.and_then(|node| ctx.module.get(node)) {
+                Some(Node::Table { fields }) => Some(fields),
+                _ => None,
+            };
+            Value::Table(
+                map.iter()
+                    .map(|(key, child)| {
+                        let child_node = fields.and_then(|fields| fields.get(key).copied());
+                        let child_path = if relative.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{relative}.{key}")
+                        };
+                        (
+                            key.clone(),
+                            redact_operand_at(child, child_node, &child_path, ctx, changed),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(items) => {
+            let elements = match resolved.and_then(|node| ctx.module.get(node)) {
+                Some(Node::Array { elements }) if elements.len() == items.len() => Some(elements),
+                _ => None,
+            };
+            Value::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| {
+                        let child_node = elements.map(|elements| elements[index]);
+                        redact_operand_at(
+                            child,
+                            child_node,
+                            &format!("{relative}[{index}]"),
+                            ctx,
+                            changed,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        _ => {
+            let by_node = resolved.is_some_and(|node| ctx.profile.node_is_secret(node));
+            let by_text = match value {
+                Value::String(text) => ctx.profile.redact_text(text).is_some(),
+                _ => false,
+            };
+            let doc_path = ctx.base.map(|base| {
+                if relative.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base}.{relative}")
+                }
+            });
+            let by_path = doc_path
+                .as_deref()
+                .is_some_and(|path| ctx.profile.path_is_secret(path));
+            let material = by_node
+                || by_text
+                || by_path
+                || matches!(value, Value::Secret(_))
+                || matches!(value, Value::Blob { tainted: true, .. });
+            if !material {
+                return value.clone();
+            }
+            *changed = true;
+            material_marker()
+        }
+    }
+}
+
 /// Static budget pre-checks (spec/budgets.md §2, C-037): arena-wide
 /// sums, span-attributed where a single node offends. Over-counting
 /// unreachable nodes is fail-safe. Runs before the walk: monsters
@@ -1803,8 +2058,32 @@ type MemoConfig = (
 /// memo. The manual impl below reports shape only — entry count
 /// and telemetry. Secret-kind values additionally carry `Value`'s
 /// own redacting `Debug` wherever else they are formatted.
+/// One memoized node: its value, its node-local diagnostics, and the budget
+/// it charged while it was evaluated (L-P12 review). The charge is part of
+/// the entry because the accountant is a walk side effect: a hit must replay
+/// it, or an incremental run's cumulative budget — and its X006 refusal —
+/// would depend on which nodes happened to be cached.
+struct MemoEntry {
+    value: Value,
+    diagnostics: Vec<Diagnostic>,
+    /// X006 enforcement bytes charged by this node's own evaluation.
+    spent: u64,
+    /// Report-side bytes (material clamped to the marker) for the same work.
+    reported: u64,
+    /// The node's measured size (`actual_sizes[node]`), restored on a hit so
+    /// a dependent container or `Ref` computes the same clone charge a fresh
+    /// run would.
+    actual_size: u64,
+    /// `actuals[node]`, the dynamic override the `Ref` arm consults first.
+    /// `None` when the minting run recorded none.
+    actual_override: Option<u64>,
+    /// `reported_sizes[node]` (0 unless the document carries material),
+    /// restored so a dependent's report-side charge matches.
+    report_size: u64,
+}
+
 pub struct IncrementalMemo {
-    map: HashMap<u64, (Value, Vec<Diagnostic>)>,
+    map: HashMap<u64, MemoEntry>,
     // The configuration token covers
     // (resilient, profile override, budget, materialise flag, taint
     // probe, mode, env-fallback presence): any configuration change
@@ -1812,9 +2091,19 @@ pub struct IncrementalMemo {
     // can never serve a stale tree (or a warning-less diagnostic set)
     // across modes.
     config: Option<MemoConfig>,
+    /// Digest of the material-env values the redacting paths absorb
+    /// (L-P12 review). Merge redaction and blob taint consult every material
+    /// env value, so a value change can change a node's result without
+    /// touching its structural fingerprint; a different digest clears the
+    /// store before the first fingerprint is used.
+    env_digest: Option<u64>,
     salt: u64,
     pub last_eval_count: u64,
     pub last_memo_hits: u64,
+    /// Entries the last call evicted (L-P12 telemetry): a store that fits
+    /// the cap must report zero, so an over-eager or non-enforcing eviction
+    /// is observable.
+    pub last_evicted: u64,
 }
 
 impl IncrementalMemo {
@@ -1836,6 +2125,7 @@ impl std::fmt::Debug for IncrementalMemo {
             .field("entries", &self.map.len())
             .field("last_eval_count", &self.last_eval_count)
             .field("last_memo_hits", &self.last_memo_hits)
+            .field("last_evicted", &self.last_evicted)
             .finish()
     }
 }
@@ -1845,11 +2135,32 @@ impl Default for IncrementalMemo {
         Self {
             map: HashMap::new(),
             config: None,
+            env_digest: None,
             salt: memo_salt(),
             last_eval_count: 0,
             last_memo_hits: 0,
+            last_evicted: 0,
         }
     }
+}
+
+/// Bound the memo store, dropping at least `len - cap` entries so the bound
+/// actually holds; half the store is the floor, which avoids the full/empty
+/// oscillation a long-lived editor memo showed at the boundary (LANG-K-006).
+/// The number dropped is added to [`IncrementalMemo::last_evicted`].
+fn evict_memo(memo: &mut IncrementalMemo, cap: usize) -> u64 {
+    let len = memo.map.len();
+    if len <= cap {
+        return 0;
+    }
+    let drop = (len - cap).max(len / 2);
+    let doomed: Vec<u64> = memo.map.keys().take(drop).copied().collect();
+    let dropped = doomed.len() as u64;
+    for fingerprint in doomed {
+        memo.map.remove(&fingerprint);
+    }
+    memo.last_evicted = memo.last_evicted.saturating_add(dropped);
+    dropped
 }
 
 /// One salt per memo (C-055 review): keeps fingerprint keys local to
@@ -2150,7 +2461,41 @@ fn fingerprint_one(
         }
         _ => return None,
     }
+    // The memo also replays the node's report-side charge, and the
+    // redaction clamp makes that amount materiality-dependent (C2): two
+    // structurally identical nodes must not share an entry when one reports
+    // at the marker and the other at its real size. `materials` is present
+    // whenever a charge is reported.
+    if let Some(profile) = materials {
+        profile.node_is_secret(id).hash(&mut hasher);
+        profile.node_is_path_material(id).hash(&mut hasher);
+        if let Some(Node::Env { name, .. }) = module.get(id) {
+            profile.env_is_material(name).hash(&mut hasher);
+        }
+    }
     Some(hasher.finish())
+}
+
+/// Digest of the material env values a redacting path absorbs (L-P12
+/// review). The engine snapshot and the per-walk fallback snapshot together
+/// are the complete text context a merge or a blob taint consults, so a
+/// change in either must invalidate memoized results even though no node
+/// fingerprint covers it.
+fn material_env_digest(
+    profile: &SecretProfile,
+    env: &HashMap<String, String>,
+    fallback: &HashMap<String, Option<String>>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<&String> = profile.material_envs().iter().collect();
+    names.sort_unstable();
+    let mut hasher = FpHasher::new(0);
+    for name in names {
+        name.hash(&mut hasher);
+        env.get(name).hash(&mut hasher);
+        fallback.get(name).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// One secret-safe evaluation step (TOOLING DEBUG.001): node identity,
@@ -2569,7 +2914,7 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<DemandOutcome, EvalError> {
-        let closure = self.demand_closure(module, demand);
+        let (closure, effective_demand) = self.demand_closure(module, demand);
         // Seed collection mirrors `evaluate`: a plain Config document
         // pays nothing, while a taint claim, Data mode, or a patch set
         // needs the runtime seeds to redact its own diagnostics.
@@ -2581,7 +2926,7 @@ impl Engine {
         let mut seeds = SecretRedactor::new();
         let mut charge = ChargeReport { total: 0, limit: 0 };
         let seed_opt = needs_seeds.then_some(&mut seeds);
-        let (value, diagnostics) = self.evaluate_inner_demanded(
+        let (value, diagnostics, expanded) = self.evaluate_inner_demanded(
             module,
             &closure,
             None,
@@ -2589,12 +2934,14 @@ impl Engine {
             seed_opt,
             Some(&mut charge),
         )?;
-        Ok(DemandOutcome {
+        Ok(Self::demand_outcome(
             value,
             diagnostics,
             seeds,
             charge,
-        })
+            expanded,
+            effective_demand,
+        ))
     }
 
     /// L-P40: the demand-driven analogue of
@@ -2605,10 +2952,10 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<DemandOutcome, EvalError> {
-        let closure = self.demand_closure(module, demand);
+        let (closure, effective_demand) = self.demand_closure(module, demand);
         let mut seeds = SecretRedactor::new();
         let mut charge = ChargeReport { total: 0, limit: 0 };
-        let (value, diagnostics) = self.evaluate_inner_demanded(
+        let (value, diagnostics, expanded) = self.evaluate_inner_demanded(
             module,
             &closure,
             None,
@@ -2616,21 +2963,62 @@ impl Engine {
             Some(&mut seeds),
             Some(&mut charge),
         )?;
-        Ok(DemandOutcome {
+        Ok(Self::demand_outcome(
             value,
             diagnostics,
             seeds,
             charge,
-        })
+            expanded,
+            effective_demand,
+        ))
     }
 
-    /// Resolve a `Demand` to a concrete `Closure`. A `Cone` that is not a
-    /// document subtree path falls back to `All`; see
-    /// [`Engine::evaluate_demanded`].
-    fn demand_closure(&self, module: &Module, demand: &Demand) -> Closure {
+    /// Assemble a [`DemandOutcome`], keeping the expanded module only when
+    /// the walk cloned one (L-P12: a document with a comprehension).
+    fn demand_outcome<'a>(
+        value: Value,
+        diagnostics: Vec<Diagnostic>,
+        seeds: SecretRedactor,
+        charge: ChargeReport,
+        expanded: std::borrow::Cow<'a, Module>,
+        effective_demand: Demand,
+    ) -> DemandOutcome {
+        DemandOutcome {
+            value,
+            diagnostics,
+            seeds,
+            charge,
+            expanded: match expanded {
+                std::borrow::Cow::Owned(module) => Some(module),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
+            effective_demand,
+        }
+    }
+
+    /// Resolve a `Demand` to a concrete `Closure` plus the demand the run
+    /// actually used. A `Cone` that is not a document subtree path, and any
+    /// demand over a comprehension document, falls back to `All`; see
+    /// [`Engine::evaluate_demanded`]. Reporting surfaces take the returned
+    /// demand so the cost model always describes the run the charge came
+    /// from.
+    fn demand_closure(&self, module: &Module, demand: &Demand) -> (Closure, Demand) {
+        // L-P12: a comprehension expands inside the walk, after this
+        // closure was sized against the authored arena. A cone's closure
+        // bit-vector would then be too small for the materialised node ids,
+        // and out-of-range ids read as "not demanded", so the array would
+        // silently evaluate incomplete. Demand everything instead:
+        // correctness over pruning for the rare document with a
+        // comprehension.
+        if crate::desugar::has_comprehension(module) {
+            return (Closure::All, Demand::All);
+        }
         match demand {
-            Demand::All => Closure::all(),
-            Demand::Cone(path) => demand::cone_closure(module, path).unwrap_or(Closure::All),
+            Demand::All => (Closure::all(), Demand::All),
+            Demand::Cone(path) => match demand::cone_closure(module, path) {
+                Some(closure) => (closure, Demand::Cone(path.clone())),
+                None => (Closure::All, Demand::All),
+            },
         }
     }
 
@@ -2656,6 +3044,7 @@ impl Engine {
                 charge: None,
             },
         )
+        .map(|(value, diagnostics, _)| (value, diagnostics))
         .map_err(|e| attach_progressive_warnings(module, &self.budget.resolve(), e))
     }
 
@@ -2764,29 +3153,15 @@ impl Engine {
         }
         memo.last_eval_count = 0;
         memo.last_memo_hits = 0;
+        memo.last_evicted = 0;
         let mut seeds = SecretRedactor::new();
         let outcome = self.evaluate_inner(module, Some(memo), None, Some(&mut seeds));
-        // Bound the store: every document version inserts novel
-        // fingerprints, so without eviction a long-lived memo (the
-        // language server reuses one per document) grows with edit
-        // history. Clearing only loses hits — correctness is
-        // unaffected — and the bound is a pure function of counts,
-        // so behavior stays deterministic: same edit history, same
-        // clears, same outputs.
-        let cap = module.arena.len().saturating_mul(4).max(1024);
-        if memo.map.len() > cap {
-            // LANG-K-006: drop roughly half instead of the whole store. A
-            // long-lived memo (the language server carries one per
-            // document across edits) kept oscillating between full hits
-            // and zero hits at the boundary. Fingerprints are opaque
-            // keys, so which half survives is arbitrary; correctness does
-            // not depend on the choice (each entry stores the value its
-            // own fingerprint produced).
-            let drop = memo.map.len() / 2;
-            let doomed: Vec<u64> = memo.map.keys().take(drop).copied().collect();
-            for fingerprint in doomed {
-                memo.map.remove(&fingerprint);
-            }
+        // The walk evicts on its success path with the expanded arena. An
+        // error returns before that point, and repeated failing edits must
+        // not grow the store, so bound it here too. The authored arena is
+        // the only length available; the tighter cap is still safe.
+        if outcome.is_err() {
+            evict_memo(memo, module.arena.len().saturating_mul(4).max(1024));
         }
         outcome.map(|(value, diagnostics)| (value, diagnostics, seeds))
     }
@@ -2799,20 +3174,21 @@ impl Engine {
         seeds: Option<&mut SecretRedactor>,
     ) -> Result<(Value, Vec<Diagnostic>), EvalError> {
         self.evaluate_inner_demanded(module, &Closure::all(), memo, steps, seeds, None)
+            .map(|(value, diagnostics, _)| (value, diagnostics))
     }
 
     /// The walk plus the abort-path warning re-derivation, parameterised
     /// by demand (L-P40 §7): [`Engine::evaluate_inner`] is the `All` case
     /// and the demand entry points pass their closure here.
-    fn evaluate_inner_demanded(
+    fn evaluate_inner_demanded<'a>(
         &self,
-        module: &Module,
+        module: &'a Module,
         demand: &Closure,
         memo: Option<&mut IncrementalMemo>,
         steps: Option<&mut Vec<StepEvent>>,
         seeds: Option<&mut SecretRedactor>,
         charge_out: Option<&mut ChargeReport>,
-    ) -> Result<(Value, Vec<Diagnostic>), EvalError> {
+    ) -> Result<(Value, Vec<Diagnostic>, std::borrow::Cow<'a, Module>), EvalError> {
         // LANG-C-009: a budget trip replaces the diagnostic list with the
         // error, so re-derive the progressive warnings the walk had already
         // collected and carry them on the error. Only the abort path pays
@@ -2888,12 +3264,12 @@ impl Engine {
         None
     }
 
-    fn evaluate_walk(
+    fn evaluate_walk<'a>(
         &self,
-        module: &Module,
+        module: &'a Module,
         demand: &Closure,
         channels: WalkChannels<'_>,
-    ) -> Result<(Value, Vec<Diagnostic>), EvalError> {
+    ) -> Result<(Value, Vec<Diagnostic>, std::borrow::Cow<'a, Module>), EvalError> {
         let WalkChannels {
             mut memo,
             steps,
@@ -3019,6 +3395,16 @@ impl Engine {
         if let Some(gate) = &self.envelope_gate {
             gate.check(module)?;
         }
+        // L-P12 (spec/budgets.md §1c): array comprehensions expand after
+        // parse and before the budget preflight, on a clone of the module.
+        // Every authority gate above ran on the authored document, so gate
+        // ordering is identical on every entry point; everything below —
+        // the cycle check, the static shape budgets, the walk, transforms,
+        // and validation — sees the array each comprehension materialises
+        // into. A document with no comprehension borrows its module and
+        // never clones (the pass scans once and returns early).
+        let expanded = crate::desugar::expand_if_needed(module, &budget, deadline)?;
+        let module: &Module = expanded.as_ref();
         // G16 (spec/specification.md §3.4): a cycle is detected FIRST,
         // before any value is produced and before the static shape
         // budgets. The spec is normative; the pre-G16 order ran budgets
@@ -3042,11 +3428,23 @@ impl Engine {
             .arena
             .iter()
             .any(|node| matches!(node, Node::ContentAddressed { .. }));
+        // Values this walk resolved through the lazy host fallback for
+        // material names (L-P12 review): `None` records a miss, pinned for
+        // the whole walk so the profile and the read agree even with a
+        // stateful host callback.
+        let mut material_fallback: HashMap<String, Option<String>> = HashMap::new();
         let secret_profile: Option<SecretProfile> = (steps.is_some()
             || has_blobs
             || seeds.is_some()
             || charge_out.is_some()
-            || !module.merge_pending.is_empty())
+            || !module.merge_pending.is_empty()
+            // A table `+` must not compare material (spec/secrets.md); the
+            // operand types are only known at runtime, so any `+` builds the
+            // profile the merge consults.
+            || module
+                .arena
+                .iter()
+                .any(|node| matches!(node, Node::Binary { op: BinOp::Add, .. })))
         // Absorb the engine's environment: a material env value copied
         // into a plain literal must be flagged wherever it surfaces, so
         // the report seed and the trace redactor clamp it (L-P40 §3.4,
@@ -3054,13 +3452,53 @@ impl Engine {
         // engine's closed environment is available here; the walk adds
         // the seeds afterwards.
         .then(|| {
-            SecretProfile::with_context(
-                module,
-                self.profile_override.as_deref(),
-                Some(&self.env),
-                None,
-            )
+            let mut profile =
+                SecretProfile::analyze_with_profile(module, self.profile_override.as_deref());
+            profile.absorb_environment(&self.env);
+            // A lazy host fallback answers reads the snapshot cannot, and a
+            // material value it supplies is just as material (L-P12 review):
+            // resolve every demanded material name once, absorb the values,
+            // and reuse this snapshot for the read itself so the redactor
+            // and the evaluated text can never disagree. Names no demanded
+            // node reads are left to the lazy path, so a cone stays inside
+            // its closure.
+            if let Some(lookup) = &self.env_fallback {
+                for (index, node) in module.arena.iter().enumerate() {
+                    let Node::Env { name, .. } = node else {
+                        continue;
+                    };
+                    let key = canonical_env_name(name);
+                    if !profile.env_is_material(&key)
+                        || self.env.contains_key(&key)
+                        || material_fallback.contains_key(&key)
+                        || !demand.contains(NodeId(index as u32))
+                    {
+                        continue;
+                    }
+                    let resolved = lookup(&key);
+                    if let Some(value) = &resolved {
+                        let mut absorbed = HashMap::new();
+                        absorbed.insert(key.clone(), value.clone());
+                        profile.absorb_environment(&absorbed);
+                    }
+                    material_fallback.insert(key, resolved);
+                }
+            }
+            profile
         });
+        // A merge and a blob's taint consult every material env value, but a
+        // node's fingerprint only covers the values it reads structurally
+        // (L-P12 review): a warm hit would otherwise serve a tree a fresh
+        // run redacts differently. Keep the store honest across an env edit.
+        if let Some(memo) = memo.as_deref_mut() {
+            let digest = secret_profile
+                .as_ref()
+                .map(|profile| material_env_digest(profile, &self.env, &material_fallback));
+            if memo.env_digest != digest {
+                memo.map.clear();
+                memo.env_digest = digest;
+            }
+        }
         // Reference-aware materialization bounds (size and depth): the
         // billion-laughs killer. Runs on the topological order so every
         // bound is final when read; saturating arithmetic keeps it
@@ -3164,6 +3602,14 @@ impl Engine {
         // O(nodes), never a subtree re-measure per clone.
         let mut actual_sizes: Vec<u64> = vec![0u64; module.arena.len()];
         let mut values: HashMap<NodeId, Value> = HashMap::new();
+        // A table `+` merges values, not document paths, so its provenance
+        // records must be rebased under the node's value path; the same map
+        // classifies material leaves. Computed whenever either provenance is
+        // recorded or the document can be material, so diagnostics never
+        // depend on which API asked.
+        let recording = crate::unify::is_recording();
+        let provenance_paths =
+            (recording || secret_profile.is_some()).then(|| module.value_paths());
         // One salt per evaluation for tainted blob identities (LANG-C-010):
         // derived from the document so it is reproducible, or the host's
         // explicit value.
@@ -3298,11 +3744,12 @@ impl Engine {
             // Served diagnostics are re-anchored to the CURRENT
             // module's span/file for this node: the memo may hold
             // diagnostics from an earlier parse where the node sat
-            // on different lines (the W001 stale-span bug). This is
-            // exact, not a guess: every diagnostic the walk emits
-            // is node-local, and post-walk transforms (profiles,
-            // patches, validation) re-run every call rather than
-            // serving memoized diagnostics.
+            // on different lines (the W001 stale-span bug). Walk
+            // diagnostics are node-local except the E046 a merge
+            // candidate emits, which is anchored to the candidate and
+            // keeps its stored position (see the loop below); post-
+            // walk transforms (profiles, patches, validation) re-run
+            // every call instead of serving memoized diagnostics.
             let mut memo_fp = None;
             if let Some(memo) = memo.as_mut() {
                 let salt = memo.salt;
@@ -3320,11 +3767,53 @@ impl Engine {
                         }
                     }
                     memo_fp = Some(fp);
-                    if let Some((value, diags)) = memo.map.get(&fp) {
-                        values.insert(node_id, value.clone());
+                    // A table `+` records provenance as a side effect of its
+                    // evaluation; a memo hit would skip it. While a recorder
+                    // is active a `+` node re-evaluates instead (its positions
+                    // are current, and a miss charges and stores normally).
+                    let skip_hit = recording
+                        && matches!(
+                            module.get(node_id),
+                            Some(Node::Binary { op: BinOp::Add, .. })
+                        );
+                    if let Some(entry) = memo.map.get(&fp).filter(|_| !skip_hit) {
+                        // Replay the charge the minting evaluation paid. The
+                        // accountant is a walk side effect, not part of the
+                        // memoized result; without this, a hit would skip the
+                        // growth a `+` union, a clone, or an env read owes, so
+                        // an incremental run could accept a document a fresh
+                        // run refuses (X006). Charge BEFORE materialising the
+                        // cached value: the fresh Env and Ref paths charge
+                        // before they clone, so the allocation guard must hold
+                        // on a hit too.
+                        account.charge_scoped(
+                            module,
+                            Some(node_id),
+                            entry.spent,
+                            entry.reported,
+                        )?;
+                        // Restore the size bookkeeping a hit skips. A
+                        // dependent `Ref` or container charges the clone
+                        // growth it reads here, and a report-side dependent
+                        // reads `reported_sizes`; without this a warm run
+                        // under-charges a newly added alias (`out = base`
+                        // after `base` was warmed).
+                        let index = node_id.0 as usize;
+                        if let Some(slot) = actual_sizes.get_mut(index) {
+                            *slot = entry.actual_size;
+                        }
+                        if let Some(actual) = entry.actual_override {
+                            actuals.insert(node_id, actual);
+                        }
+                        if has_material {
+                            if let Some(slot) = reported_sizes.get_mut(index) {
+                                *slot = entry.report_size;
+                            }
+                        }
+                        let value = entry.value.clone();
                         let span = module.node_spans.get(&node_id).cloned();
                         let file = module.node_files.get(&node_id).cloned();
-                        for d in diags {
+                        for d in &entry.diagnostics {
                             // The global E046 cap covers memo-served
                             // diagnostics too: a warm run must not report
                             // more conflicts than a cold one.
@@ -3335,15 +3824,35 @@ impl Engine {
                                 merge_reported += 1;
                             }
                             let mut fresh = d.clone();
-                            // Most memoized diagnostics carry a position
-                            // from the cached parse and must be re-anchored
-                            // to the current node. A merge conflict is the
-                            // exception: its span/file name the *candidate*
-                            // source, which the fingerprint pins, so it is
-                            // already current and must not be erased.
-                            if fresh.code != "E046" {
+                            // A served diagnostic must carry the CURRENT
+                            // parse's position: the memo can hold a
+                            // structurally identical node from an earlier
+                            // parse that sat on different lines (locations
+                            // are not part of the fingerprint). Walk
+                            // diagnostics are node-local — emitted while
+                            // evaluating this node — so re-anchor to its
+                            // span/file. The two E046 producers differ: a
+                            // table `+` (`eval_table_add`) anchors its E046
+                            // to this `+` node, so it re-anchors and its
+                            // message — naming both operands, whose
+                            // positions the fingerprint omits — is
+                            // re-rendered from the current module; a merge
+                            // candidate (`apply_pending_merges`) runs during
+                            // the `Table` arm but anchors its E046 to the
+                            // CANDIDATE node, not this one, so it keeps the
+                            // stored position (re-anchoring would misfile it,
+                            // often onto a scope with no span).
+                            let add_merge = fresh.code == "E046"
+                                && matches!(
+                                    module.get(node_id),
+                                    Some(Node::Binary { op: BinOp::Add, .. })
+                                );
+                            if fresh.code != "E046" || add_merge {
                                 fresh.span = span.clone();
                                 fresh.file = file.clone();
+                            }
+                            if add_merge {
+                                refresh_table_merge_message(module, node_id, &mut fresh);
                             }
                             diagnostics.push(fresh);
                         }
@@ -3360,7 +3869,7 @@ impl Engine {
                                 let path_material = profile.node_is_path_material(node_id)
                                     && !profile.node_is_export_visible(node_id);
                                 if structural || path_material {
-                                    let text = match value {
+                                    let text = match &value {
                                         Value::Secret(text) => Some(text.to_string()),
                                         Value::String(text) => Some(text.clone()),
                                         _ => None,
@@ -3373,12 +3882,22 @@ impl Engine {
                                 }
                             }
                         }
+                        // One value, one clone: the seeds above borrow it,
+                        // then the walk map takes ownership.
+                        values.insert(node_id, value);
                         continue;
                     }
                 }
             }
 
             let diag_mark = diagnostics.len();
+            // What this node's own evaluation charges; stored with the memo
+            // entry so a hit can replay it (the accountant is not memoized).
+            let spent_before = account.spent;
+            let reported_before = account.reported;
+            // L-P12: set when this node is `+` on two tables, so the
+            // post-arm charges the union's measured growth (below).
+            let mut add_union = false;
             let value = match node {
                 Node::Literal(v) => v.clone(),
 
@@ -3387,7 +3906,26 @@ impl Engine {
                     // `env.Path` and `env.PATH` are the same variable on
                     // every platform.
                     let key = canonical_env_name(name);
-                    match self.env.get(&key) {
+                    // One resolution order: the closed snapshot, then the
+                    // value this walk pinned from the lazy fallback for a
+                    // material name (L-P12 review: the redaction profile
+                    // absorbed that text, so the read must return it), then
+                    // the lazy host lookup. A pinned miss stays a miss for
+                    // the whole walk, so a stateful callback cannot answer
+                    // differently than the profile assumed.
+                    let resolved = self
+                        .env
+                        .get(&key)
+                        .cloned()
+                        .or_else(|| material_fallback.get(&key).cloned().flatten())
+                        .or_else(|| {
+                            if material_fallback.contains_key(&key) {
+                                None
+                            } else {
+                                self.env_fallback.as_ref().and_then(|lookup| lookup(&key))
+                            }
+                        });
+                    match resolved {
                         Some(s) => {
                             // Operator-controlled dynamic content (like
                             // secrets below): charge the bytes as delta and
@@ -3420,52 +3958,12 @@ impl Engine {
                                     s.len() as u64,
                                 ),
                             )?;
-                            Value::String(s.clone())
+                            Value::String(s)
                         }
-                        None => {
-                            // Lazy host lookup (F-016): same charging as a
-                            // snapshot hit, so lazy values cost eager values.
-                            // A consulted miss falls through to defaults, so a
-                            // callback that knows nothing changes nothing.
-                            if let Some(lookup) = self.env_fallback.clone() {
-                                if let Some(s) = lookup(&key) {
-                                    let real = 1u64.saturating_add(s.len() as u64);
-                                    actuals.insert(node_id, real);
-                                    if has_material {
-                                        reported_sizes[node_id.0 as usize] = report_node_size(
-                                            node_reports_material(
-                                                module,
-                                                node_id.0 as usize,
-                                                &report_material,
-                                                secret_profile.as_ref(),
-                                            ),
-                                            real,
-                                        );
-                                    }
-                                    account.charge_scoped(
-                                        module,
-                                        Some(node_id),
-                                        s.len() as u64,
-                                        report_amount(
-                                            has_material,
-                                            &reported_sizes,
-                                            &report_bounds,
-                                            node_id.0 as usize,
-                                            s.len() as u64,
-                                        ),
-                                    )?;
-                                    Value::String(s)
-                                } else if let Some(def) = default {
-                                    values.get(def).cloned().unwrap_or(Value::Null)
-                                } else {
-                                    Value::Null
-                                }
-                            } else if let Some(def) = default {
-                                values.get(def).cloned().unwrap_or(Value::Null)
-                            } else {
-                                Value::Null
-                            }
-                        }
+                        None => match default {
+                            Some(def) => values.get(def).cloned().unwrap_or(Value::Null),
+                            None => Value::Null,
+                        },
                     }
                 }
 
@@ -3775,8 +4273,50 @@ impl Engine {
                 Node::Binary { op, lhs, rhs } => {
                     let l = values.get(lhs).cloned().unwrap_or(Value::Null);
                     let r = values.get(rhs).cloned().unwrap_or(Value::Null);
-                    eval_binary(*op, &l, &r)
-                        .map_err(|m| EvalError::type_error(m, module, node_id))?
+                    // L-P12 (spec/specification.md): `+` on two tables is
+                    // L-P09 unification at `Local` priority on both sides.
+                    // Both operands are the author's own document, so neither
+                    // silently overrides the other: equal values agree, tables
+                    // union recursively, and a path disagreement is E046 kept
+                    // as the left value. Not desugared — it stays a Binary
+                    // node so the merge keeps its runtime provenance and its
+                    // union is charged at evaluation (post-arm, below).
+                    if *op == BinOp::Add {
+                        if let (Value::Table(_), Value::Table(_)) = (&l, &r) {
+                            let site = provenance_paths
+                                .as_ref()
+                                .and_then(|paths| paths.get(&node_id))
+                                .map(String::as_str);
+                            let (merged, conflict) = eval_table_add(
+                                module,
+                                node_id,
+                                TableAddOperands {
+                                    lhs: *lhs,
+                                    rhs: *rhs,
+                                    left: l,
+                                    right: r,
+                                },
+                                &budget,
+                                site,
+                                secret_profile.as_ref(),
+                                provenance_paths.as_ref(),
+                            )?;
+                            if let Some(diagnostic) = conflict {
+                                if merge_reported < MAX_MERGE_DIAGNOSTICS {
+                                    diagnostics.push(diagnostic);
+                                    merge_reported += 1;
+                                }
+                            }
+                            add_union = true;
+                            merged
+                        } else {
+                            eval_binary(*op, &l, &r)
+                                .map_err(|m| EvalError::type_error(m, module, node_id))?
+                        }
+                    } else {
+                        eval_binary(*op, &l, &r)
+                            .map_err(|m| EvalError::type_error(m, module, node_id))?
+                    }
                 }
 
                 Node::Unary { op, expr } => {
@@ -3834,6 +4374,19 @@ impl Engine {
                     let v = values.get(value).cloned().unwrap_or(Value::Null);
                     normalize_quantity(&v, unit)
                         .map_err(|m| EvalError::type_error(m, module, node_id))?
+                }
+
+                // L-P12: the desugar pass replaces every comprehension with
+                // its materialised elements before the walk, so one that
+                // reaches here means the expansion did not run. Fail closed
+                // with a diagnostic instead of silently yielding `null` in
+                // the enclosing array.
+                Node::Comprehension { .. } => {
+                    return Err(EvalError::type_error(
+                        "array comprehension reached evaluation: it was not expanded",
+                        module,
+                        node_id,
+                    ))
                 }
 
                 _ => Value::Null,
@@ -3933,7 +4486,12 @@ impl Engine {
                         reported_sizes[node_id.0 as usize] = reported;
                     }
                 }
-                if matches!(module.get(node_id), Some(Node::Interpolate { .. })) {
+                // L-P12 §5.4: a table `+` materialises a new value, so charge
+                // its growth beyond the static bound exactly as a Ref clone is
+                // charged. The DP seed already covers a union that fits its
+                // operands' bounds, so a literal `a + b` charges nothing extra
+                // while a dynamic union cannot be built for free.
+                if add_union || matches!(module.get(node_id), Some(Node::Interpolate { .. })) {
                     let bound = dp_bounds.get(node_id.0 as usize).copied().unwrap_or(1);
                     let growth = actual.saturating_sub(bound);
                     account.charge_scoped(
@@ -3954,9 +4512,28 @@ impl Engine {
             // later calls (misses only — hits continued above).
             if let Some(memo) = memo.as_mut() {
                 memo.last_eval_count += 1;
-                if let Some(fp) = memo_fp {
-                    let fresh = diagnostics[diag_mark..].to_vec();
-                    memo.map.insert(fp, (value.clone(), fresh));
+                // A node evaluated once the global E046 cap was full may have
+                // had a conflict suppressed. The cap state is not part of the
+                // fingerprint, so caching that empty slice would hide the
+                // conflict on a later run whose cap has room. Such a node is
+                // not memoized, so the next run re-evaluates it.
+                if merge_reported < MAX_MERGE_DIAGNOSTICS {
+                    if let Some(fp) = memo_fp {
+                        let fresh = diagnostics[diag_mark..].to_vec();
+                        let index = node_id.0 as usize;
+                        memo.map.insert(
+                            fp,
+                            MemoEntry {
+                                value: value.clone(),
+                                diagnostics: fresh,
+                                spent: account.spent.saturating_sub(spent_before),
+                                reported: account.reported.saturating_sub(reported_before),
+                                actual_size: actual_sizes.get(index).copied().unwrap_or(0),
+                                actual_override: actuals.get(&node_id).copied(),
+                                report_size: reported_sizes.get(index).copied().unwrap_or(0),
+                            },
+                        );
+                    }
                 }
             }
 
@@ -4165,8 +4742,13 @@ impl Engine {
                 &values,
                 &result,
                 &mut diagnostics,
-                deadline,
-                budget.max_wall_ms,
+                crate::validate::AnnotationRuntime {
+                    deadline,
+                    wall_limit: budget.max_wall_ms,
+                    account: &mut account,
+                    max_value_size: budget.max_value_size,
+                    dp_bounds: &dp_bounds,
+                },
             )?;
             // L-P19: root-schema cross-field checks run after annotations,
             // against the same final tree.
@@ -4362,6 +4944,15 @@ impl Engine {
                 }
             }
         }
+        // LANG-C-014: a strict evaluation fails closed on every
+        // Error-severity diagnostic. Merge conflicts are collected as the
+        // walk proceeds (resilient mode keeps the first value), so the
+        // constructor's contract is enforced here, after the messages are
+        // redacted — a refusal must not carry raw material.
+        if validate && !self.resilient && diagnostics.iter().any(|d| d.severity == Severity::Error)
+        {
+            return Err(EvalError::ValidationFailed { diagnostics });
+        }
         crate::trace::record(
             "eval_done",
             crate::trace::count_nodes(&result),
@@ -4379,7 +4970,22 @@ impl Engine {
                 limit: account.limit,
             };
         }
-        Ok((result, diagnostics))
+        // Bound the store: every document version inserts novel
+        // fingerprints, so without eviction a long-lived memo (the language
+        // server reuses one per document) grows with edit history. Clearing
+        // only loses hits — correctness is unaffected — and the bound is a
+        // pure function of counts, so behavior stays deterministic.
+        //
+        // The cap is measured against the arena the entries came from: a
+        // comprehension expands into a clone, so the authored length would
+        // under-count every emitted node (L-P12 review). The walk can also
+        // insert far past the cap before this runs, so dropping only half is
+        // not enough; drop at least `len - cap`, keeping half as the floor
+        // that avoids the full/empty oscillation (LANG-K-006).
+        if let Some(memo) = memo.as_mut() {
+            evict_memo(memo, module.arena.len().saturating_mul(4).max(1024));
+        }
+        Ok((result, diagnostics, expanded))
     }
 
     /// Evaluate with per-value layer provenance (LANG-F-014): the returned
@@ -4471,7 +5077,7 @@ impl Engine {
         ),
         EvalError,
     > {
-        let closure = self.demand_closure(module, demand);
+        let (closure, _) = self.demand_closure(module, demand);
         let owned_layers = crate::layers::begin();
         let owned_merges = crate::unify::begin_recording();
         let mut seeds = crate::secret::SecretRedactor::new();
@@ -4483,7 +5089,7 @@ impl Engine {
             LayerMap::new()
         };
         let provenance = crate::unify::finish_recording(owned_merges).unwrap_or_default();
-        outcome.map(|(value, diagnostics)| (value, diagnostics, layers, provenance, seeds))
+        outcome.map(|(value, diagnostics, _)| (value, diagnostics, layers, provenance, seeds))
     }
 
     /// Reject a patch whose targets overlap an `@ai_immutable` path
@@ -4984,26 +5590,9 @@ impl Engine {
                 .map_or(0, |span| span.line),
             format!("profile {profile_label}"),
         );
-        // Engine ceilings apply to the profile union, like any merge.
-        let limits = crate::unify::MergeLimits {
-            max_depth: if ctx.budget.max_depth == 0 {
-                crate::unify::MAX_MERGE_DEPTH
-            } else {
-                (ctx.budget.max_depth as usize).min(crate::unify::MAX_MERGE_DEPTH)
-            },
-            max_nodes: if ctx.budget.max_nodes == 0 {
-                crate::unify::MAX_MERGE_NODES
-            } else {
-                ctx.budget.max_nodes.min(crate::unify::MAX_MERGE_NODES)
-            },
-            max_bytes: if ctx.budget.max_total_value_size == 0 {
-                crate::unify::MAX_MERGE_BYTES
-            } else {
-                ctx.budget
-                    .max_total_value_size
-                    .min(crate::unify::MAX_MERGE_BYTES)
-            },
-        };
+        // Engine ceilings apply to the profile union, like any merge
+        // (see `merge_limits_for`).
+        let limits = merge_limits_for(&ctx.budget);
         let mut provenance = MergeProvenance::new();
         let merged = crate::unify::unify_with_limits(
             &base_value,
@@ -5501,6 +6090,170 @@ fn canonical_zero(v: f64) -> f64 {
     } else {
         v
     }
+}
+
+/// The `Local`-priority `MergeSource`s of a table `+`'s operands: file and
+/// line from the current parse, plus the side label. Shared by the walk's
+/// merge and by the memo hit that re-renders a conflict message.
+fn table_add_sources(module: &Module, lhs: NodeId, rhs: NodeId) -> (MergeSource, MergeSource) {
+    let source = |id: NodeId, label: &str| {
+        MergeSource::new(
+            crate::unify::MergePriority::Local,
+            module.node_files.get(&id).cloned(),
+            module.node_spans.get(&id).map_or(0, |span| span.line),
+            label,
+        )
+    };
+    (
+        source(lhs, "left operand of `+`"),
+        source(rhs, "right operand of `+`"),
+    )
+}
+
+/// Re-render a memoized table-`+` E046 for the current parse. Operand
+/// positions are deliberately not part of the fingerprint — identical
+/// chains at different lines share an entry — so a hit rebuilds the
+/// message from the current module instead of serving stale locations.
+fn refresh_table_merge_message(module: &Module, node_id: NodeId, diagnostic: &mut Diagnostic) {
+    let Some(Node::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+    }) = module.get(node_id)
+    else {
+        return;
+    };
+    let (left, right) = table_add_sources(module, *lhs, *rhs);
+    diagnostic.message = MergeConflict {
+        path: diagnostic.path.clone().unwrap_or_default(),
+        left,
+        right,
+    }
+    .message();
+}
+
+/// L-P12: `+` on two tables (spec/specification.md). Both operands are the
+/// author's own document, so they meet at `Local` priority: equal values
+/// agree, tables union recursively, and a disagreement is E046 — returned
+/// as a diagnostic while the left operand's value stays at the conflicting
+/// path (never a silent right-wins) and both sides' non-colliding keys
+/// survive. Every disagreement is recorded in provenance at its own path.
+///
+/// The merged value is a pure function of the two values: with agreeing
+/// operands `a + b` and `b + a` produce the same bytes, and the diagnostic
+/// names the same path, because the reported conflict is the one at the
+/// smallest path. The merge is clamped by the resolved budget
+/// (`merge_limits_for`), so it can never outrun the engine's ceilings.
+/// The two operands of a table `+`: their node ids (for source positions) and
+/// their evaluated values.
+struct TableAddOperands {
+    lhs: NodeId,
+    rhs: NodeId,
+    left: Value,
+    right: Value,
+}
+
+fn eval_table_add(
+    module: &Module,
+    node_id: NodeId,
+    operands: TableAddOperands,
+    budget: &Budget,
+    // The `+` node's document path, for provenance rebasing; `None` when the
+    // expression sits at no named path.
+    site: Option<&str>,
+    // Present whenever the document can report material; the merge consults
+    // it so material is never compared (L-P12 review).
+    profile: Option<&SecretProfile>,
+    // Document paths, for leaf-level material classification. Computed
+    // whenever the profile exists, independently of provenance recording, so
+    // diagnostics never depend on which API asked.
+    paths: Option<&HashMap<NodeId, String>>,
+) -> Result<(Value, Option<Diagnostic>), EvalError> {
+    let TableAddOperands {
+        lhs,
+        rhs,
+        left,
+        right,
+    } = operands;
+    let (left_source, right_source) = table_add_sources(module, lhs, rhs);
+    let limits = merge_limits_for(budget);
+    let mut provenance = MergeProvenance::new();
+    let merge = |left: &Value, right: &Value, provenance: &mut MergeProvenance| {
+        crate::unify::unify_resilient_with_limits(
+            left,
+            &left_source,
+            right,
+            &right_source,
+            "",
+            provenance,
+            &limits,
+        )
+    };
+    // The merge root has no document path: `+` operands are arbitrary
+    // expressions, so provenance keys are the union's own top-level keys.
+    //
+    // Material is never compared (spec/secrets.md). The operands are
+    // classified per leaf from their IR nodes, so a derived scalar is
+    // material even when its value is plain, and the answer cannot depend on
+    // whether provenance recording is enabled. The redacted form is also the
+    // result: material stays material (a table with a material key collapses
+    // whole, keeping key text out of both the comparison and the output).
+    let (merged, conflict) = match profile {
+        None => merge(&left, &right, &mut provenance)
+            .map_err(|budget| merge_budget_error(module, rhs, budget))?,
+        Some(profile) => {
+            let redacted_left = redact_operand(module, &left, lhs, profile, paths);
+            let redacted_right = redact_operand(module, &right, rhs, profile, paths);
+            if !redacted_left.changed && !redacted_right.changed {
+                merge(&left, &right, &mut provenance)
+                    .map_err(|budget| merge_budget_error(module, rhs, budget))?
+            } else {
+                merge(&redacted_left.value, &redacted_right.value, &mut provenance)
+                    .map_err(|budget| merge_budget_error(module, rhs, budget))?
+            }
+        }
+    };
+    // Records are relative to the `+` expression, so rebase them under the
+    // node's document path before they enter the global map: otherwise every
+    // `+` site collides and `inspect --path` cannot find its merge. An
+    // expression with no named path keeps a site-scoped key so two sites
+    // still cannot collide.
+    let prefix = site
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("@{}", node_id.0));
+    crate::unify::record_under(&provenance, &prefix);
+    // Every disagreement keeps the left operand's value at its own path
+    // (spec/specification.md); the merge reports the one at the smallest
+    // path, which is the E046 the caller sees.
+    let diagnostic = conflict.map(|conflict| merge_conflict_diagnostic(module, node_id, conflict));
+    Ok((merged, diagnostic))
+}
+
+/// Build the E046 diagnostic for a merge conflict at `node`. A collapsed
+/// table conflict is at the union root: it has no key and no stable document
+/// path, and the message already renders `<root>`.
+pub(crate) fn merge_conflict_diagnostic(
+    module: &Module,
+    node: NodeId,
+    conflict: Box<MergeConflict>,
+) -> Diagnostic {
+    let mut diagnostic = MergeError::Conflict(conflict).to_diagnostic();
+    if diagnostic.path.as_deref() == Some("") {
+        diagnostic.path = None;
+    }
+    diagnostic.span = module.node_spans.get(&node).cloned();
+    diagnostic.file = module.node_files.get(&node).cloned();
+    diagnostic
+}
+
+/// Map a merge-budget trip onto the evaluation budget's public kinds.
+pub(crate) fn merge_budget_error(module: &Module, node: NodeId, budget: MergeBudget) -> EvalError {
+    let kind = match budget.kind {
+        MergeBudgetKind::Depth => BudgetKind::Depth,
+        MergeBudgetKind::Nodes => BudgetKind::Nodes,
+        MergeBudgetKind::Bytes => BudgetKind::TotalSize,
+    };
+    EvalError::budget_exceeded(kind, budget.limit, module, Some(node))
 }
 
 pub(crate) fn eval_binary(op: BinOp, lhs: &Value, rhs: &Value) -> Result<Value, String> {

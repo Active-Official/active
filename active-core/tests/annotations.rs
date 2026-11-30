@@ -10,6 +10,7 @@
 use active_core::fmt::format;
 use active_core::ir::{AnnotationKind, Node};
 use active_core::{parse, parse_file, Engine, EvalError, ParseOptions, Style};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> PathBuf {
@@ -318,6 +319,126 @@ fn eval_resilient(src: &str) -> (serde_json::Value, Vec<active_core::Diagnostic>
         .unwrap_or_else(|e| panic!("resilient must succeed: {e:?}"));
     let json = active_core::convert::value_to_pretty_json(&value);
     (serde_json::from_str(&json).expect("valid json"), diags)
+}
+
+#[test]
+fn a_predicate_merge_respects_the_node_budget() {
+    // The predicate's union is a materialisation like any other: it obeys the
+    // engine's resolved merge limits and fails closed, rather than being
+    // skipped when the merge is too large.
+    let keys: Vec<String> = (1..=30).map(|i| format!("k{i} = {i}")).collect();
+    let src = format!(
+        "holder = {{ x = 1 }}\n# @constraint: value == holder.x + holder.x\nout = {{}}\n\
+         @patch(\"holder.x\", {{ {} }})\n",
+        keys.join(", ")
+    );
+    let module = parse_ok(&src);
+    let mut engine = Engine::new();
+    engine.budget.max_nodes = module.arena.len() as u64;
+    let err = engine
+        .evaluate(&module)
+        .expect_err("the predicate merge exceeds the node ceiling");
+    assert_eq!(err.code(), "X001", "{err:?}");
+}
+
+#[test]
+fn a_predicate_union_respects_the_value_size_ceiling() {
+    // A post-patch union is a materialisation the static DP bounds cannot
+    // see: the per-value ceiling applies to it like any other value.
+    let src = "holder = { x = 1, y = 1 }\n\
+               # @constraint: holder.x + holder.y != null\nout = 1\n\
+               @patch(\"holder.x\", { a = \"1234\", b = \"abcd\" })\n\
+               @patch(\"holder.y\", { c = \"5678\", d = \"efgh\" })\n";
+    let module = parse_ok(src);
+    let mut engine = Engine::new();
+    engine.budget.max_value_size = 15;
+    engine.budget.max_total_value_size = 1000;
+    let err = engine
+        .evaluate(&module)
+        .expect_err("the union exceeds the per-value ceiling");
+    assert_eq!(err.code(), "X006", "{err:?}");
+}
+
+#[test]
+fn a_patch_created_predicate_conflict_is_e046() {
+    // The pre-patch operands agree; the patch creates the conflict, so only
+    // the predicate re-evaluation sees it. It must be reported in both modes.
+    let src = "holder = { x = { n = 1 }, y = { n = 1 } }\n\
+               # @constraint: holder.x + holder.y != null\nout = 1\n\
+               @patch(\"holder.y\", { n = 2 })\n";
+    let module = parse_ok(src);
+    let err = Engine::strict()
+        .evaluate(&module)
+        .expect_err("strict refuses the conflict");
+    match &err {
+        EvalError::ValidationFailed { diagnostics } => assert!(
+            diagnostics.iter().any(|d| d.code == "E046"),
+            "{diagnostics:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let (_, diagnostics) = Engine::new().evaluate(&module).expect("resilient");
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E046"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_patched_env_secret_is_never_confirmed_by_a_predicate() {
+    // A patch can inject a material env value into a post-transform table
+    // whose authored field nodes are not material. The predicate merge must
+    // consult the same material text the walk does, or a matching guess
+    // silently passes while a wrong one reports E046 — an equality oracle
+    // (L-P12 review). The answer must not depend on eager versus lazy supply.
+    let body = |guess: &str| {
+        format!(
+            "token = secret(env.PW)\n\
+             holder = {{ x = {{ v = \"seed\" }}, y = {{ v = \"seed\" }} }}\n\
+             # @constraint: holder.x + holder.y != null\n\
+             out = 1\n\
+             @patch(\"holder.x\", {{ v = env.COPY }})\n\
+             @patch(\"holder.y\", {{ v = \"{guess}\" }})\n"
+        )
+    };
+    let env = HashMap::from([
+        ("PW".to_string(), "hunter2".to_string()),
+        ("COPY".to_string(), "hunter2".to_string()),
+    ]);
+    let eager = Engine::hermetic().with_env(env);
+    let lazy = Engine::hermetic().with_env_fallback(std::sync::Arc::new(|name: &str| {
+        matches!(name, "PW" | "COPY").then(|| "hunter2".to_string())
+    }));
+    for (label, engine) in [("eager", eager), ("lazy", lazy)] {
+        for guess in ["hunter2", "hunter3"] {
+            let module = parse_ok(&body(guess));
+            let (_, diags) = engine.evaluate(&module).expect("resilient");
+            assert!(
+                diags.iter().any(|d| d.code == "E046"),
+                "{label}: the guess {guess} must not be distinguishable: {diags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn constraints_see_a_table_union() {
+    // `+` on two tables is the L-P09 merge in every expression surface. A
+    // predicate re-evaluator without that arm returns None and the violation
+    // is silently skipped (L-P12 review).
+    let src = "let a = { x = 1 }\nlet b = { y = 2 }\n\
+               # @constraint: value == a + b\nout = { x = 1, y = 3 }\n";
+    let diags = eval_strict(src).expect_err("the union does not equal the field");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, "T006");
+    assert_eq!(diags[0].path.as_deref(), Some("out"));
+    let (_, diags) = eval_resilient(src);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, "T006");
+    // A table comparison is documented false in the shipped engine
+    // (spec/specification.md P37-N1), so this pins the union's *evaluation*:
+    // before the shared merge arm the `+` yielded None and the whole
+    // predicate was skipped without a diagnostic.
 }
 
 #[test]

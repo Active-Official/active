@@ -10861,6 +10861,98 @@ fn lp40_budget_explain_path_reports_the_cone_demand() {
     );
 }
 
+/// L-P12 / review F5: `budget explain` reports the module the run
+/// evaluated, so a comprehension document's node count and DP units cover
+/// the materialised array. The three reported numbers must describe one
+/// arena and reconcile: `usage.nodes` is the X001 scope, the class counts
+/// sum to it, and the DP units sum to the charge (a literal
+/// comprehension's static bound is exact).
+#[test]
+fn budget_explain_reports_the_expanded_comprehension_run() {
+    let f = fixture(
+        "lp12_budget_expand.active",
+        "let base = [1, 2, 3]\nout = [ x * 2 for x in base ]\n",
+    );
+    let run = active()
+        .args(["budget", "explain", "--from"])
+        .arg(&f)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&run.stdout)).expect("json");
+    let cost = &body["cost_model"];
+    let used = body["usage"]["nodes"].as_u64().expect("usage.nodes");
+    assert_eq!(cost["scope_nodes"].as_u64(), Some(used), "{body}");
+    let classes = cost["classes"].as_array().expect("classes");
+    let class_nodes: u64 = classes
+        .iter()
+        .map(|c| c["nodes"].as_u64().expect("nodes"))
+        .sum();
+    let class_units: u64 = classes
+        .iter()
+        .map(|c| c["charged_units"].as_u64().expect("units"))
+        .sum();
+    assert_eq!(
+        class_nodes, used,
+        "class counts must cover the arena: {body}"
+    );
+    assert_eq!(
+        body["charge"]["total"].as_u64(),
+        Some(class_units),
+        "the charge must reconcile with the reported DP units: {body}"
+    );
+}
+
+/// L-P12: `budget explain --path` over a comprehension reports the run the
+/// walk actually took. A cone cannot be sized on the authored arena, so the
+/// walk runs the whole document; the report must name `all` and reconcile
+/// the cost model with the charge instead of describing a cone it never
+/// used.
+#[test]
+fn budget_explain_path_names_the_whole_run_a_comprehension_forces() {
+    let f = fixture(
+        "lp12_budget_cone.active",
+        "let base = [1, 2, 3]\nout = [ x * 2 for x in base ]\n",
+    );
+    let run = active()
+        .args(["budget", "explain", "--from"])
+        .arg(&f)
+        .args(["--path", "out", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&run.stdout)).expect("json");
+    assert_eq!(body["cost_model"]["demand"], "all", "{body}");
+    let used = body["usage"]["nodes"].as_u64().expect("usage.nodes");
+    assert_eq!(
+        body["cost_model"]["scope_nodes"].as_u64(),
+        Some(used),
+        "{body}"
+    );
+    let units: u64 = body["cost_model"]["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|c| c["charged_units"].as_u64().expect("units"))
+        .sum();
+    assert_eq!(
+        body["charge"]["total"].as_u64(),
+        Some(units),
+        "the charge must reconcile with the reported DP units: {body}"
+    );
+}
+
 /// An explicitly unlimited limit is auditable: the audit stores the
 /// documented `0` opt-out, so `--max-* 0` does not trip the
 /// Active-integer guard whose own message says to pass `0`

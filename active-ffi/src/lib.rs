@@ -975,9 +975,14 @@ fn error_code_for(code: &str) -> i32 {
         // (spec/blob.md), a schema-class refusal, not a budget trip.
         "B001" | "B002" | "B003" | "B004" => ACTIVE_ERR_SCHEMA_FAIL,
         "E015" | "E016" | "E017" | "E028" | "E041" => ACTIVE_ERR_INCLUDE_FAIL,
-        // A merge conflict makes the document denote no value; it is a
-        // fail-closed source-layer refusal, like a parse failure.
-        "E046" => ACTIVE_ERR_PARSE,
+        // A parse-budget trip, a merge conflict, or a refused comprehension
+        // makes the document denote no value: all are fail-closed
+        // source-layer refusals, like a parse failure. E029 is the parse
+        // budget's own code (input bytes, arena, clock), and the L-P12
+        // expansion pass charges its emitted nodes against that same arena
+        // cap, so it must not be filed as a schema failure (the handle-eval
+        // path already reports E029/E050/E051 as PARSE through its catch-all).
+        "E029" | "E046" | "E050" | "E051" => ACTIVE_ERR_PARSE,
         // L-P05: a pure refusal keeps its own class through check and
         // validate too (eval maps the error variant directly).
         "E047" => ACTIVE_ERR_PURE_REFUSED,
@@ -1724,9 +1729,21 @@ mod tests {
 
     #[test]
     fn merge_conflict_maps_to_the_parse_class() {
-        // L-P09: E046 is a fail-closed source refusal (no value), not a
-        // schema violation.
+        // L-P09/L-P12: E046 (merge conflict) and E050/E051 (refused
+        // comprehension) are fail-closed source refusals (no value), not
+        // schema violations.
         assert_eq!(error_code_for("E046"), ACTIVE_ERR_PARSE);
+        assert_eq!(error_code_for("E050"), ACTIVE_ERR_PARSE);
+        assert_eq!(error_code_for("E051"), ACTIVE_ERR_PARSE);
+    }
+
+    #[test]
+    fn a_parse_budget_trip_maps_to_the_parse_class() {
+        // E029 is the parse budget's own code (input bytes, arena, clock).
+        // The L-P12 expansion pass refuses over that same arena cap, so
+        // check/validate must agree with eval's catch-all that the trip is
+        // a source-layer refusal (1), never a schema failure (8).
+        assert_eq!(error_code_for("E029"), ACTIVE_ERR_PARSE);
     }
 
     fn diag_snapshot_for(code: &str) -> DiagSnapshot {

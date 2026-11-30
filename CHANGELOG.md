@@ -10,6 +10,45 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P12: array comprehensions and `+` table merge
+
+Arrays gain a comprehension body: `[ x * 2 for x in [1, 2, 3] ]` copies the
+element once per source item. The source must be a statically-known,
+reference-closed array — a literal `[ … ]` or an acyclic `let` chain to one;
+a dynamic or sibling-key source is **E050**, and a source whose `let` chain
+resolves through itself is **E051**. Expansion runs on a copy of the module
+at the head of the evaluation pipeline, before the cycle check, so the
+materialised tree is what every budget and the runtime accountant count: an
+expansion over the parse node cap is **E029**, and over the wall clock
+**X002**. A document with no comprehension is untouched: the pass clones
+nothing and emits no nodes, and pays one linear scan.
+
+`+` on two tables now merges instead of adding. The operands unify
+recursively at Local priority (the L-P09 semantics), equal values agree, and
+a scalar, array, or shape disagreement at a path is **E046 merge conflict**
+with no silent right-hand override — resilient evaluation keeps the left
+value, and `a + b` and `b + a` hash the same whenever the operands agree.
+The syntax and the static-source rule are in `spec/grammar.md` §2.3/§2.6,
+the lowering in `spec/specification.md`, the charging rule in
+`spec/budgets.md` §1c, and both codes in `docs/diagnostics.md`.
+
+Every surface follows the expansion. The linter walks comprehension bodies
+(L002/L003/L004, and L005 through a schema array), so a body's references,
+operators, and literals count; `viz budget` and `budget explain` report the
+module the run evaluated (the materialised tree's node count and DP units,
+not the authored shorthand); incremental evaluation re-anchors and
+re-renders a table-`+` E046 at the current parse; and the FFI hosts see
+E029 alongside E050/E051 as the parse class. Conformance gains 0078-0090,
+including reversed merge operands and an element-span diagnostic.
+
+Strict evaluation refuses a document with a merge conflict
+(`ValidationFailed`, the strict constructor's documented contract);
+resilient evaluation keeps the left value and reports E046. Table-merge
+redaction absorbs every material env value, including one a lazy host
+fallback supplies (pinned once per evaluation and reused for the read), and
+a memo entry is invalidated when that material snapshot changes, so a warm
+incremental run answers exactly like a cold one.
+
 ### L-P36: redaction membrane (type-enforced secrets)
 
 `Value` no longer implements `serde::Serialize`. The only generic

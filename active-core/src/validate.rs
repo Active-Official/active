@@ -20,6 +20,18 @@ use crate::ir::{AnnotationKind, Module, Node, NodeId, SchemaField, Value};
 use crate::parser::PathSeg;
 use crate::types::ActiveType;
 
+/// Runtime inputs an annotation pass shares with the walk: the clock bound and
+/// the accountant that charges a predicate merge (L-P12 review).
+pub(crate) struct AnnotationRuntime<'a> {
+    pub deadline: Option<std::time::Instant>,
+    pub wall_limit: u64,
+    pub account: &'a mut Accountant,
+    /// Resolved per-value ceiling for a predicate union.
+    pub max_value_size: u64,
+    /// Per-node static DP bounds (the seed already counted them).
+    pub dp_bounds: &'a [u64],
+}
+
 impl Engine {
     /// Validate the evaluated result against the document schema.
     /// Runs only when the document declares one; otherwise a no-op.
@@ -174,9 +186,15 @@ impl Engine {
         values: &HashMap<NodeId, Value>,
         result: &Value,
         diagnostics: &mut Vec<Diagnostic>,
-        deadline: Option<std::time::Instant>,
-        wall_limit: u64,
+        runtime: AnnotationRuntime<'_>,
     ) -> Result<(), EvalError> {
+        let AnnotationRuntime {
+            deadline,
+            wall_limit,
+            account,
+            max_value_size,
+            dp_bounds,
+        } = runtime;
         let mut items: Vec<(NodeId, &crate::ir::Annotation)> = module
             .annotations
             .iter()
@@ -201,6 +219,32 @@ impl Engine {
         // the analysis is lazy (the common case pays nothing).
         let mut material: Option<(crate::secret::SecretProfile, crate::secret::SecretRedactor)> =
             None;
+        // A constraint whose expression contains `+` may merge two tables.
+        // That merge needs the material profile (material is never
+        // compared), the document paths (leaf-level classification), and the
+        // engine's resolved merge limits; all three exist only when such a
+        // predicate does.
+        let needs_merge = items.iter().any(|(_, ann)| match &ann.kind {
+            AnnotationKind::Constraint { expr, .. } => subtree_has_add(module, *expr),
+            _ => false,
+        });
+        let merge_profile: Option<crate::secret::SecretProfile> = needs_merge.then(|| {
+            post_transform_profile(module, self.profile_override.as_deref(), &self.env, values)
+        });
+        let merge_paths: Option<HashMap<NodeId, String>> =
+            needs_merge.then(|| module.value_paths());
+        let resolved_budget = self.budget.resolve();
+        let merge_limits = crate::eval::merge_limits_for(&resolved_budget);
+        let predicate_ctx = PredicateCtx {
+            module,
+            overlay: &overlay,
+            base: values,
+            profile: merge_profile.as_ref(),
+            paths: merge_paths.as_ref(),
+            limits: &merge_limits,
+            max_value_size,
+            dp_bounds,
+        };
         for (node_id, ann) in items {
             // Wall-clock sampling for long annotation lists.
             if let Some(end) = deadline {
@@ -232,7 +276,25 @@ impl Engine {
                 .or(Some(ann.span.clone()));
             let file = module.node_files.get(&node_id).cloned();
             let shown_source = render_source(module, source, *expr);
-            let outcome = predicate_value(module, &overlay, values, *expr);
+            let mut conflicts: Vec<Diagnostic> = Vec::new();
+            let outcome = predicate_value(&predicate_ctx, *expr, account, &mut conflicts)?;
+            // A conflict created by a patch exists only in the predicate
+            // re-evaluation; report E046 for it (strict then fails), skipping
+            // one the walk already reported for the same path and span.
+            for conflict in conflicts {
+                let already = diagnostics.iter().chain(local.iter()).any(|d| {
+                    d.code == "E046"
+                        && d.path == conflict.path
+                        && match (&d.span, &conflict.span) {
+                            (Some(a), Some(b)) => a.line == b.line && a.column == b.column,
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
+                if !already {
+                    local.push(conflict);
+                }
+            }
             // A passing predicate needs no material analysis; every
             // failing arm (boolean false, non-boolean, or a host-value
             // error path) shares the same redaction.
@@ -349,10 +411,8 @@ impl Engine {
             return Ok(());
         }
         let paths = module.value_paths();
-        let profile = crate::secret::SecretProfile::analyze_with_profile(
-            module,
-            self.profile_override.as_deref(),
-        );
+        let profile =
+            post_transform_profile(module, self.profile_override.as_deref(), &self.env, values);
         let redactor = runtime_secret_redactor(values, &profile);
         let mut local: Vec<Diagnostic> = Vec::new();
         let mut visited = 0u64;
@@ -2837,42 +2897,152 @@ fn remove_subtree(module: &Module, node_id: NodeId, overlay: &mut HashMap<NodeId
     }
 }
 
+/// Evaluation context for one annotation predicate: the module, the
+/// post-transform overlay, the material profile (built only when a predicate
+/// merges tables), and the engine's resolved merge limits.
+struct PredicateCtx<'a> {
+    module: &'a Module,
+    overlay: &'a HashMap<NodeId, Value>,
+    base: &'a HashMap<NodeId, Value>,
+    profile: Option<&'a crate::secret::SecretProfile>,
+    paths: Option<&'a HashMap<NodeId, String>>,
+    limits: &'a crate::unify::MergeLimits,
+    /// The resolved per-value ceiling, enforced on a predicate union the
+    /// static DP bounds cannot see (its operands are post-transform values).
+    max_value_size: u64,
+    /// Per-node static DP bounds; a union charges only its growth beyond the
+    /// bound the seed already counted, exactly as the walk does.
+    dp_bounds: &'a [u64],
+}
+
 /// Evaluate a constraint predicate against the post-transform overlay
-/// (spec/annotations.md §3). Literals evaluate directly; references
-/// read the overlay (final values); operators reuse the main
-/// evaluator's pure functions. Anything exotic (interpolation,
-/// tables, secrets-as-values) falls back to its graph result via the
-/// overlay entry, which the walk above already finalized.
+/// (spec/annotations.md §3). Literals evaluate directly; references read the
+/// overlay (final values); operators reuse the main evaluator's pure
+/// functions. Anything exotic (interpolation, tables, secrets-as-values)
+/// falls back to its graph result via the overlay entry, which the walk above
+/// already finalized.
 fn predicate_value(
-    module: &Module,
-    overlay: &HashMap<NodeId, Value>,
-    base: &HashMap<NodeId, Value>,
+    ctx: &PredicateCtx<'_>,
     expr: NodeId,
-) -> Option<Value> {
-    match module.get(expr) {
-        Some(Node::Literal(v)) => Some(v.clone()),
-        Some(Node::Ref(target)) => overlay.get(target).cloned(),
-        Some(Node::Ident(name)) => module
+    account: &mut Accountant,
+    conflicts: &mut Vec<Diagnostic>,
+) -> Result<Option<Value>, EvalError> {
+    match ctx.module.get(expr) {
+        Some(Node::Literal(v)) => Ok(Some(v.clone())),
+        Some(Node::Ref(target)) => Ok(ctx.overlay.get(target).cloned()),
+        Some(Node::Ident(name)) => Ok(ctx
+            .module
             .bindings
             .get(name)
-            .and_then(|target| overlay.get(target))
-            .cloned(),
+            .and_then(|target| ctx.overlay.get(target))
+            .cloned()),
         Some(Node::Binary { op, lhs, rhs }) => {
-            let l = predicate_value(module, overlay, base, *lhs)?;
-            let r = predicate_value(module, overlay, base, *rhs)?;
-            eval_binary(*op, &l, &r).ok()
+            let Some(left) = predicate_value(ctx, *lhs, account, conflicts)? else {
+                return Ok(None);
+            };
+            let Some(right) = predicate_value(ctx, *rhs, account, conflicts)? else {
+                return Ok(None);
+            };
+            // `+` on two tables is the L-P09 merge, not arithmetic: the
+            // predicate re-evaluator shares the main walk's semantics, or a
+            // false `==` against a union is silently skipped (L-P12 review).
+            // Material is redacted for the comparison, the union's size is
+            // charged like any other materialisation, and a merge-budget trip
+            // is fatal exactly as it is in the walk.
+            if *op == crate::ir::BinOp::Add {
+                if let (Value::Table(_), Value::Table(_)) = (&left, &right) {
+                    let (redacted_left, redacted_right) = match ctx.profile {
+                        Some(profile) => (
+                            crate::eval::redact_operand(
+                                ctx.module, &left, *lhs, profile, ctx.paths,
+                            )
+                            .value,
+                            crate::eval::redact_operand(
+                                ctx.module, &right, *rhs, profile, ctx.paths,
+                            )
+                            .value,
+                        ),
+                        None => (left, right),
+                    };
+                    let source = crate::unify::MergeSource::new(
+                        crate::unify::MergePriority::Local,
+                        None,
+                        0,
+                        "",
+                    );
+                    let mut provenance = crate::unify::MergeProvenance::new();
+                    let (merged, conflict) = crate::unify::unify_resilient_with_limits(
+                        &redacted_left,
+                        &source,
+                        &redacted_right,
+                        &source,
+                        "",
+                        &mut provenance,
+                        ctx.limits,
+                    )
+                    .map_err(|budget| crate::eval::merge_budget_error(ctx.module, expr, budget))?;
+                    // A conflict created by a patch exists only here; the
+                    // walk never saw it. Report it like any table-`+`
+                    // conflict (deduplicated against a walk-emitted one).
+                    if let Some(conflict) = conflict {
+                        conflicts.push(crate::eval::merge_conflict_diagnostic(
+                            ctx.module, expr, conflict,
+                        ));
+                    }
+                    let size = measure_value(&merged);
+                    if ctx.max_value_size != 0 && size > ctx.max_value_size {
+                        return Err(EvalError::budget_exceeded(
+                            BudgetKind::ValueSize,
+                            ctx.max_value_size,
+                            ctx.module,
+                            Some(expr),
+                        ));
+                    }
+                    // Charge the union's growth over the expression's static
+                    // bound: the DP seed already counted that bound.
+                    let bound = ctx.dp_bounds.get(expr.0 as usize).copied().unwrap_or(1);
+                    account.charge(ctx.module, Some(expr), size.saturating_sub(bound))?;
+                    return Ok(Some(merged));
+                }
+            }
+            Ok(eval_binary(*op, &left, &right).ok())
         }
         Some(Node::Unary { op, expr }) => {
-            let v = predicate_value(module, overlay, base, *expr)?;
-            eval_unary(*op, &v).ok()
+            let Some(value) = predicate_value(ctx, *expr, account, conflicts)? else {
+                return Ok(None);
+            };
+            Ok(eval_unary(*op, &value).ok())
         }
         // Composite or opaque nodes: their overlay entry already holds
         // the finalized value (walked above for reachable nodes).
-        _ => overlay
+        _ => Ok(ctx
+            .overlay
             .get(&expr)
             .cloned()
-            .or_else(|| base.get(&expr).cloned()),
+            .or_else(|| ctx.base.get(&expr).cloned())),
     }
+}
+
+/// True when `root` reaches an `Add` by value. A `Ref` target is not
+/// followed: it names a shared document value whose own merge already ran.
+fn subtree_has_add(module: &Module, root: NodeId) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::Binary {
+                op: crate::ir::BinOp::Add,
+                ..
+            }) => return true,
+            Some(Node::Ref(_)) => {}
+            Some(node) => stack.extend(crate::secret::node_children(node)),
+            None => {}
+        }
+    }
+    false
 }
 
 /// Render a constraint source for T006: secret-bearing predicates
@@ -2951,6 +3121,37 @@ pub(crate) fn runtime_secret_redactor(
         }
     }
     redactor
+}
+
+/// The material profile every post-transform comparison uses: the
+/// structural analysis, the engine's environment, the evaluated text of
+/// each material env read (a lazy host fallback is not in the snapshot),
+/// and the runtime secret text. One helper so predicates and checks share
+/// the walk's classification — a literal copying a material value must be
+/// incomparable wherever it is compared (L-P12 review).
+pub(crate) fn post_transform_profile(
+    module: &Module,
+    override_profile: Option<&str>,
+    env: &HashMap<String, String>,
+    values: &HashMap<NodeId, Value>,
+) -> crate::secret::SecretProfile {
+    let mut profile = crate::secret::SecretProfile::analyze_with_profile(module, override_profile);
+    profile.absorb_environment(env);
+    let mut evaluated: HashMap<String, String> = HashMap::new();
+    for (index, node) in module.arena.iter().enumerate() {
+        if let Node::Env { name, .. } = node {
+            let key = crate::eval::canonical_env_name(name);
+            if profile.env_is_material(&key) {
+                if let Some(Value::String(text)) = values.get(&NodeId(index as u32)) {
+                    evaluated.insert(key, text.clone());
+                }
+            }
+        }
+    }
+    profile.absorb_environment(&evaluated);
+    let seeds = runtime_secret_redactor(values, &profile);
+    profile.absorb_secrets(&seeds);
+    profile
 }
 
 /// Render an actual value for T006 (spec/annotations.md §6): secrets

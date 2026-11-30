@@ -49,6 +49,15 @@ fallback supplies (pinned once per evaluation and reused for the read), and
 a memo entry is invalidated when that material snapshot changes, so a warm
 incremental run answers exactly like a cold one.
 
+### Security: ed25519-dalek 3 (RUSTSEC-2026-0620)
+
+`ed25519-dalek` moves from 2.2 to 3.0, taking `curve25519-dalek` from
+4.1.3 to 5.1.0 and clearing RUSTSEC-2026-0620 (a scalar-multiplication
+bug in the AVX-512 backend). The signing and verification surface used by
+envelope checks and signed overlays is unchanged (`SigningKey`,
+`VerifyingKey`, `verify_strict`); the workspace gains the crate's
+`signature` feature explicitly. No API or format change.
+
 ### L-P36: redaction membrane (type-enforced secrets)
 
 `Value` no longer implements `serde::Serialize`. The only generic

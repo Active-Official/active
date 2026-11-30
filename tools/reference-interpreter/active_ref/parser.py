@@ -1174,6 +1174,7 @@ class Parser:
                 ]
             )
         try:
+            before = len(self.module.nodes)
             open_tok = self.cur.next()  # [
             self.cur.skip_newlines()
             if self.cur.at_punct("]"):
@@ -1189,7 +1190,30 @@ class Parser:
                 # attributed to the clause, like the shipped engine.
                 for_tok = self.cur.next()
                 self.cur.skip_newlines()
-                binder = self.cur.expect(T.IDENT, code="E002").value
+                if self.cur.at(T.IDENT, "in"):
+                    # A clause with no binder: the first `in` is the defect.
+                    raise ParseFailure(
+                        [
+                            error(
+                                "E002",
+                                "expected a binder identifier after `for`",
+                                span=self.cur.peek().span,
+                                file=self.name,
+                            )
+                        ]
+                    )
+                if self.cur.peek().kind != T.IDENT:
+                    raise ParseFailure(
+                        [
+                            error(
+                                "E002",
+                                "expected a binder identifier after `for`",
+                                span=self.cur.peek().span,
+                                file=self.name,
+                            )
+                        ]
+                    )
+                binder = self.cur.next().value
                 self.cur.skip_newlines()
                 if not self.cur.at(T.IDENT, "in"):
                     raise ParseFailure(
@@ -1219,6 +1243,20 @@ class Parser:
                 return self.module.add(
                     Node("array", children=[comp], span=open_tok.span)
                 )
+            if self.cur.at(T.IDENT, "in"):
+                # A bare `in` where the clause keyword belongs: the shipped
+                # parser names the missing `for` at that token (E002).
+                raise ParseFailure(
+                    [
+                        error(
+                            "E002",
+                            "expected `for` in the comprehension clause: "
+                            "`[ E for x in S ]`",
+                            span=self.cur.peek().span,
+                            file=self.name,
+                        )
+                    ]
+                )
             items: list[int] = [first]
             self.cur.skip_newlines()
             self.cur.accept_punct(",")
@@ -1226,12 +1264,37 @@ class Parser:
                 self.cur.skip_newlines()
                 if self.cur.at_punct("]"):
                     break
+                if self.cur.at(T.IDENT, "for"):
+                    # A comprehension takes exactly one element expression.
+                    raise ParseFailure(
+                        [
+                            error(
+                                "E002",
+                                "a comprehension clause cannot follow a comma: "
+                                "`[ E for x in S ]` takes exactly one element "
+                                "expression",
+                                span=self.cur.peek().span,
+                                file=self.name,
+                            )
+                        ]
+                    )
                 items.append(self._expression())
                 self.cur.skip_newlines()
                 if not self.cur.accept_punct(","):
                     self.cur.skip_newlines()
             self.cur.expect_punct("]")
             return self.module.add(Node("array", children=items, span=open_tok.span))
+        except ParseFailure:
+            # A malformed clause leaves no live nodes: neutralise what this
+            # array parsed so recovery reports the clause error (E002) and
+            # never an unresolved-name warning for a discarded expression,
+            # matching the shipped parser.
+            for index in range(before, len(self.module.nodes)):
+                span = self.module.nodes[index].span
+                self.module.nodes[index] = Node(
+                    "literal", value=Value.null(), span=span
+                )
+            raise
         finally:
             self.nesting -= 1
 

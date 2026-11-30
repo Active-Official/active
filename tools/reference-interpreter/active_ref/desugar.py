@@ -155,6 +155,17 @@ def _resolve_source(module: Module, source: int, clause: Span | None) -> list[in
                 )
             return list(node.children)
         if node.kind == "ident":
+            # A binder occurrence is inert: the enclosing comprehension's
+            # binder shadows the name, so the source is not a static array
+            # or `let` chain (round-13 review). Marked occurrences are
+            # refused before the binding fallback can reach a shadowed let.
+            if current in getattr(module, "binder_occurrences", ()):
+                raise ComprehensionRefusal(
+                    "E050",
+                    "array comprehension source must be a statically-known "
+                    "array literal",
+                    clause,
+                )
             # A resolved target is authoritative (sibling-first). A `let`
             # value that never entered a scope (a bare binding, or the
             # self-reference in `let a = a`) falls back to its binding.

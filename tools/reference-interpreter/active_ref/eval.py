@@ -1402,10 +1402,30 @@ class Evaluator:
             left = self.eval_node(node.children[0])
             right = self.eval_node(node.children[1])
             # L-P12: `+` on two tables is the L-P09 union, not arithmetic.
-            # A disagreement is E046 and keeps the left value (resilient);
-            # the diagnostic is anchored to the operator.
+            # Material never agrees, so both operands are redacted first:
+            # a material-key table collapses to one opaque value, and a
+            # copy of secret/env text becomes the marker (round-13 review).
             if node.op == "+" and left.kind == "table" and right.kind == "table":
-                return _merge_tables(left, right, "", node.span, self.diagnostics)
+                seeds = self._merge_seeds()
+                redacted_left = _redact_operand(left, seeds)
+                redacted_right = _redact_operand(right, seeds)
+                if redacted_left.kind != "table" or redacted_right.kind != "table":
+                    self.diagnostics.append(
+                        Diagnostic(
+                            "E046",
+                            "error",
+                            "merge conflict at '<root>'",
+                            path=None,
+                            span=node.span,
+                        )
+                    )
+                    return redacted_left
+                reported: list[Diagnostic] = []
+                merged = _merge_tables(
+                    redacted_left, redacted_right, "", node.span, reported
+                )
+                self.diagnostics.extend(reported)
+                return merged
             return _binary(node.op, left, right, node.span)
         if kind == "unary":
             child = self.module.get(node.children[0])
@@ -1521,6 +1541,18 @@ class Evaluator:
             if len(seed.encode("utf-8")) >= 4 and seed in text:
                 return True
         return False
+
+    def _merge_seeds(self) -> list[str]:
+        """Material text a table merge must never compare (L-P12 review).
+
+        Computed once from the locator subtrees so a merge answers the same
+        way wherever it sits in evaluation order.
+        """
+        cached = getattr(self, "_merge_seed_cache", None)
+        if cached is None:
+            cached = _structural_material_texts(self.module, self.engine.env)
+            self._merge_seed_cache = cached
+        return cached
 
     def _eval_blob(self, media: Value, data: Value, span: Span | None) -> Value:
         if media.kind not in ("string", "secret"):
@@ -1739,6 +1771,85 @@ def _join_path(path: str, key: str) -> str:
     return f"{path}.{key}" if path else key
 
 
+def _material_text(text: str, seeds: list[str]) -> bool:
+    """True when `text` is a whole material value or embeds one at the
+    four-byte floor (spec/secrets.md 2)."""
+    for seed in seeds:
+        if not seed:
+            continue
+        if text == seed:
+            return True
+        if len(seed.encode("utf-8")) >= 4 and seed in text:
+            return True
+    return False
+
+
+def _redact_operand(value: Value, seeds: list[str]) -> Value:
+    """Replace a `+` operand's material with the opaque marker (L-P12).
+
+    A table holding a material key collapses whole: key text decides
+    collisions, so keeping the key would confirm a guessed key. Material
+    leaves (a secret, a material scalar, a tainted blob, or a plain copy of
+    material text) become the marker, the same value the export renders.
+    """
+    if value.kind == "table":
+        if any(_material_text(key, seeds) for key in value.data):
+            return Value.secret("")
+        return Value.table(
+            {key: _redact_operand(item, seeds) for key, item in value.data.items()},
+            field_spans=value.field_spans,
+        )
+    if value.kind == "array":
+        return Value.array([_redact_operand(item, seeds) for item in value.data])
+    if value.kind == "secret":
+        return value
+    if value.kind == "blob":
+        return Value.secret("") if value.data.tainted else value
+    if value.material:
+        return Value.secret("")
+    if value.kind == "string" and _material_text(value.data, seeds):
+        return Value.secret("")
+    return value
+
+
+def _structural_material_texts(module: Module, env: dict[str, str | None]) -> list[str]:
+    """Authored and environment text a `secret(...)` locator makes material.
+
+    The oracle has no full structural profile, so the merge consults the
+    locator subtrees directly: literal text, a `let`-resolved literal, and
+    an env value. This is enough for the equality guard the shipped merge
+    applies to plain copies.
+    """
+    texts: list[str] = []
+    targets = getattr(module, "ident_target", {})
+    for node in module.nodes:
+        if node.kind != "secret" or not node.children:
+            continue
+        seen: set[int] = set()
+        stack = [node.children[0]]
+        while stack:
+            node_id = stack.pop()
+            if node_id in seen or not 0 <= node_id < len(module.nodes):
+                continue
+            seen.add(node_id)
+            current = module.nodes[node_id]
+            if current.kind == "literal" and current.value.kind == "string":
+                texts.append(current.value.data)
+            elif current.kind == "env":
+                name = (current.name or "").upper()
+                raw = env.get(name)
+                if raw:
+                    texts.append(raw)
+            elif current.kind == "ident":
+                target = targets.get(node_id)
+                if target is not None:
+                    stack.append(target)
+            else:
+                stack.extend(current.children)
+                stack.extend(current.fields.values())
+    return texts
+
+
 def _merge_equal(left: Value, right: Value) -> bool:
     """Raw-tree agreement for a `+` union (spec/specification.md 2.3).
 
@@ -1791,14 +1902,16 @@ def _merge_tables(
     right: Value,
     path: str,
     span: Span | None,
-    diags: list[Diagnostic],
+    reported: list[Diagnostic],
 ) -> Value:
     """Recursive Local-priority union of two tables (L-P12).
 
     Equal leaves agree and are kept; a path disagreement is E046 (error,
     left value wins) and the union continues, so resilient evaluation
     keeps its tree. Both operands are the author's own document, so no
-    right-hand override is possible.
+    right-hand override is possible. One `+` reports one conflict: the
+    lexicographically smallest path, so the diagnostic does not depend on
+    operand order (the shipped merge's rule).
     """
     out = dict(left.data)
     spans = dict(left.field_spans or {})
@@ -1810,21 +1923,22 @@ def _merge_tables(
         left_value = out[key]
         if left_value.kind == "table" and right_value.kind == "table":
             out[key] = _merge_tables(
-                left_value, right_value, _join_path(path, key), span, diags
+                left_value, right_value, _join_path(path, key), span, reported
             )
             continue
         if _merge_equal(left_value, right_value):
             continue
         conflict_path = _join_path(path, key)
-        diags.append(
-            Diagnostic(
-                "E046",
-                "error",
-                f"merge conflict at '{conflict_path}'",
-                path=conflict_path or None,
-                span=span,
-            )
-        )
+        if not reported or conflict_path < (reported[0].path or ""):
+            reported[:] = [
+                Diagnostic(
+                    "E046",
+                    "error",
+                    f"merge conflict at '{conflict_path}'",
+                    path=conflict_path or None,
+                    span=span,
+                )
+            ]
     return Value.table(out, field_spans=spans)
 
 

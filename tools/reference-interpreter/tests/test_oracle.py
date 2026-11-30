@@ -813,6 +813,55 @@ class ComprehensionAndMergeTests(unittest.TestCase):
         self.assertEqual(outcome.diagnostics[0].span.as_tuple(), (3, 9, 3, 10))
         self.assertEqual(to_json_value(outcome.value), {"out": {"x": 1}})
 
+    def test_material_copies_never_agree_in_a_union(self) -> None:
+        outcome = evaluate_source(
+            'let s = secret("hunter2")\n'
+            'let a = { x = "hunter2" }\n'
+            'let b = { x = "hunter2" }\n'
+            "out = a + b\n",
+            "merge-material",
+        )
+        self.assertEqual(records(outcome), [("E046", "x")])
+        self.assertEqual(to_json_value(outcome.value), {"out": {"x": "***SECRET***"}})
+
+    def test_a_material_key_collapses_the_union_operand(self) -> None:
+        outcome = evaluate_source(
+            'let s = secret("hunter2")\n'
+            "let a = { hunter2 = 1 }\n"
+            "let b = { guess = 2 }\n"
+            "out = a + b\n",
+            "merge-key",
+        )
+        self.assertEqual(records(outcome), [("E046", None)])
+        self.assertEqual(to_json_value(outcome.value), {"out": "***SECRET***"})
+
+    def test_one_union_reports_the_smallest_conflict_path(self) -> None:
+        outcome = evaluate_source(
+            "let a = { b = 1, a = 1 }\nlet b = { b = 2, a = 2 }\nout = a + b\n",
+            "merge-smallest",
+        )
+        self.assertEqual(records(outcome), [("E046", "a")])
+        self.assertEqual(to_json_value(outcome.value), {"out": {"b": 1, "a": 1}})
+
+    def test_an_enclosing_binder_source_is_not_static(self) -> None:
+        outcome = evaluate_source(
+            "let x = [9]\nout = [ [ y for y in x ] for x in [[1, 2]] ]\n", "comp"
+        )
+        self.assertIsNone(outcome.value)
+        self.assertEqual(records(outcome), [("E050", None)])
+        self.assertEqual(outcome.diagnostics[0].span.as_tuple(), (2, 13, 2, 16))
+
+    def test_malformed_clauses_report_e002_at_the_clause_token(self) -> None:
+        for source, span in [
+            ("out = [ x in [1] ]\n", (1, 11, 1, 13)),
+            ("out = [ x, y for y in [1] ]\n", (1, 14, 1, 17)),
+            ("out = [ x for in [1] ]\n", (1, 15, 1, 17)),
+        ]:
+            outcome = evaluate_source(source, "comp")
+            self.assertIsNone(outcome.value)
+            self.assertEqual(records(outcome), [("E002", None)])
+            self.assertEqual(outcome.diagnostics[0].span.as_tuple(), span)
+
 
 if __name__ == "__main__":
     unittest.main()

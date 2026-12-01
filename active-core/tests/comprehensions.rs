@@ -19,7 +19,12 @@ use active_core::{
 
 fn value_json(src: &str) -> serde_json::Value {
     let module = parse(src, "comp").unwrap_or_else(|d| panic!("parse failed: {d:?}"));
-    let engine = Engine::new();
+    // The shipped 100 ms wall budget is a load-dependent backstop; these
+    // assertions are structural (copy bound, nesting, merge shape), so lift
+    // the clock rather than race it on a loaded runner. The budget-specific
+    // tests below set their own engines.
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = 60_000;
     let (value, diags) = engine
         .evaluate(&module)
         .unwrap_or_else(|e| panic!("evaluation failed: {e}"));

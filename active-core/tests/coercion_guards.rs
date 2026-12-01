@@ -9,6 +9,10 @@ fn resilient(src: &str) -> (serde_json::Value, Vec<String>) {
     let module = parse(src, "guards").expect("parse");
     let mut engine = Engine::new();
     engine.resilient = true;
+    // The shipped 100 ms wall budget is a load-dependent backstop; these
+    // are structural healing assertions on small documents, so lift the
+    // clock rather than race it on a loaded runner.
+    engine.budget.max_wall_ms = 60_000;
     let (value, diags) = engine.evaluate(&module).expect("evaluate");
     let json =
         serde_json::from_str(&active_core::convert::value_to_pretty_json(&value)).expect("json");

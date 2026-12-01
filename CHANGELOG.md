@@ -22,9 +22,14 @@ the document head, so a fix is atomic (L-P41) and identical to what
 first publish as healed (a large document keeps its single analysis
 announce), and its healing diagnostics always publish; symbols and
 semantic tokens derive from the healed module and the text, so a hard
-evaluation error never blanks the file. Every `didChange` replaces the
-published set and memo-served diagnostics are re-anchored, so no
-diagnostic is stale. A new `active/analysis` method reports
+evaluation error never blanks the file. The large-document notice is now
+written to the transport before the handler analyses the buffer (LANG-G-006
+was documented as before-blocking but buffered until afterward). Every
+`didChange` replaces the published set and memo-served diagnostics are
+re-anchored, so no diagnostic is stale. Code actions plan only from
+diagnostics the open buffer owns, across every family (healing, extract,
+depends_on, mechanical): an include's findings carry include-local spans
+and never edit the parent buffer. A new `active/analysis` method reports
 `{nodes_walked, memo_hits, nodes_total}`, making the incremental contract
 testable by work done; the graph-keyed substrate swap lands as the
 recorded follow-up commit after Part H (`L-P46: incremental analysis

@@ -2770,16 +2770,25 @@ fn a_large_document_announces_analysis_and_stays_bounded() {
             }
         }),
     );
-    // The notice arrives BEFORE the analysis blocks the loop. Ordering is
-    // proven by receiving it before the diagnostics; the clock is only a
-    // hang guard, generous enough that a loaded runner cannot flake it.
+    // The notice must arrive while the analysis still blocks, not with the
+    // diagnostics. The serve loop writes it before the handler parses the
+    // document, so the client reads it first; the gap is generous (the
+    // analysis of 1.8 MB in a debug build is seconds) and proves the
+    // ordering rather than a machine speed.
     let notice = server.recv_notification("window/showMessage");
+    let announced = started.elapsed();
     assert_eq!(notice["params"]["type"], 3, "info severity: {notice}");
     let message = notice["params"]["message"].as_str().expect("message");
     assert!(message.contains("analysing"), "{message}");
     // Diagnostics follow for the same document (or a budget notice), so the
     // editor ends in a published state.
     let diagnostics = server.recv_notification("textDocument/publishDiagnostics");
+    let published = started.elapsed();
+    assert!(
+        announced + std::time::Duration::from_millis(50) < published,
+        "the announce must precede the blocking analysis: announced {announced:?}, published \
+         {published:?}"
+    );
     assert_eq!(diagnostics["params"]["uri"], serde_json::json!(uri));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(60),
@@ -3018,6 +3027,41 @@ fn a_healed_document_keeps_its_structure_and_a_fatal_error_never_blanks_it() {
     assert!(
         !analysis::semantic_tokens_absolute(&fatal.text).is_empty(),
         "a hard error must not blank the tokens"
+    );
+}
+
+#[test]
+fn an_include_owned_depends_on_action_never_edits_the_parent() {
+    // The include carries the L002 (a table using a `let` without a
+    // depends_on entry); the parent merely includes it. Lint runs on the
+    // merged module, so the record is stamped with the include's file: the
+    // action must not be offered for the parent buffer (L-P46 review).
+    let (_inc_uri, _inc_path) = temp_fixture(
+        "lp46-deps-inc.active",
+        "[server]\ndepends_on = []\nport = max\nlet max = 4\n",
+    );
+    let (main_uri, _main_path) = temp_fixture(
+        "lp46-deps-main.active",
+        "include \"lp46-deps-inc.active\"\ndepends_on = []\n",
+    );
+    let text = std::fs::read_to_string(main_uri.to_file_path().expect("file uri")).expect("read");
+    let doc = analysis::open_doc(main_uri, text, 1, None);
+    let point = lsp_types::Range {
+        start: lsp_types::Position {
+            line: 0,
+            character: 1,
+        },
+        end: lsp_types::Position {
+            line: 0,
+            character: 1,
+        },
+    };
+    let actions = analysis::code_actions(&doc, point);
+    assert!(
+        actions
+            .iter()
+            .all(|action| !action.title.starts_with("Add depends_on entry")),
+        "an include-owned L002 must not edit the parent: {actions:?}"
     );
 }
 

@@ -110,6 +110,13 @@ fn serve(connection: Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
                     }
                 }
                 Message::Notification(note) => {
+                    // LANG-G-006: a large first analysis must be announced
+                    // BEFORE it blocks. The notice goes to the transport
+                    // here, before the handler parses the document; the
+                    // handler's diagnostics follow.
+                    if let Some(announce) = pre_analysis_notice(&note) {
+                        connection.sender.send(announce)?;
+                    }
                     for outgoing in handle_notification(&mut open, &mut published, &mut lru, note) {
                         connection.sender.send(outgoing)?;
                     }
@@ -613,6 +620,33 @@ const MESSAGE_TYPE_INFO: u8 = 3;
 /// (E029) and the evaluator's X-rules; this only removes the silence.
 const LARGE_DOCUMENT_BYTES: usize = 256 * 1024;
 
+/// The pre-analysis announce for a large `didOpen` (LANG-G-006), sent by
+/// the serve loop before the handler runs, so the client sees it while the
+/// analysis is still blocking. A refused or small document yields none.
+fn pre_analysis_notice(note: &lsp_server::Notification) -> Option<Message> {
+    if note.method != "textDocument/didOpen" {
+        return None;
+    }
+    let params: lsp_types::DidOpenTextDocumentParams =
+        serde_json::from_value(note.params.clone()).ok()?;
+    let len = params.text_document.text.len();
+    // Only a document that will actually be analysed: an oversize buffer
+    // is refused by the handler with its own error message, which must
+    // stay first.
+    if len <= LARGE_DOCUMENT_BYTES || len > MAX_DOCUMENT_BYTES {
+        return None;
+    }
+    Some(show_message(
+        MESSAGE_TYPE_INFO,
+        format!(
+            "active: analysing '{}' ({} KiB); large documents take a moment and are bounded by \
+             the parse budget",
+            params.text_document.uri,
+            len / 1024
+        ),
+    ))
+}
+
 /// A client-visible notice (`window/showMessage`): the transport must not
 /// fail silently when it refuses a document.
 fn show_message(kind: u8, message: String) -> Message {
@@ -693,18 +727,10 @@ fn handle_notification(
                     )];
                 }
                 let mut notice = Vec::new();
+                // The large-document announce already went to the transport
+                // in `serve` (before this handler blocks); only the healing
+                // label remains here.
                 let large = params.text_document.text.len() > LARGE_DOCUMENT_BYTES;
-                if large {
-                    notice.push(show_message(
-                        MESSAGE_TYPE_INFO,
-                        format!(
-                            "active: analysing '{}' ({} KiB); large documents take a moment and \
-                             are bounded by the parse budget",
-                            key,
-                            params.text_document.text.len() / 1024
-                        ),
-                    ));
-                }
                 let doc = analysis::open_doc(
                     params.text_document.uri.clone(),
                     params.text_document.text,

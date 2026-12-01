@@ -3575,6 +3575,12 @@ fn convert_actions(doc: &Doc) -> Vec<CodeAction> {
 fn depends_on_actions(doc: &Doc, range: Range) -> Vec<CodeAction> {
     let mut out = Vec::new();
     for diag in doc.lint_diags.iter() {
+        // Lint runs on the merged module; an include-local L002 carries
+        // include spans and must not edit the parent buffer (L-P46
+        // review). The same ownership rule as every other action.
+        if !diag_in_doc(doc, diag) {
+            continue;
+        }
         if diag.code != "L002" {
             continue;
         }

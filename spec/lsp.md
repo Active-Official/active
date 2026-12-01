@@ -83,7 +83,10 @@ framing is where a hostile peer does damage before any analysis runs:
 - **Large-document notice.** Opening a buffer over 256 KiB publishes an
   info `window/showMessage` ("analysing '<uri>' (<n> KiB)") BEFORE the
   analysis blocks the loop, so the editor shows activity during the first
-  publish on a generated document (LANG-G-006). Analysis stays on the
+  publish on a generated document (LANG-G-006). The serve loop writes the
+  notice to the transport before the notification handler runs; an
+  oversize buffer that is refused gets its error message instead, with no
+  analysis announce. Analysis stays on the
   request path and is bounded by the parse budget (E029) and the evaluator
   X-rules; the notice removes the silence, not the work. Measured on the
   reference machine: a 1.8 MB flat document first-published in 3.75 s on an

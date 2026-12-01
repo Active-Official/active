@@ -2972,7 +2972,60 @@ pub fn code_actions(doc: &Doc, range: Range) -> Vec<CodeAction> {
     out.extend(mode_marker_action(doc, range));
     out.extend(annotation_action(doc, range));
     out.extend(repair_plan_action(doc));
+    out.extend(mechanical_actions(doc, range));
     out.sort_by(|a, b| a.title.cmp(&b.title));
+    out
+}
+
+/// Per-diagnostic mechanical fixes from the shipped suggest planner
+/// (spec/lsp.md §5, action 8): a safe `KeyTypo` rename or a `T004` fill
+/// with a static literal default. The directive is the exact line
+/// `active patch` prints; inserting it at the document head (after a BOM)
+/// is the edit the patch engine applies, so one `TextEdit` is atomic
+/// (L-P41). Diagnostics with no mechanical directive get no action.
+fn mechanical_actions(doc: &Doc, range: Range) -> Vec<CodeAction> {
+    let profile = SecretProfile::analyze(&doc.module);
+    let mut out = Vec::new();
+    for diag in action_diags(doc) {
+        let diag_range = diag
+            .span
+            .as_ref()
+            .map(|span| range_of_span(&doc.text, span))
+            .unwrap_or_else(zero_range);
+        if !ranges_touch(diag_range, range) {
+            continue;
+        }
+        for suggestion in active_core::convert::suggest_patches_structured_with_profile(
+            &doc.module,
+            std::slice::from_ref(diag),
+            &profile,
+        ) {
+            let title = match suggestion.kind {
+                active_core::convert::PatchKind::Rename => "Mechanical fix (rename)",
+                active_core::convert::PatchKind::Fill => "Mechanical fix (fill)",
+            };
+            let insert = Position {
+                line: 0,
+                character: line_zero_column(doc),
+            };
+            out.push(CodeAction {
+                title: title.to_string(),
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![to_lsp_diagnostic(&doc.text, diag)]),
+                edit: Some(single_file_edit(
+                    doc.uri.clone(),
+                    TextEdit {
+                        range: Range {
+                            start: insert,
+                            end: insert,
+                        },
+                        new_text: format!("{}\n", suggestion.directive),
+                    },
+                )),
+                ..Default::default()
+            });
+        }
+    }
     out
 }
 
@@ -3708,6 +3761,18 @@ pub fn explain_snapshot(doc: &Doc) -> JsonValue {
 /// Debugger bridge (spec/debug.md): the redacted step trace for the
 /// open document, truncated through an optional breakpoint selector.
 /// Runs the shipped evaluator - the server never re-implements a walk.
+/// Work done by the last analysis of this document (L-P46): the walk's
+/// node count, the memo hits, and the arena size. Tests assert incremental
+/// behaviour by work done, never by timing. The counts come from the
+/// existing memo, so the L-P30 substrate swap keeps this contract.
+pub fn analysis_snapshot(doc: &Doc) -> JsonValue {
+    serde_json::json!({
+        "nodes_walked": doc.memo.last_eval_count,
+        "memo_hits": doc.memo.last_memo_hits,
+        "nodes_total": doc.module.arena.len(),
+    })
+}
+
 pub fn steps_snapshot(doc: &Doc, selector: Option<&str>) -> JsonValue {
     // Hermetic like every other analysis surface: the server never reads
     // the ambient environment (spec/lsp.md §1), so a step cannot show a

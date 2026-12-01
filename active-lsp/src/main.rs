@@ -405,6 +405,20 @@ fn handle_request(open: &mut HashMap<String, Doc>, req: Request) -> Option<Respo
             }
             Some(Response::new_ok(req.id, descriptor))
         }
+        // Work done by the last analysis (L-P46): the walk's node count,
+        // memo hits, and arena size, so a client or test can assert
+        // incremental behaviour by work done rather than timing.
+        "active/analysis" => {
+            let Some(uri) = text_doc_uri(&req.params) else {
+                return Some(Response::new_err(
+                    req.id,
+                    ErrorCode::InvalidParams as i32,
+                    "active/analysis needs {textDocument: {uri}}".to_string(),
+                ));
+            };
+            let result = doc_at(open, &uri).map(analysis::analysis_snapshot);
+            Some(Response::new_ok(req.id, result))
+        }
         // Deterministic repair guidance for every live diagnostic
         // (GAP-CLOSURE §2.4): the tooling bridge over `active explain`.
         "active/explain" => {
@@ -679,7 +693,8 @@ fn handle_notification(
                     )];
                 }
                 let mut notice = Vec::new();
-                if params.text_document.text.len() > LARGE_DOCUMENT_BYTES {
+                let large = params.text_document.text.len() > LARGE_DOCUMENT_BYTES;
+                if large {
                     notice.push(show_message(
                         MESSAGE_TYPE_INFO,
                         format!(
@@ -696,6 +711,22 @@ fn handle_notification(
                     params.text_document.version,
                     None,
                 );
+                // L-P46: a healed tree is shown as healed. The healing
+                // diagnostics are published on every pass; this one-time
+                // notice names the fact at first publish so an editor or
+                // user cannot mistake recovered structure for authored. A
+                // large document already got its own announce above, so the
+                // label would only stack a second info on the latency path.
+                if !large && !doc.module.healing.is_empty() {
+                    notice.push(show_message(
+                        MESSAGE_TYPE_INFO,
+                        format!(
+                            "active: '{key}' was recovered from {} parse notice(s); showing the \
+                             healed tree (diagnostics name each repair)",
+                            doc.module.healing.len()
+                        ),
+                    ));
+                }
                 let mut outgoing = notice;
                 outgoing.extend(publish_all(open, published, &key, &doc, Some(version)));
                 outgoing.extend(remember(open, published, lru, key, doc));

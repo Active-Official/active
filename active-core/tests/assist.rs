@@ -160,7 +160,7 @@ fn suggest_float_fill_keeps_decimal_point() {
 }
 
 #[test]
-fn suggest_emits_nothing_without_exact_mapping() {
+fn suggest_skips_unsafe_and_unmapped_shapes() {
     // Unsafe typo (no safe repair) and bare T003 (no directive form).
     let (module, diags) = strict_diags(
         "schema = { closed = true, host = String, contact = String(format = \"email\") }\nhots = \"x\"\ncontact = \"not-an-email\"\n",
@@ -174,8 +174,10 @@ fn suggest_emits_nothing_without_exact_mapping() {
         !patches.iter().any(|p| p.contains("contact")),
         "T003 has no directive form: {patches:?}"
     );
-    // H005 informational typos (diagnostic path already fixed) yield
-    // nothing: there is no rename left to emit.
+    // H005 names the FIXED path while the authored source still carries
+    // the typo; the planner resolves the parent from the fixed leaf and
+    // emits the same rename a T005 would (L-P46: the LSP heals before
+    // analysis, so H005 is the shape its quick fix sees).
     use active_core::diag::{Diagnostic, Repair, RepairKind, Severity};
     let fixed = Diagnostic {
         severity: Severity::Info,
@@ -196,7 +198,8 @@ fn suggest_emits_nothing_without_exact_mapping() {
         file: None,
     };
     let (module, _) = strict_diags("port = 1\n");
-    assert!(suggest_patches(&module, &[fixed]).is_empty());
+    let patches = suggest_patches(&module, &[fixed]);
+    assert_eq!(patches, vec!["@rename(\"hots\", \"host\")".to_string()]);
 }
 
 #[test]

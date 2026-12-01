@@ -144,28 +144,27 @@ fn rename_for(
             repair.suggested.clone(),
         ))
     } else {
+        // Two shapes carry the same repair. An authored diagnostic (T005)
+        // names the WRONG key, so the diagnostic path ends in
+        // `repair.original`. A resilient healing record (H005) names the
+        // fixed path, so it ends in `repair.suggested`. Both resolve
+        // against the same parent, and the directive is identical
+        // (round-21 follow-up for L-P46: the LSP heals typos, so it only
+        // ever sees the H005 shape).
         let path = d.path.as_ref()?;
-        let parent = path.strip_suffix(&repair.original).and_then(|p| {
-            let p = p.strip_suffix('.')?;
-            if p.is_empty() {
-                None
-            } else {
-                Some(p)
-            }
-        });
-        match parent {
-            Some(p) => Some((
-                path.clone(),
-                path.clone(),
-                format!("{p}.{}", repair.suggested),
-            )),
-            None if path == &repair.original => Some((
-                repair.original.clone(),
-                repair.original.clone(),
-                repair.suggested.clone(),
-            )),
-            None => None,
-        }
+        let (parent, leaf) = match path.rsplit_once('.') {
+            Some((parent, leaf)) => (Some(parent), leaf),
+            None => (None, path.as_str()),
+        };
+        let join = |key: &str| parent.map_or_else(|| key.to_string(), |p| format!("{p}.{key}"));
+        let (from, to) = if leaf == repair.original {
+            (path.clone(), join(&repair.suggested))
+        } else if leaf == repair.suggested {
+            (join(&repair.original), path.clone())
+        } else {
+            return None;
+        };
+        Some((from.clone(), from, to))
     };
     let (path, from, to) = built?;
     // Never suggest a rename into or out of root metadata: the applier
@@ -388,6 +387,49 @@ mod tests {
             confidence: 1.0,
             file: None,
         }
+    }
+
+    #[test]
+    fn a_healed_key_typo_yields_the_same_rename() {
+        // The LSP heals typos, so its diagnostic (H005) carries the FIXED
+        // path. The planner must still produce the same directive an
+        // authored T005 would (L-P46).
+        let module = crate::parse(
+            "schema = { host = String }\nHost = \"x\"\n",
+            "suggest-healed",
+        )
+        .expect("parses");
+        let profile = crate::secret::SecretProfile::analyze(&module);
+        let healed = |path: &str| Diagnostic {
+            severity: Severity::Warning,
+            code: "H005".to_string(),
+            message: "renamed key 'Host' to 'host'".to_string(),
+            path: Some(path.to_string()),
+            span: None,
+            repair: Some(crate::diag::Repair {
+                original: "Host".to_string(),
+                suggested: "host".to_string(),
+                kind: RepairKind::KeyTypo,
+                safe: true,
+                side_effects: Vec::new(),
+                goal: None,
+                steps: Vec::new(),
+            }),
+            confidence: 1.0,
+            file: None,
+        };
+        for path in ["host", "Host"] {
+            let out = suggest_patches_structured_with_profile(&module, &[healed(path)], &profile);
+            assert_eq!(out.len(), 1, "{path}: {out:?}");
+            assert_eq!(out[0].directive, "@rename(\"Host\", \"host\")");
+            assert_eq!(out[0].path, "Host");
+        }
+        // The nested shape resolves against the parent.
+        let nested =
+            suggest_patches_structured_with_profile(&module, &[healed("server.host")], &profile);
+        assert_eq!(nested.len(), 1, "{nested:?}");
+        assert_eq!(nested[0].directive, "@rename(\"server.Host\", \"host\")");
+        assert_eq!(nested[0].path, "server.Host");
     }
 
     #[test]

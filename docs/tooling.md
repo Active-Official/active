@@ -10,11 +10,15 @@ machine-output shapes with a committed schema are pinned in
 diagnostics, hover, definition, references, rename, completion (schema
 fields, lets, literals, units, mode/capability keys), code actions
 (healing, extract-let, style conversion, depends_on, mode marker,
-`@ai_immutable`, multi-step repair plan), inlay hints, semantic tokens
+`@ai_immutable`, multi-step repair plan, and the per-diagnostic
+mechanical fix), inlay hints, semantic tokens
 (keyword/string/number/comment/property/variable/operator plus custom
 `secret`, `mode`, `contentAddressed`, `schema`), full and range
 formatting, document and workspace symbols, and the custom
-`active/graph`, `active/impact`, `active/why` methods.
+`active/graph`, `active/impact`, `active/why`, and `active/analysis`
+methods. A healed document is announced once at first publish and always
+publishes its healing diagnostics; a mechanical fix inserts the exact
+`@rename`/`@patch` directive `active patch` would print.
 
 Analysis is hermetic (no ambient environment) and budgeted on both
 halves; a trip publishes a coded diagnostic instead of hanging: E029 when

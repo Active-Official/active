@@ -291,6 +291,33 @@ determinism.
    declarations and keys are never copied into the buffer; a repair
    may write a value derived from an included schema (for example its
    default), exactly as `active repair` does.
+8. **Mechanical fix** — for a diagnostic at the range whose repair the
+   shipped `suggest` planner turns into a directive: a safe `KeyTypo`
+   repair (`Mechanical fix (rename)`, `@rename`) or a `T004` missing key
+   with a static literal schema default (`Mechanical fix (fill)`,
+   `@patch`). The planner is the one `active patch` uses, run under the
+   server's hermetic profile, so an action never offers a directive the
+   CLI would refuse; a default that copies an environment or profile
+   value is withheld. The server heals typos and fills defaults before
+   publishing (`H005`/`W005`), so on its own analysis the rename appears
+   from the `H005` repair and a `T004` fill appears only when such a
+   diagnostic is present. The action proposes; the client applies one
+   `WorkspaceEdit` with one `TextEdit` (the directive inserted at the
+   document head, after a BOM), so a fix is atomic (L-P41).
+   Non-mechanical diagnostics get no action rather than a guessed one.
+
+**Recovery rendering.** A parse error yields the healed tree plus its
+healing diagnostics; symbols and semantic tokens describe the healed
+module and the text, and the healing diagnostics are always published,
+so a healed tree is never reported clean. At first publish of a healed
+document (below the large-document announce threshold) the server sends
+one `window/showMessage` `INFO` naming the recovery-notice count; a large
+document keeps its single analysis announce. A hard evaluation error
+leaves `value` absent (value-derived features answer nothing) while
+symbols and tokens still come from the module and text, so the file is
+never blank. Every `didChange` replaces the published set for the
+document; memo-served diagnostics are re-anchored to current spans, so no
+diagnostic is stale.
 
 ## 5.1 Formatting
 
@@ -334,7 +361,7 @@ encoding per LSP; legend fixed in the server.
 
 ## 8. Custom tooling methods
 
-The server answers six namespaced request methods besides standard LSP.
+The server answers seven namespaced request methods besides standard LSP.
 They exist so an editor or agent can use the same machine contracts as
 the CLI without shelling out. Every method returns a success response
 with a JSON payload, or an error response with `InvalidParams` for a
@@ -348,6 +375,7 @@ malformed request — never silence.
 | `active/capability` | `{}` or `{requireMajor: N}` | the embedded capability descriptor; a major mismatch is `InvalidParams` (fail closed) |
 | `active/explain` | `{textDocument: {uri}}` | the structured explanation array (`code`, `path`, `span`, `guidance`) for every live diagnostic |
 | `active/debug/steps` | `{textDocument: {uri}, breakpoint?: string}` | `{breakpoint, matched, total_steps, steps}` — the redacted step trace, truncated through the same selectors as `active debug` |
+| `active/analysis` | `{textDocument: {uri}}` | `{nodes_walked, memo_hits, nodes_total}` — work done by the last analysis, so incremental behaviour is asserted by work done rather than timing |
 
 Rules:
 

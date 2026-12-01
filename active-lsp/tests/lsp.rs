@@ -2847,3 +2847,325 @@ fn a_uri_with_a_remote_host_is_refused_before_it_reaches_the_map() {
     );
     server.shutdown();
 }
+
+// ------------------------------------------------------------------
+// L-P46: mechanical quick fixes, work-done, and recovery rendering.
+// ------------------------------------------------------------------
+
+#[test]
+fn mechanical_fix_rename_offers_the_patch_directive() {
+    let doc = open_untitled(
+        "mechrename",
+        "schema = { closed = true, host = String }\nHost = \"x\"\n",
+    );
+    let diags = analysis::diagnostics_for(&doc);
+    // The parser heals the typo (H005) in place of a T005; the repair is
+    // still the mechanical KeyTypo the planner turns into a rename.
+    let typo = diags
+        .iter()
+        .find(|d| match &d.code {
+            Some(lsp_types::NumberOrString::String(code)) => code == "H005",
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("H005: {diags:?}"));
+    let actions = analysis::code_actions(&doc, typo.range);
+    let action = actions
+        .iter()
+        .find(|action| action.title == "Mechanical fix (rename)")
+        .unwrap_or_else(|| panic!("mechanical rename: {actions:?}"));
+    let edits: Vec<(lsp_types::Range, String)> = action
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.changes.as_ref())
+        .expect("changes")
+        .values()
+        .flatten()
+        .map(|edit| (edit.range, edit.new_text.clone()))
+        .collect();
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(
+        edits[0].0.start,
+        lsp_types::Position {
+            line: 0,
+            character: 0
+        }
+    );
+    assert_eq!(edits[0].1, "@rename(\"Host\", \"host\")\n");
+    // Applying the directive repairs the document.
+    let fixed = apply_edits(&doc.text, &edits);
+    let reopened = open_untitled("mechrename2", &fixed);
+    let after = analysis::diagnostics_for(&reopened);
+    assert!(
+        after.iter().all(|d| match &d.code {
+            Some(lsp_types::NumberOrString::String(code)) => code != "H005",
+            _ => true,
+        }),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn mechanical_fix_fill_offers_the_static_default() {
+    // The resilient server fills the default (W005) instead of publishing a
+    // T004, so this handler-level fixture carries the strict diagnostic the
+    // planner consumes; the directive and its application are real.
+    let mut doc = open_untitled("mechfill", "schema = { port = Int(default = 8080) }\n");
+    doc.eval_diags.push(active_core::Diagnostic {
+        severity: active_core::Severity::Error,
+        code: "T004".to_string(),
+        message: "schema violation at \'port\': missing required key".to_string(),
+        path: Some("port".to_string()),
+        span: Some(active_core::diag::Span {
+            line: 1,
+            column: 19,
+            end_line: 1,
+            end_column: 22,
+        }),
+        repair: None,
+        confidence: 1.0,
+        file: None,
+    });
+    let diags = analysis::diagnostics_for(&doc);
+    let missing = diags
+        .iter()
+        .find(|d| match &d.code {
+            Some(lsp_types::NumberOrString::String(code)) => code == "T004",
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("T004: {diags:?}"));
+    let actions = analysis::code_actions(&doc, missing.range);
+    let action = actions
+        .iter()
+        .find(|action| action.title == "Mechanical fix (fill)")
+        .unwrap_or_else(|| panic!("mechanical fill: {actions:?}"));
+    let edits: Vec<(lsp_types::Range, String)> = action
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.changes.as_ref())
+        .expect("changes")
+        .values()
+        .flatten()
+        .map(|edit| (edit.range, edit.new_text.clone()))
+        .collect();
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(edits[0].1, "@patch(\"port\", 8080)\n");
+    let fixed = apply_edits(&doc.text, &edits);
+    let reopened = open_untitled("mechfill2", &fixed);
+    let after = analysis::diagnostics_for(&reopened);
+    assert!(
+        after.iter().all(|d| match &d.code {
+            Some(lsp_types::NumberOrString::String(code)) => code != "T004" && code != "W005",
+            _ => true,
+        }),
+        "the explicit fill must satisfy strict explicitness: {after:?}"
+    );
+}
+
+#[test]
+fn a_non_mechanical_diagnostic_gets_no_mechanical_fix() {
+    let doc = open_untitled("mechnone", "schema = { port = Int }\nport = \"nope\"\n");
+    let diags = analysis::diagnostics_for(&doc);
+    let typed = diags
+        .iter()
+        .find(|d| match &d.code {
+            Some(lsp_types::NumberOrString::String(code)) => code == "T002",
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("T002: {diags:?}"));
+    let actions = analysis::code_actions(&doc, typed.range);
+    assert!(
+        actions
+            .iter()
+            .all(|action| !action.title.starts_with("Mechanical fix")),
+        "a semantic failure gets no guessed fix: {actions:?}"
+    );
+}
+
+#[test]
+fn analysis_snapshot_reports_work_done() {
+    let mut doc = open_untitled("analysis", "port = 8080\nkeep = 1\n");
+    let cold = analysis::analysis_snapshot(&doc);
+    let total = cold["nodes_total"].as_u64().expect("nodes_total");
+    assert!(total > 0, "{cold}");
+    assert!(cold["nodes_walked"].as_u64().expect("nodes_walked") > 0);
+    assert_eq!(cold["memo_hits"].as_u64(), Some(0), "{cold}");
+    // The unchanged document reuses the memo: a warm analysis is a hit.
+    let memo = std::mem::take(&mut doc.memo);
+    let warm = analysis::open_doc(doc.uri.clone(), doc.text.clone(), 2, Some(memo));
+    let snapshot = analysis::analysis_snapshot(&warm);
+    assert!(
+        snapshot["memo_hits"].as_u64().expect("memo_hits") > 0,
+        "{snapshot}"
+    );
+    assert!(
+        snapshot["nodes_walked"].as_u64().expect("nodes_walked")
+            < snapshot["nodes_total"].as_u64().expect("nodes_total"),
+        "a warm run must walk less than the whole document: {snapshot}"
+    );
+}
+
+#[test]
+fn a_healed_document_keeps_its_structure_and_a_fatal_error_never_blanks_it() {
+    let healed = open_untitled("healshape", "port = \"abc\nkeep = 1\n");
+    assert!(!analysis::document_symbols(&healed).is_empty());
+    assert!(!analysis::semantic_tokens_absolute(&healed.text).is_empty());
+    let fatal = open_untitled("fatalshape", "a = b\nb = a\nkeep = 1\n");
+    assert!(fatal.value.is_none(), "a cycle is a hard failure");
+    assert!(
+        !analysis::document_symbols(&fatal).is_empty(),
+        "a hard error must not blank the outline"
+    );
+    assert!(
+        !analysis::semantic_tokens_absolute(&fatal.text).is_empty(),
+        "a hard error must not blank the tokens"
+    );
+}
+
+#[test]
+fn a_healed_document_is_announced_at_first_publish() {
+    let mut server = Framed::spawn();
+    let init = server.request(
+        "initialize",
+        serde_json::json!({"processId": null, "capabilities": {}}),
+    );
+    assert!(init.get("result").is_some(), "{init}");
+    server.notify("initialized", serde_json::json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({
+            "textDocument": {
+                "uri": "untitled:healed",
+                "languageId": "active",
+                "version": 1,
+                "text": "port = \"abc\n",
+            }
+        }),
+    );
+    let info = server.recv_notification("window/showMessage");
+    assert_eq!(info["params"]["type"], 3, "{info}");
+    assert!(
+        info["params"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("healed"),
+        "{info}"
+    );
+    let publish = server.recv_notification("textDocument/publishDiagnostics");
+    let diagnostics = publish["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"].as_str().unwrap_or_default().starts_with('H')),
+        "the healing diagnostic must publish: {publish}"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn a_change_publishes_the_new_set_without_the_old_code() {
+    let (uri, _path) = temp_fixture(
+        "lp46-stale.active",
+        "schema = { port = Int }\nport = \"nope\"\n",
+    );
+    let uri_text = uri.to_string();
+    let mut server = Framed::spawn();
+    server.request(
+        "initialize",
+        serde_json::json!({"processId": null, "capabilities": {}}),
+    );
+    server.notify("initialized", serde_json::json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({
+            "textDocument": {
+                "uri": uri_text,
+                "languageId": "active",
+                "version": 1,
+                "text": "schema = { port = Int }\nport = \"nope\"\n",
+            }
+        }),
+    );
+    let first = server.recv_notification("textDocument/publishDiagnostics");
+    assert!(
+        first["params"]["diagnostics"]
+            .as_array()
+            .is_some_and(|diags| diags.iter().any(|d| d["code"] == "T002")),
+        "{first}"
+    );
+    server.notify(
+        "textDocument/didChange",
+        serde_json::json!({
+            "textDocument": {"uri": uri_text, "version": 2},
+            "contentChanges": [{"text": "schema = { port = Int }\nport = 8080\n"}],
+        }),
+    );
+    let second = server.recv_notification("textDocument/publishDiagnostics");
+    assert!(
+        second["params"]["diagnostics"]
+            .as_array()
+            .is_some_and(|diags| diags.iter().all(|d| d["code"] != "T002")),
+        "the pre-change diagnostic must be withdrawn: {second}"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn active_analysis_reports_work_done_over_stdio() {
+    // A 1,001-line config: one leaf edit must not re-walk the document.
+    let mut text = String::new();
+    for i in 0..1000 {
+        text.push_str(&format!("k{i} = {i}\n"));
+    }
+    text.push_str("leaf = 0\n");
+    let text_edited = text.replace("leaf = 0\n", "leaf = 1\n");
+    let (uri, _path) = temp_fixture("lp46-analysis.active", &text);
+    let uri_text = uri.to_string();
+    let mut server = Framed::spawn();
+    server.request(
+        "initialize",
+        serde_json::json!({"processId": null, "capabilities": {}}),
+    );
+    server.notify("initialized", serde_json::json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({
+            "textDocument": {
+                "uri": uri_text,
+                "languageId": "active",
+                "version": 1,
+                "text": text,
+            }
+        }),
+    );
+    let cold = server.request(
+        "active/analysis",
+        serde_json::json!({"textDocument": {"uri": uri_text}}),
+    );
+    assert!(
+        cold["result"]["nodes_total"].as_u64().expect("nodes_total") > 0,
+        "{cold}"
+    );
+    assert!(cold["result"]["memo_hits"].as_u64().is_some(), "{cold}");
+    server.notify(
+        "textDocument/didChange",
+        serde_json::json!({
+            "textDocument": {"uri": uri_text, "version": 2},
+            "contentChanges": [{"text": text_edited}],
+        }),
+    );
+    let warm = server.request(
+        "active/analysis",
+        serde_json::json!({"textDocument": {"uri": uri_text}}),
+    );
+    let walked = warm["result"]["nodes_walked"]
+        .as_u64()
+        .expect("nodes_walked");
+    let total = warm["result"]["nodes_total"].as_u64().expect("nodes_total");
+    assert!(
+        walked < total,
+        "an edit must not re-walk the whole document: {warm}"
+    );
+    server.shutdown();
+}

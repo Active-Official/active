@@ -10,6 +10,26 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P46 (recovery + quick fixes): the tree stays visible, the fix is one action
+
+The language server surfaces the shipped `suggest` planner as an eighth
+code action, **Mechanical fix**: a safe `KeyTypo` repair yields the exact
+`@rename` directive (from the authored `T005` shape or the healed `H005`
+shape the server actually sees), and a `T004` missing key with a static
+schema default yields `@patch`. One `TextEdit` inserts the directive at
+the document head, so a fix is atomic (L-P41) and identical to what
+`active patch` prints. A parse-recovered document is announced once at
+first publish as healed (a large document keeps its single analysis
+announce), and its healing diagnostics always publish; symbols and
+semantic tokens derive from the healed module and the text, so a hard
+evaluation error never blanks the file. Every `didChange` replaces the
+published set and memo-served diagnostics are re-anchored, so no
+diagnostic is stale. A new `active/analysis` method reports
+`{nodes_walked, memo_hits, nodes_total}`, making the incremental contract
+testable by work done; the graph-keyed substrate swap lands as the
+recorded follow-up commit after Part H (`L-P46: incremental analysis
+(after L-P30)`). No diagnostic code is added.
+
 ### L-P21: merge contracts and blame
 
 L-P09's merge already records, per path, which source won and which were

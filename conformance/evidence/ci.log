@@ -343,3 +343,35 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
     official  CI 46551157444 success   Conformance 46551158165 success
               CodSpeed 46551157836 success  Fuzz 46551157636 success
               Miri 46551157533 success
+
+  182a86b  (L-P30 substrate + style fix)
+    origin    CI 46715221126 success   Conformance 46715220941 success
+              CodSpeed 46715220901 success  Fuzz 46715220998 success
+              Miri 46715221031 success
+    official  CI 46715230081 success (macOS jobs requeued after runner-capacity
+              cancellations)  Conformance 46715230009 success
+              CodSpeed 46715230365 success  Fuzz 46715229761 success
+              Miri 46715229860 success
+
+  8888421  (L-P30 content; superseded by the style fix)
+    format gates failed on a single trailing blank line; all other jobs and
+    both Conformance/CodSpeed/Miri/Fuzz legs passed. Fixed in 182a86b.
+
+  f9829d2  (L-P46 incremental follow-up; docs/tests only)
+    see the live runs recorded at the end of this file
+
+  3701bdb  (work-done analysed-arena fix; final L-P30/L-P46 head)
+    origin    CI 46750347078 success   Conformance 46750347272 success
+              CodSpeed 46750347041 success  Fuzz 46750347399 success
+              Miri 46750347130 success
+    official  CI 46750356629 success (macOS format gate requeued after runner
+              capacity cancellations)  Conformance 46750356617 success
+              CodSpeed 46750356329 success  Fuzz 46750356029 success
+              Miri 46750356574 success
+
+  f9829d2  (L-P46 incremental follow-up; docs/tests only)
+    official all workflows success; origin green except the macOS lint gate,
+    which GitHub canceled for runner capacity. Superseded by 3701bdb.
+
+  8888421  (L-P30 content; superseded by the style fix 182a86b)
+    format gates failed on one trailing blank line; all other jobs green.

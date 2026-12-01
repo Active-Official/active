@@ -8,16 +8,16 @@ SHA-256 pin for each unchanged artifact.
 
 | Artifact | Command | SHA-256 (first 16 hex) | Outcome |
 |---|---|---|---|
-| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `9ccceb0` (2026-12-01); `ok: true`, `secret_leak: false`, `parity: []`, 11 pass and 17 toolchain-absent skips on this host |
+| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `3701bdb` (2026-12-01, L-P30 + work-done fix); `ok: true`, `secret_leak: false`, `parity: []`, 11 pass and 17 toolchain-absent skips on this host (byte-identical to the `9ccceb0` capture) |
 | `codegen.log` | `python conformance/evidence/codegen_check.py` | `E5FC6797C82C14FA` | byte-identical to the `56ef612` capture; `CODEGEN: ALL PASS` |
 | `output-schema.log` | `python conformance/evidence/output_schema_check.py` | `1647A4418EF38296` | regenerated for L-P16 (2026-11-18); 11/11 outputs (diff, plan, and plan-receipt added) |
 | `catalog-diff.log` | `python conformance/evidence/catalog_diff.py` | `D5A909141B29AC94` | byte-identical to the `e06df6d` capture; 89/90/0 |
 | `agentkit-eval.json` / `agentkit.log` | `python agent-kit/eval/run.py --out conformance/evidence/agentkit-eval.json` | `1B40F36277FE5158` | byte-identical to the `204af76` capture; `ok: true` |
-| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `96BDDA786990E934` (`.json`), `703603186CE5B319` (`.log`) | regenerated at `9ccceb0` (2026-12-01, L-P21 + rounds 20-23); 28/28 pass, 0 skipped, 91 cases / 12 pinned |
-| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `4FDCFD04D0E44FA9` | regenerated at `9ccceb0` (2026-12-01); 4,348 tests, every exit 0 |
+| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `96BDDA786990E934` (`.json`), `12BE4DD048A6487D` (`.log`) | regenerated at `3701bdb` (2026-12-01, L-P30 + work-done fix); 28/28 pass, 0 skipped, 91 cases / 12 pinned |
+| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `238241F61ADA9626` | regenerated at `3701bdb` (2026-12-01, L-P30 + work-done fix); 4,367 tests, every exit 0 |
 | `harness-tests.log` | `test_run.py`, `test_diff_vectors.py`, `run.py --self-check`, `test_capability.py`, `test_short_circuit.py` | - | regenerated |
 | `miri.log` | `cargo +nightly miri test -p active-core --lib trace::` and `--lib blob` | - | regenerated; 3/3 and 3/3 |
-| `binding-proof.log` | `python bindings/python/test_active.py` | `1CF2682E7ADF7E6B` | regenerated at `9ccceb0`; 11/11 |
+| `binding-proof.log` | `python bindings/python/test_active.py` | `47D33DBA5B09B35B` | regenerated at `3701bdb`; 11/11 |
 | `ci.log` | `gh run list` / `gh run view` on both remotes | - | updated with each pushed tree's verdicts |
 | `packaging-audit.log` | `pwsh -NoProfile -File conformance/evidence/packaging_audit.ps1` | - | regenerated; `PACKAGING-AUDIT: PASS` |
 
@@ -89,3 +89,40 @@ and the zero-SKIP container harness were re-run at this head:
   suites (166 lib, 19 contracts, 31 incremental, 142 secrets, 34
   format-roundtrip) and the differential (91/91 corpus + 300/300 Monte
   Carlo) passed. CI is green on both remotes at this head.
+
+## Evidence refresh 2026-12-01 (L-P30 node-keyed substrate)
+
+`182a86b` (content `8888421`, tree `6fc1c19`) replaced the incremental
+memo substrate: node-keyed entries, local/eval fingerprints,
+reachability invalidation (tables included), in-order dispatch, per-node
+LRU. Core evaluation paths are touched, so the full battery was re-run:
+
+- host harness: `E17E54DA2C9D8C4E...`, `ok: true`, no leak, parity
+  empty, 11 pass / 17 toolchain-absent skips (byte-identical to the
+  L-P21 capture).
+- container harness (image `active-all-toolchains:phase2`): 28/28 pass,
+  0 skipped, 91 cases / 12 pinned; `container-harness.json`
+  `96BDDA786990E934...`, `.log` `CA2A6BF80429D001...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,366 tests
+  (`8304AD83B892D776...`).
+- binding proof: Python 11/11 (`70ECC04D89AD88FD...`).
+- Differential: 91/91 corpus + 300/300 Monte Carlo, zero divergences;
+  incremental tests 34/34 including warm/cold order and the saturated
+  conflict cap; the L-P46 work-done contract is pinned under the
+  substrate (a warm reopen walks only nodes without a stable
+  fingerprint).
+
+## Evidence refresh 2026-12-01 (work-done total follow-up)
+
+`3701bdb` (tree `c174610`) adds the analysed-arena work-done total
+(`IncrementalMemo::last_nodes_total`, reported by `analysis_snapshot`);
+the harness/container outcomes are unchanged, but the whole battery was
+re-run at this head:
+
+- host harness: `E17E54DA2C9D8C4E...` (byte-identical), 11 pass / 17
+  toolchain-absent skips.
+- container harness: 28/28 pass, 0 skipped, 91 cases / 12 pinned;
+  `container-harness.json` `96BDDA786990E934...`, `.log`
+  `12BE4DD048A6487D...`.
+- gates.log: 4,367 tests, every exit 0 (`238241F61ADA9626...`).
+- binding proof: 11/11 (`47D33DBA5B09B35B...`).

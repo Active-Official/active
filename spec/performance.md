@@ -103,7 +103,8 @@ test does exactly that):
   directives - are evaluated and counted as walked on every call.
   Demand-excluded nodes and check predicates are outside both.
   `active/analysis` reports the two counters plus `nodes_total` (the
-  arena size).
+  arena the walk analysed: the desugared module when a comprehension
+  expanded).
 - Served diagnostics are re-anchored: memo entries hold
   diagnostics (with positions) from an earlier parse, so the
   hit path rewrites each served diagnostic's span/file from

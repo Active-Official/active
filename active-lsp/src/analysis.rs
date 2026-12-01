@@ -2948,10 +2948,15 @@ fn ranges_touch(a: Range, b: Range) -> bool {
 /// (hard failures converted), lint. Healing rides inside the
 /// evaluation records (merged once — see `diagnostics_for`).
 fn action_diags(doc: &Doc) -> impl Iterator<Item = &Diagnostic> {
+    // Only diagnostics the open buffer owns. An include's diagnostic is
+    // published under the include's URI with include-local spans; an
+    // action built from it would range against this buffer's text and
+    // write into the wrong document (L-P46 review).
     doc.parse_diags
         .iter()
         .chain(doc.eval_diags.iter())
         .chain(doc.lint_diags.iter())
+        .filter(move |diagnostic| diag_in_doc(doc, diagnostic))
 }
 
 /// Quickfix actions at a request range: healing repairs, extract

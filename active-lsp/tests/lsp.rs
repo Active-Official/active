@@ -3169,3 +3169,46 @@ fn active_analysis_reports_work_done_over_stdio() {
     );
     server.shutdown();
 }
+
+#[test]
+fn actions_ignore_diagnostics_owned_by_an_include() {
+    let (_inc_uri, _inc_path) = temp_fixture(
+        "lp46-actinc.active",
+        "schema = { closed = true, host = String }\nHost = \"x\"\n",
+    );
+    let (main_uri, _main_path) = temp_fixture(
+        "lp46-actmain.active",
+        "include \"lp46-actinc.active\"\nkeep = 1\n",
+    );
+    let text = std::fs::read_to_string(main_uri.to_file_path().expect("file uri")).expect("read");
+    let doc = analysis::open_doc(main_uri.clone(), text, 1, None);
+    let everything = lsp_types::Range {
+        start: lsp_types::Position {
+            line: 0,
+            character: 0,
+        },
+        end: lsp_types::Position {
+            line: 10,
+            character: 0,
+        },
+    };
+    let actions = analysis::code_actions(&doc, everything);
+    assert!(
+        actions
+            .iter()
+            .all(|action| !action.title.starts_with("Mechanical fix")),
+        "an include-owned repair must not target the parent buffer: {actions:?}"
+    );
+    // Control: the same typo in the open buffer does offer the fix.
+    let own = open_untitled(
+        "lp46-own",
+        "schema = { closed = true, host = String }\nHost = \"x\"\n",
+    );
+    let own_actions = analysis::code_actions(&own, everything);
+    assert!(
+        own_actions
+            .iter()
+            .any(|action| action.title == "Mechanical fix (rename)"),
+        "{own_actions:?}"
+    );
+}

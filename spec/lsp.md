@@ -231,8 +231,10 @@ All `quickfix`-kind, scoped to the document, applied as workspace
 edits. Diagnostics are recomputed from the document (never trusted
 from the client's context, which may be stale); an action fires
 when the request range touches a qualifying diagnostic's range
-(cursor point or selection overlap). Actions sort by title for
-determinism.
+(cursor point or selection overlap). Only diagnostics the open buffer
+owns are planned: an include's findings publish under the include's URI
+with include-local spans, so they never target the parent buffer's text.
+Actions sort by title for determinism.
 
 1. **Apply healing** — for H-diagnostics at the range whose repair
    confidence is ≥ 0.95 (auto-apply tier) *and* whose repair is

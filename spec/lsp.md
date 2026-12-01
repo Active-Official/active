@@ -380,7 +380,7 @@ malformed request — never silence.
 | `active/capability` | `{}` or `{requireMajor: N}` | the embedded capability descriptor; a major mismatch is `InvalidParams` (fail closed) |
 | `active/explain` | `{textDocument: {uri}}` | the structured explanation array (`code`, `path`, `span`, `guidance`) for every live diagnostic |
 | `active/debug/steps` | `{textDocument: {uri}, breakpoint?: string}` | `{breakpoint, matched, total_steps, steps}` — the redacted step trace, truncated through the same selectors as `active debug` |
-| `active/analysis` | `{textDocument: {uri}}` | `{nodes_walked, memo_hits, nodes_total}` — work done by the last analysis, so incremental behaviour is asserted by work done rather than timing |
+| `active/analysis` | `{textDocument: {uri}}` | `{nodes_walked, memo_hits, nodes_total}` — work done by the last analysis, so incremental behaviour is asserted by work done rather than timing. Under the node-keyed substrate (spec/performance.md §2), `memo_hits` is the served-node count; an unchanged document walks only nodes with no stable fingerprint (schema nodes and patch directives) and serves every other value node |
 
 Rules:
 

@@ -98,9 +98,10 @@ test does exactly that):
   diagnostics and replayed charges in the same order a cold run produces;
   a separate pre-pass would reorder both (L-P30 review). `last_eval_count`
   counts evaluated nodes and `last_memo_hits` counts served ones; together
-  they cover every value node. Schema default expressions are value nodes:
-  they carry no stable entry, so they are evaluated and counted as walked
-  on every call. Demand-excluded and check nodes are outside both.
+  they cover every value node. Nodes with no stable fingerprint - schema
+  tables/fields/type expressions and their defaults, plus patch
+  directives - are evaluated and counted as walked on every call.
+  Demand-excluded nodes and check predicates are outside both.
   `active/analysis` reports the two counters plus `nodes_total` (the
   arena size).
 - Served diagnostics are re-anchored: memo entries hold
@@ -157,12 +158,13 @@ criterion means, 100 samples each):
 - parse 10k: ~47 ms · eval 10k full: ~25 ms (p99 < 50 ms ✓,
   ~2× headroom)
 - incremental leaf edit (novel value, full-depth invalidation):
-  ~31 ms wall; 401 of 29 951 walked nodes re-evaluate (1.3% —
-  the 200-deep edited chain plus its two container tables;
+  ~31 ms wall; 401 of 29 951 nodes re-evaluate (1.3% — the 200-deep
+  edited chain, its reference nodes, and the root table;
   `leaf_edit_recomputes_only_the_affected_chain` pins the exact
   coverage `hits + evals` across both calls)
-- structural sharing: the 9 950 identical `1` literals across
-  the 50 chains evaluate once and are then served; an edit that
+- per-node identity: the 9 950 identical `1` literals across the 50
+  chains are separate entries, each evaluated once and served
+  thereafter (no cross-node sharing); an edit that
   aliases a sibling chain (0→1) re-evaluates only the edited chain,
   its reference nodes, and the root - never the aliased chain, whose
   entries are keyed to its own identities

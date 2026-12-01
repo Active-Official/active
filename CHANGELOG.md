@@ -22,9 +22,10 @@ by one identity lookup, so an edit skips the walk, not just evaluation.
 The arbitrary half-drop eviction is replaced by per-node LRU under the
 unchanged cap `max(1024, 4 × arena)`; stale identities from renames age
 out. `active/analysis` keeps its shape: `memo_hits` is `nodes_served`,
-and `nodes_walked + nodes_served` covers every value node (schema default
-expressions are walked each call; demand-excluded and check nodes are
-outside both). Incremental output stays byte-identical
+and `nodes_walked + nodes_served` covers every value node (nodes with no
+stable fingerprint - schema tables/fields/types and their defaults, and
+patch directives - are walked each call; demand-excluded and check nodes
+are outside both). Incremental output stays byte-identical
 to a full evaluation. Equal values at different nodes are separate
 entries by design, so a first call serves nothing; the old
 fingerprint-shared aliasing is gone.
@@ -50,9 +51,12 @@ diagnostics the open buffer owns, across every family (healing, extract,
 depends_on, mechanical): an include's findings carry include-local spans
 and never edit the parent buffer. A new `active/analysis` method reports
 `{nodes_walked, memo_hits, nodes_total}`, making the incremental contract
-testable by work done; the graph-keyed substrate swap lands as the
-recorded follow-up commit after Part H (`L-P46: incremental analysis
-(after L-P30)`). No diagnostic code is added.
+testable by work done. The graph-keyed substrate swap landed in L-P30
+(the recorded follow-up commit `L-P46: incremental analysis (after
+L-P30)` closes the split): an unchanged document now reports zero walked
+nodes and serves everything (schema default expressions are the only
+walked nodes), and a leaf edit walks only the affected set. No
+diagnostic code is added.
 
 ### L-P21: merge contracts and blame
 

@@ -3006,6 +3006,13 @@ fn analysis_snapshot_reports_work_done() {
         snapshot["memo_hits"].as_u64().expect("memo_hits") > 0,
         "{snapshot}"
     );
+    // The L-P30 substrate serves an unchanged document entirely: the
+    // work-done contract now shows zero walked nodes on a warm reopen.
+    assert_eq!(
+        snapshot["nodes_walked"].as_u64(),
+        Some(0),
+        "a warm reopen must serve everything: {snapshot}"
+    );
     assert!(
         snapshot["nodes_walked"].as_u64().expect("nodes_walked")
             < snapshot["nodes_total"].as_u64().expect("nodes_total"),

@@ -3263,3 +3263,22 @@ fn actions_ignore_diagnostics_owned_by_an_include() {
         "{own_actions:?}"
     );
 }
+
+#[test]
+fn analysis_snapshot_counts_the_expanded_module() {
+    // A comprehension desugars before the walk; the work-done total must
+    // be the analysed arena, not the authored one, or walked can exceed
+    // total (L-P46/L-P30 contract).
+    let doc = open_untitled("comp-analysis", "out = [x for x in [1, 2, 3]]\n");
+    let snapshot = analysis::analysis_snapshot(&doc);
+    let walked = snapshot["nodes_walked"].as_u64().expect("walked");
+    let total = snapshot["nodes_total"].as_u64().expect("total");
+    assert!(
+        total >= walked,
+        "the analysed arena must cover the walk: {snapshot}"
+    );
+    assert!(
+        total > doc.module.arena.len() as u64,
+        "the expansion is counted: {snapshot}"
+    );
+}

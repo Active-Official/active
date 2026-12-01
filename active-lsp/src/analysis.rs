@@ -3777,10 +3777,18 @@ pub fn explain_snapshot(doc: &Doc) -> JsonValue {
 /// behaviour by work done, never by timing. The counts come from the
 /// existing memo, so the L-P30 substrate swap keeps this contract.
 pub fn analysis_snapshot(doc: &Doc) -> JsonValue {
+    // `nodes_total` is the arena the last walk analysed: a desugared
+    // module when a comprehension expanded, so the work-done counts stay
+    // coherent with `nodes_walked`/`memo_hits` (L-P46/L-P30).
+    let total = if doc.memo.last_nodes_total > 0 {
+        doc.memo.last_nodes_total
+    } else {
+        doc.module.arena.len() as u64
+    };
     serde_json::json!({
         "nodes_walked": doc.memo.last_eval_count,
         "memo_hits": doc.memo.last_memo_hits,
-        "nodes_total": doc.module.arena.len(),
+        "nodes_total": total,
     })
 }
 

@@ -2186,6 +2186,10 @@ pub struct IncrementalMemo {
     salt: u64,
     pub last_eval_count: u64,
     pub last_memo_hits: u64,
+    /// Arena size of the module the last walk analysed (the desugared
+    /// module when a comprehension expanded). The work-done contract's
+    /// `nodes_total`; zero before any walk.
+    pub last_nodes_total: u64,
     /// Entries the last call evicted (L-P12 telemetry): a store that fits
     /// the cap must report zero, so an over-eager or non-enforcing eviction
     /// is observable.
@@ -2221,6 +2225,7 @@ impl std::fmt::Debug for IncrementalMemo {
             .field("last_eval_count", &self.last_eval_count)
             .field("last_memo_hits", &self.last_memo_hits)
             .field("last_evicted", &self.last_evicted)
+            .field("last_nodes_total", &self.last_nodes_total)
             .finish()
     }
 }
@@ -2237,6 +2242,7 @@ impl Default for IncrementalMemo {
             salt: memo_salt(),
             last_eval_count: 0,
             last_memo_hits: 0,
+            last_nodes_total: 0,
             last_evicted: 0,
         }
     }
@@ -3542,6 +3548,7 @@ impl Engine {
         }
         memo.last_eval_count = 0;
         memo.last_memo_hits = 0;
+        memo.last_nodes_total = 0;
         memo.last_evicted = 0;
         let mut seeds = SecretRedactor::new();
         let outcome = self.evaluate_inner(module, Some(memo), None, Some(&mut seeds));
@@ -3795,6 +3802,11 @@ impl Engine {
         // never clones (the pass scans once and returns early).
         let expanded = crate::desugar::expand_if_needed(module, &budget, deadline)?;
         let module: &Module = expanded.as_ref();
+        // L-P46 work-done contract: `nodes_total` is the arena the walk
+        // analyses, which may be the desugared module (comprehensions).
+        if let Some(memo) = memo.as_deref_mut() {
+            memo.last_nodes_total = module.arena.len() as u64;
+        }
         // L-P21: record merge provenance while this evaluation runs, so a
         // contract failure at an overlay-written path can name the source.
         // A walk always takes a scope when any recorder is active, even

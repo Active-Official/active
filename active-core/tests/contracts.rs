@@ -78,19 +78,96 @@ fn an_include_contract_failure_names_the_include() {
 }
 
 #[test]
+fn a_reentrant_evaluation_does_not_share_attribution() {
+    // A host env callback evaluates another document on the same thread.
+    // Its merge records must not enter this document's attribution
+    // (round-20 review).
+    let inner_src = "schema = { port = Int }\n\
+                     profile \"inner\" { port = \"nope\" }\n\
+                     active_profile = \"inner\"\nport = 8080\n";
+    let outer_src = "schema = { port = Int }\n\
+                     profile \"prod\" { port = \"nope\" }\n\
+                     active_profile = \"prod\"\nport = 8080\nprobe = env.R20\n";
+    let module = parse(outer_src, "outer").expect("parses");
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inner = inner_src.to_string();
+    let fired_cb = fired.clone();
+    let engine = Engine::hermetic().with_env_fallback(Arc::new(move |name: &str| {
+        if name == "R20" && !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let inner_module = parse(&inner, "inner").expect("inner parses");
+            let _ = Engine::new().evaluate(&inner_module);
+        }
+        None
+    }));
+    let (_, diags) = engine.evaluate(&module).expect("resilient");
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    let failure = t002(&diags);
+    assert!(
+        failure.message.contains("profile 'prod'"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("profile 'inner'"),
+        "a reentrant evaluation contaminated the attribution: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn inspect_reports_the_include_that_filled_a_value() {
+    // The diagnostic and the inspector must name the same source
+    // (round-20 review): a plain include fill has no runtime merge
+    // record, so inspect reads the parser's include map.
+    let loader: IncludeLoader = Arc::new(|_path: &str| Ok("port = \"nope\"\n".to_string()));
+    let options = ParseOptions {
+        enable_includes: true,
+        include_loader: Some(loader),
+        ..ParseOptions::default()
+    };
+    let module = parse_with(
+        "include \"lib.active\"\nschema = { port = Int }\n",
+        "inspect-main",
+        options,
+    )
+    .expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, merges, _seeds) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("evaluates");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "port",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    let winner = report["merge"]["winner"]["label"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        winner.contains("lib.active"),
+        "the inspector must name the include: {report}"
+    );
+}
+
+#[test]
 fn an_agreeing_merge_is_never_blamed() {
-    // The profile writes the same value the base wrote; the later schema
-    // failure is the base's own and must not name the profile.
+    // Both sides carry the same invalid value: the profile introduced
+    // nothing, so the failure is not attributed to it (round-20 review).
     let src = "schema = { port = Int }\n\
-               profile \"prod\" { port = 8080 }\n\
-               active_profile = \"prod\"\nport = 8080\n";
-    // Make the value fail the contract without making the merge disagree:
-    // the schema wants Int and the merged value is Int, so this document is
-    // clean; the test asserts the clean outcome instead of a blamed one.
+               profile \"prod\" { port = \"nope\" }\n\
+               active_profile = \"prod\"\nport = \"nope\"\n";
     let module = parse(src, "blame").expect("parses");
     let (_, diags) = Engine::new().evaluate(&module).expect("resilient");
+    let failure = t002(&diags);
     assert!(
-        diags.iter().all(|d| !d.message.contains("introduced by")),
-        "{diags:?}"
+        !failure.message.contains("introduced by"),
+        "an agreeing merge must not blame: {}",
+        failure.message
     );
 }

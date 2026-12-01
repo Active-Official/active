@@ -624,7 +624,21 @@ pub fn inspect_path_with_layers_and_merges(
     if let Some(map) = merges {
         report["merge_truncated"] = JsonValue::Bool(map.truncated());
     }
-    if let Some(record) = merges.and_then(|map| map.get(path)) {
+    let runtime = merges.and_then(|map| map.get(path));
+    // A plain include fill has no runtime merge record. Attribute it from
+    // the parser's include map, but only when the runtime map is complete:
+    // a truncated map could have dropped a profile override (L-P21).
+    let from_include = if runtime.is_none() && !merges.is_some_and(|map| map.truncated()) {
+        module
+            .include_sources
+            .iter()
+            .filter(|(record_path, _)| crate::contracts::path_matches(record_path, path))
+            .max_by_key(|(record_path, _)| record_path.len())
+            .map(|(_, source)| source)
+    } else {
+        None
+    };
+    if let Some(record) = runtime {
         // Use the same context as the value report: runtime env values
         // and seeds can appear in source labels/paths.
         let profile =
@@ -647,6 +661,25 @@ pub fn inspect_path_with_layers_and_merges(
             "winner": source(&record.winner),
             "losers": record.losers.iter().map(source).collect::<Vec<_>>(),
             "losers_truncated": record.losers_truncated,
+        });
+    } else if let Some(include) = from_include {
+        let profile =
+            crate::secret::SecretProfile::with_context(module, override_profile, env, seeds);
+        profile.begin_redaction_pass();
+        let redact = |text: &str| {
+            profile
+                .redact_authored_text(text)
+                .unwrap_or_else(|| text.to_string())
+        };
+        report["merge"] = serde_json::json!({
+            "winner": {
+                "kind": serde_json::to_value(include.priority).unwrap_or(JsonValue::Null),
+                "file": include.file.as_deref().map(redact),
+                "line": include.line,
+                "label": redact(&include.label),
+            },
+            "losers": [],
+            "losers_truncated": false,
         });
     }
     Ok(report)

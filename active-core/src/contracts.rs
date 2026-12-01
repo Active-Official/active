@@ -13,45 +13,58 @@ use std::collections::BTreeMap;
 use crate::diag::{Diagnostic, Severity};
 use crate::unify::{MergePriority, MergeProvenance, MergeSource};
 
-/// The deepest overlay record whose path is a segment prefix of `path`.
+/// The source that introduced the value at `path`, if an overlay did.
 ///
-/// `db` matches `db`, `db.port`, and the root record `""` matches every
-/// path; `db` does not match `dbx`. When the runtime map is truncated its
-/// absent records prove nothing, so only the include map (recorded from
-/// the final tree) is consulted then.
+/// Only a record at the exact path, or a record that steps into an array
+/// (`arr` for `arr[0]`), can prove authorship: a table record for `db`
+/// says nothing about a field the base wrote, so dotted descendants are
+/// not attributed. When several relevant records exist the deepest wins,
+/// and that deepest record decides alone — a shallower profile record
+/// cannot blame a value the deeper record says a local source wrote.
+/// Agreement records never blame (nobody introduced a different value).
+/// A truncated runtime map cannot prove absence or precedence, so it
+/// suppresses blame entirely.
 pub fn blamed_source<'a>(
     provenance: &'a MergeProvenance,
     include_sources: &'a BTreeMap<String, MergeSource>,
     path: &str,
 ) -> Option<&'a MergeSource> {
-    let mut best: Option<(&str, MergePriority, &MergeSource)> = None;
-    if !provenance.truncated() {
-        for (record_path, record) in provenance.iter() {
-            if !relevant(record_path, path) {
-                continue;
-            }
-            let priority = record.winner.priority;
-            if !matches!(priority, MergePriority::Include | MergePriority::Profile) {
-                continue;
-            }
-            consider(&mut best, record_path, priority, &record.winner);
+    if provenance.truncated() {
+        return None;
+    }
+    let mut best: Option<(&str, MergePriority, bool, &MergeSource)> = None;
+    for (record_path, record) in provenance.iter() {
+        if path_matches(record_path, path) {
+            consider(
+                &mut best,
+                record_path,
+                record.winner.priority,
+                record.agreed,
+                &record.winner,
+            );
         }
     }
     for (record_path, source) in include_sources {
-        if !relevant(record_path, path) {
-            continue;
+        if path_matches(record_path, path) {
+            consider(&mut best, record_path, source.priority, false, source);
         }
-        consider(&mut best, record_path, source.priority, source);
     }
-    best.map(|(_, _, source)| source)
+    let (_, priority, agreed, source) = best?;
+    if agreed || !matches!(priority, MergePriority::Include | MergePriority::Profile) {
+        return None;
+    }
+    Some(source)
 }
 
-fn relevant(record_path: &str, path: &str) -> bool {
-    record_path.is_empty()
-        || path == record_path
-        || path
-            .strip_prefix(record_path)
-            .is_some_and(|rest| rest.starts_with('.'))
+pub fn path_matches(record_path: &str, path: &str) -> bool {
+    if path == record_path {
+        return true;
+    }
+    // Only an array step may extend a record: the container owns every
+    // element, and an include records `arr` for the whole array. A dotted
+    // step reaches a field the container record does not prove authored.
+    path.strip_prefix(record_path)
+        .is_some_and(|rest| rest.starts_with('['))
 }
 
 fn priority_rank(priority: MergePriority) -> u8 {
@@ -64,21 +77,22 @@ fn priority_rank(priority: MergePriority) -> u8 {
 }
 
 fn consider<'a>(
-    best: &mut Option<(&'a str, MergePriority, &'a MergeSource)>,
+    best: &mut Option<(&'a str, MergePriority, bool, &'a MergeSource)>,
     path: &'a str,
     priority: MergePriority,
+    agreed: bool,
     source: &'a MergeSource,
 ) {
     let better = match best {
         None => true,
-        Some((current, current_priority, _)) => {
+        Some((current, current_priority, _, _)) => {
             path.len() > current.len()
                 || (path.len() == current.len()
                     && priority_rank(priority) > priority_rank(*current_priority))
         }
     };
     if better {
-        *best = Some((path, priority, source));
+        *best = Some((path, priority, agreed, source));
     }
 }
 
@@ -114,14 +128,17 @@ pub fn annotate(
         if diagnostic.severity != Severity::Error || !attributable(&diagnostic.code) {
             continue;
         }
-        if diagnostic.message.contains(" (introduced by ") {
-            continue;
-        }
         let Some(path) = diagnostic.path.as_deref() else {
             continue;
         };
         if let Some(source) = blamed_source(provenance, include_sources, path) {
-            diagnostic.message.push_str(&suffix(source));
+            let text = suffix(source);
+            // Idempotence is exact: an authored message that happens to
+            // contain the marker text must not suppress genuine blame,
+            // and re-running the pass must not stack the suffix.
+            if !diagnostic.message.ends_with(&text) {
+                diagnostic.message.push_str(&text);
+            }
         }
     }
 }
@@ -143,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn the_deepest_overlay_prefix_wins() {
+    fn the_exact_path_and_array_containers_are_attributable() {
         let mut provenance = MergeProvenance::new();
         record(
             &mut provenance,
@@ -155,20 +172,58 @@ mod tests {
             "db.port",
             source(MergePriority::Include, "include \"lib\""),
         );
+        record(
+            &mut provenance,
+            "arr",
+            source(MergePriority::Include, "include \"lib\""),
+        );
         let none = no_includes();
+        // Exact paths match.
         let blamed = blamed_source(&provenance, &none, "db.port").expect("blamed");
         assert_eq!(blamed.label, "include \"lib\"");
-        let blamed = blamed_source(&provenance, &none, "db.host").expect("blamed");
-        assert_eq!(blamed.label, "profile \"prod\"");
+        // A dotted parent does not prove a field it never authored.
+        assert!(blamed_source(&provenance, &none, "db.host").is_none());
+        // An array container owns its elements and their fields.
+        assert!(blamed_source(&provenance, &none, "arr[0]").is_some());
+        assert!(blamed_source(&provenance, &none, "arr[0].x").is_some());
+    }
+
+    #[test]
+    fn a_deeper_local_record_vetoes_a_shallower_profile() {
+        let mut provenance = MergeProvenance::new();
+        record(
+            &mut provenance,
+            "db",
+            source(MergePriority::Profile, "profile \"prod\""),
+        );
+        record(
+            &mut provenance,
+            "db.port",
+            source(MergePriority::Local, "base"),
+        );
+        let none = no_includes();
+        assert!(blamed_source(&provenance, &none, "db.port").is_none());
+    }
+
+    #[test]
+    fn an_agreement_record_is_never_blamed() {
+        let mut provenance = MergeProvenance::new();
+        provenance.record_agreed("port", &source(MergePriority::Profile, "profile \"prod\""));
+        let none = no_includes();
+        assert!(blamed_source(&provenance, &none, "port").is_none());
     }
 
     #[test]
     fn a_segment_boundary_is_required() {
         let mut provenance = MergeProvenance::new();
         record(&mut provenance, "db", source(MergePriority::Profile, "p"));
-        assert!(blamed_source(&provenance, &no_includes(), "dbx").is_none());
-        assert!(blamed_source(&provenance, &no_includes(), "db").is_some());
-        assert!(blamed_source(&provenance, &no_includes(), "db.port").is_some());
+        let none = no_includes();
+        assert!(blamed_source(&provenance, &none, "dbx").is_none());
+        assert!(blamed_source(&provenance, &none, "db").is_some());
+        assert!(
+            blamed_source(&provenance, &none, "db.port").is_none(),
+            "a dotted child is not proven by a container record"
+        );
     }
 
     #[test]
@@ -185,6 +240,12 @@ mod tests {
         record(&mut provenance, "b", source(MergePriority::Profile, "p"));
         assert!(provenance.truncated());
         assert!(blamed_source(&provenance, &no_includes(), "a").is_none());
+
+        // An include record cannot stand in for a possibly dropped
+        // profile override: truncation suppresses attribution entirely.
+        let mut includes = BTreeMap::new();
+        includes.insert("a".to_string(), source(MergePriority::Include, "inc"));
+        assert!(blamed_source(&provenance, &includes, "a").is_none());
     }
 
     fn diagnostic(code: &str, path: &str) -> Diagnostic {
@@ -214,5 +275,26 @@ mod tests {
         assert!(!diagnostics[1].message.contains("introduced by"));
         annotate(&mut diagnostics, &provenance, &no_includes());
         assert_eq!(diagnostics[0].message.matches("introduced by").count(), 1);
+    }
+
+    #[test]
+    fn authored_marker_text_does_not_suppress_blame() {
+        let mut provenance = MergeProvenance::new();
+        record(
+            &mut provenance,
+            "db.port",
+            source(MergePriority::Profile, "profile \"prod\""),
+        );
+        let mut authored = diagnostic("T002", "db.port");
+        authored.message.push_str(" (introduced by a guess)");
+        annotate(&mut [authored.clone()], &provenance, &no_includes());
+        let mut diagnostics = vec![authored];
+        annotate(&mut diagnostics, &provenance, &no_includes());
+        assert!(
+            diagnostics[0].message.contains("profile \"prod\""),
+            "{}",
+            diagnostics[0].message
+        );
+        assert_eq!(diagnostics[0].message.matches("introduced by").count(), 2);
     }
 }

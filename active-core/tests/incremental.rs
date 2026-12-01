@@ -959,7 +959,7 @@ fn a_warm_memo_hit_replays_table_merge_provenance() {
     let engine = Engine::new();
     let mut memo = IncrementalMemo::default();
     let record = |memo: &mut IncrementalMemo| {
-        let owned = active_core::unify::begin_recording();
+        let owned = active_core::unify::begin_recording_owner();
         let _ = engine
             .evaluate_incremental(&module, memo)
             .expect("resilient");

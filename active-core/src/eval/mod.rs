@@ -5178,7 +5178,7 @@ impl Engine {
         &self,
         module: &Module,
     ) -> Result<(Value, Vec<Diagnostic>, MergeProvenance), EvalError> {
-        let owned = crate::unify::begin_recording();
+        let owned = crate::unify::begin_recording_owner();
         let outcome = self.evaluate(module);
         let provenance = crate::unify::finish_recording(owned).unwrap_or_default();
         outcome.map(|(value, diagnostics)| (value, diagnostics, provenance))
@@ -5210,7 +5210,7 @@ impl Engine {
         EvalError,
     > {
         let owned_layers = crate::layers::begin();
-        let owned_merges = crate::unify::begin_recording();
+        let owned_merges = crate::unify::begin_recording_owner();
         let (outcome, seeds) = self.evaluate_collecting_seeds(module);
         let layers = if owned_layers {
             crate::layers::finish()
@@ -5243,7 +5243,7 @@ impl Engine {
     > {
         let (closure, _) = self.demand_closure(module, demand);
         let owned_layers = crate::layers::begin();
-        let owned_merges = crate::unify::begin_recording();
+        let owned_merges = crate::unify::begin_recording_owner();
         let mut seeds = crate::secret::SecretRedactor::new();
         let outcome =
             self.evaluate_inner_demanded(module, &closure, None, None, Some(&mut seeds), None);

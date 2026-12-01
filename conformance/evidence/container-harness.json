@@ -15,7 +15,7 @@
     "wasm": {
       "status": "pass",
       "exit": 0,
-      "tally": "78/90 pass, 12 pinned",
+      "tally": "79/91 pass, 12 pinned",
       "secret_clean": true
     },
     "go": {

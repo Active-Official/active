@@ -25,8 +25,27 @@ of the same attribution.
 
 No priority level is added: the scale stays Default < Include < Local <
 Profile, and no merge bypasses the schema validation that follows it. A
-merge provenance map that hit its cap refuses to guess; an include-derived
-attribution stays available because it is recorded from the final tree.
+merge provenance map that hit its cap refuses to guess, and that refusal
+covers include fallback too. Include attribution comes from the parser's
+recorded sources and is valid until a later transform rewrites the subtree:
+a patch marks every path it rewrote (and every descendant) in the
+provenance, so a patched value is never blamed on the profile or include
+that preceded it. Agreement is whole-value equality, so a table
+composition is an introduction at the container path, while inherited
+leaves keep the include attribution they already had. A runtime record at
+an array container owns every element and takes precedence over deeper
+include records.
+
+Provenance is produced under isolation. Each walk records in its own
+frame, so a reentrant host evaluation cannot contribute records or layers
+to the outer document; owner and scope guards unwind on a caught panic; a
+warm incremental run re-evaluates tables with deferred include merges so
+its records match a cold run; and `inspect` redacts the layer text like any
+other authored label, resolves array-container records, and reports no
+merge source for a patch-rewritten value or when the caller supplied no
+runtime map. The public recorder helpers `begin_recording_owner` and
+`begin_recording` now return unwind-safe guards (owner `finish`, scope
+drop), and `finish_recording` is removed.
 
 ### L-P12: array comprehensions and `+` table merge
 

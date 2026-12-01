@@ -38,7 +38,11 @@ dependency provenance. Version 2 adds `layer` and a bounded, redacted
 truncation reported). The diagnostic side of the same attribution: a
 validation failure at a path an include or profile wrote names that
 source in its message (L-P21), and a plain include fill — which has no
-merge conflict — is attributed through the include's recorded source. Taint is structural and value-aware: a plain
+merge conflict — is attributed through the include's recorded source.
+The `layer` text is redacted like any other authored label. A patch-rewritten
+value reports its `patch:<op>` layer and no merge source, an array-container
+record covers every element, and a caller that supplies no runtime map gets
+no guessed merge source. Taint is structural and value-aware: a plain
 value used as a `secret(...)` locator (a `let`, table field, or `env`
 lookup), any interpolation or container built from it, a copy of a
 runtime secret, and a blob payload embedding one all report

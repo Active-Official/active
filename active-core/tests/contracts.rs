@@ -171,3 +171,439 @@ fn an_agreeing_merge_is_never_blamed() {
         failure.message
     );
 }
+
+// ---------------------------------------------------------------------
+// Round-21 regressions: provenance production, isolation, and consumption.
+
+#[test]
+fn a_material_profile_name_is_redacted_in_the_layer_report() {
+    // A profile name is authored text. When the same literal is a secret,
+    // the layer string must be redacted like every other label
+    // (round-21 review, Critical).
+    let src = "active_profile = \"hunter2-layer\"\n\
+               profile \"hunter2-layer\" { port = 2 }\n\
+               port = 1\n\
+               k = secret(\"hunter2-layer\")\n";
+    let module = parse(src, "layer-secret").expect("parses");
+    let (value, _diags, layers, merges, seeds) = Engine::new()
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("evaluates");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "port",
+        None,
+        None,
+        Some(&seeds),
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    let text = report.to_string();
+    assert!(
+        !text.contains("hunter2-layer"),
+        "the layer leaked secret material: {text}"
+    );
+    assert!(
+        report["layer"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(active_core::secret::MARKER),
+        "the layer must carry the marker: {report}"
+    );
+}
+
+#[test]
+fn an_environment_backed_profile_name_is_redacted_in_the_layer_report() {
+    // The same leak through a runtime value: the profile is named after an
+    // environment secret, so the environment context must redact it.
+    let mut env = std::collections::HashMap::new();
+    env.insert("LAYER_NAME".to_string(), "prod-profile".to_string());
+    let env_for_engine = env.clone();
+    let engine = Engine::new().with_env_fallback(Arc::new(move |name: &str| {
+        env_for_engine.get(name).cloned()
+    }));
+    let src = "active_profile = \"prod-profile\"\n\
+               profile \"prod-profile\" { port = 2 }\n\
+               port = 1\n\
+               k = secret(env.LAYER_NAME)\n";
+    let module = parse(src, "layer-env").expect("parses");
+    let (value, _diags, layers, merges, seeds) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("evaluates");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "port",
+        None,
+        Some(&env),
+        Some(&seeds),
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    let text = report.to_string();
+    assert!(
+        !text.contains("prod-profile"),
+        "the layer leaked the environment value: {text}"
+    );
+    assert!(
+        report["layer"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(active_core::secret::MARKER),
+        "the layer must carry the marker: {report}"
+    );
+}
+
+#[test]
+fn a_reentrant_table_plus_stays_out_of_the_outer_map() {
+    // A `+`-only inner document must not write into an outer recorder that
+    // has no local merge sources (round-21 review).
+    let inner_src = "let a = { x = 1 }\nlet b = { x = 2 }\ninner_out = a + b\n";
+    let outer_module = parse("probe = env.R20_PLUS\n", "outer-plus").expect("parses");
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inner = inner_src.to_string();
+    let fired_cb = fired.clone();
+    let engine = Engine::hermetic().with_env_fallback(Arc::new(move |name: &str| {
+        if name == "R20_PLUS" && !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let inner_module = parse(&inner, "inner-plus").expect("inner parses");
+            let _ = Engine::new().evaluate(&inner_module);
+        }
+        None
+    }));
+    let (_, _, merges) = engine
+        .evaluate_with_merges(&outer_module)
+        .expect("resilient");
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        merges.get("inner_out").is_none() && merges.get("inner_out.x").is_none(),
+        "a reentrant `+` contaminated the outer map: {merges:?}"
+    );
+}
+
+#[test]
+fn a_caught_panic_leaves_no_recorder_frame() {
+    assert_eq!(active_core::unify::recording_depth(), 0);
+    let module = parse("x = env.R20_PANIC\n", "panic").expect("parses");
+    let engine = Engine::hermetic().with_env_fallback(Arc::new(|_| panic!("probe")));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine.evaluate_with_merges(&module);
+    }));
+    assert!(caught.is_err());
+    assert_eq!(
+        active_core::unify::recording_depth(),
+        0,
+        "a caught panic left an owner frame"
+    );
+
+    // A panic caught inside a host callback removes the inner owner while
+    // the outer evaluation keeps its own frame.
+    let inner = parse("y = env.R20_INNER_PANIC\n", "inner-panic").expect("parses");
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_cb = fired.clone();
+    let outer = parse("z = env.R20_CATCH\n", "outer-catch").expect("parses");
+    let engine = Engine::hermetic().with_env_fallback(Arc::new(move |name: &str| {
+        if name == "R20_CATCH" && !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let inner_engine = Engine::hermetic().with_env_fallback(Arc::new(|_| panic!("inner")));
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = inner_engine.evaluate_with_layers_merges_and_seeds(&inner);
+            }));
+            assert!(caught.is_err());
+            return Some("caught".to_string());
+        }
+        None
+    }));
+    let (_, _, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&outer)
+        .expect("the outer evaluation continues");
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(active_core::unify::recording_depth(), 0);
+    assert!(
+        !layers.contains_key("y"),
+        "the inner layers leaked into the outer map: {layers:?}"
+    );
+    assert!(
+        merges.is_empty(),
+        "the outer map gained records: {merges:?}"
+    );
+}
+
+#[test]
+fn a_patch_rewritten_value_is_not_blamed_on_the_profile() {
+    let src = "schema = { port = Int }\n\
+               profile \"prod\" { port = 9090 }\n\
+               active_profile = \"prod\"\n\
+               port = 8080\n\
+               @patch(\"port\", \"nope\")\n";
+    let module = parse(src, "patch-blame").expect("parses");
+    let (_, diags) = Engine::new().evaluate(&module).expect("resilient");
+    let failure = t002(&diags);
+    assert!(
+        !failure.message.contains("introduced by"),
+        "the patch value must not be blamed on the profile: {}",
+        failure.message
+    );
+
+    // The same patch over an include fill.
+    let loader: IncludeLoader = Arc::new(|_path: &str| Ok("port = 8080\n".to_string()));
+    let options = ParseOptions {
+        enable_includes: true,
+        include_loader: Some(loader),
+        ..ParseOptions::default()
+    };
+    let module = parse_with(
+        "include \"lib.active\"\nschema = { port = Int }\n@patch(\"port\", \"nope\")\n",
+        "patch-include-main",
+        options,
+    )
+    .expect("parses");
+    let (_, diags) = Engine::new().evaluate(&module).expect("resilient");
+    let failure = t002(&diags);
+    assert!(
+        !failure.message.contains("introduced by"),
+        "the patch value must not be blamed on the include: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn inspect_reports_a_patch_value_without_a_merge_author() {
+    let src = "schema = { port = Int }\n\
+               profile \"prod\" { port = 9090 }\n\
+               active_profile = \"prod\"\n\
+               port = 8080\n\
+               @patch(\"port\", \"nope\")\n";
+    let module = parse(src, "patch-inspect").expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("evaluates");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "port",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    assert!(
+        report.get("merge").is_none(),
+        "a patch value has no merge author: {report}"
+    );
+    assert_eq!(
+        report["layer"].as_str().unwrap_or_default(),
+        "patch:set",
+        "{report}"
+    );
+}
+
+#[test]
+fn an_unrelated_profile_keeps_the_include_attribution() {
+    // The profile touches `other`; `port` is inherited from the include.
+    // The profile union must not re-record it as a synthetic local value
+    // (round-21 review).
+    let loader: IncludeLoader = Arc::new(|_path: &str| Ok("port = \"nope\"\n".to_string()));
+    let options = ParseOptions {
+        enable_includes: true,
+        include_loader: Some(loader),
+        ..ParseOptions::default()
+    };
+    let module = parse_with(
+        "include \"lib.active\"\nschema = { port = Int }\n\
+         profile \"prod\" { other = 2 }\n\
+         active_profile = \"prod\"\nother = 1\n",
+        "include-profile-main",
+        options,
+    )
+    .expect("parses");
+    let engine = Engine::new();
+    let (value, diags, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("resilient");
+    let failure = t002(&diags);
+    assert!(
+        failure.message.contains("introduced by include"),
+        "the include attribution was erased: {}",
+        failure.message
+    );
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "port",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    let winner = report["merge"]["winner"]["label"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        winner.contains("lib.active"),
+        "the inspector must name the include, not the synthetic base: {report}"
+    );
+}
+
+#[test]
+fn inspect_resolves_an_array_container_record() {
+    let src = "profile \"prod\" { arr = [[1, 2], [3, 4]] }\n\
+               active_profile = \"prod\"\n\
+               arr = [[0, 0], [0, 0]]\n";
+    let module = parse(src, "array-inspect").expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("resilient");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "arr[1][0]",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    let winner = report["merge"]["winner"]["label"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        winner.contains("profile 'prod'"),
+        "the array container record disappeared: {report}"
+    );
+}
+
+#[test]
+fn an_agreeing_profile_array_is_not_reported_as_the_include() {
+    let loader: IncludeLoader = Arc::new(|_path: &str| Ok("arr = [[1, 2]]\n".to_string()));
+    let options = ParseOptions {
+        enable_includes: true,
+        include_loader: Some(loader),
+        ..ParseOptions::default()
+    };
+    let module = parse_with(
+        "include \"lib.active\"\n\
+         profile \"prod\" { arr = [[1, 2]] }\n\
+         active_profile = \"prod\"\n",
+        "array-agree-main",
+        options,
+    )
+    .expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("resilient");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "arr[0]",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    let winner = report["merge"]["winner"]["label"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        winner.contains("profile 'prod'"),
+        "an agreeing profile array was misreported as the include: {report}"
+    );
+}
+
+#[test]
+fn inspect_without_a_runtime_map_does_not_guess_an_include() {
+    let loader: IncludeLoader = Arc::new(|_path: &str| Ok("port = 1\n".to_string()));
+    let options = ParseOptions {
+        enable_includes: true,
+        include_loader: Some(loader),
+        ..ParseOptions::default()
+    };
+    let module = parse_with(
+        "include \"lib.active\"\n\
+         active_profile = \"prod\"\n\
+         profile \"prod\" { port = 2 }\n",
+        "no-map-main",
+        options,
+    )
+    .expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("resilient");
+    let with_map = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "port",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    assert!(
+        with_map["merge"]["winner"]["label"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("profile 'prod'"),
+        "{with_map}"
+    );
+    let without_map = active_core::convert::inspect_path_with_layers_and_merges(
+        &module, &value, "port", None, None, None, &layers, None,
+    )
+    .expect("inspects");
+    assert!(
+        without_map.get("merge").is_none(),
+        "an absent runtime map cannot prove the include wrote the value: {without_map}"
+    );
+}
+
+#[test]
+fn a_table_container_change_names_the_profile() {
+    let src = "let expected = { port = 5 }\n\
+               # @constraint: value == expected\n\
+               server = { port = 5 }\n\
+               profile \"prod\" { server = { port = 99 } }\n\
+               active_profile = \"prod\"\n";
+    let module = parse(src, "table-agreement").expect("parses");
+    let (_, diags) = Engine::new().evaluate(&module).expect("resilient");
+    let failure = diags
+        .iter()
+        .find(|d| d.code == "T006" && d.path.as_deref() == Some("server"))
+        .unwrap_or_else(|| panic!("T006 at server: {diags:?}"));
+    assert!(
+        failure.message.contains("profile 'prod'"),
+        "a table-level failure from a profile child change must name the profile: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn an_agreeing_table_container_is_never_blamed() {
+    let src = "let expected = { port = 5 }\n\
+               # @constraint: value == expected\n\
+               server = { port = 5 }\n\
+               profile \"prod\" { server = { port = 5 } }\n\
+               active_profile = \"prod\"\n";
+    let module = parse(src, "table-agree").expect("parses");
+    let (_, diags) = Engine::new().evaluate(&module).expect("resilient");
+    let failure = diags
+        .iter()
+        .find(|d| d.code == "T006" && d.path.as_deref() == Some("server"))
+        .unwrap_or_else(|| panic!("T006 at server: {diags:?}"));
+    assert!(
+        !failure.message.contains("introduced by"),
+        "an equal table introduced nothing: {}",
+        failure.message
+    );
+}

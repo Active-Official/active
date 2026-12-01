@@ -23,13 +23,17 @@ use crate::unify::{MergePriority, MergeProvenance, MergeSource};
 /// cannot blame a value the deeper record says a local source wrote.
 /// Agreement records never blame (nobody introduced a different value).
 /// A truncated runtime map cannot prove absence or precedence, so it
-/// suppresses blame entirely.
+/// suppresses blame entirely. A path a later patch rewrote has no merge
+/// author at all. Runtime records take precedence over the parser's
+/// include map whenever one matches: a record at the array container
+/// means the container was replaced, so deeper include records describe
+/// values the final tree no longer contains (round-21 review).
 pub fn blamed_source<'a>(
     provenance: &'a MergeProvenance,
     include_sources: &'a BTreeMap<String, MergeSource>,
     path: &str,
 ) -> Option<&'a MergeSource> {
-    if provenance.truncated() {
+    if provenance.truncated() || provenance.is_patched(path) {
         return None;
     }
     let mut best: Option<(&str, MergePriority, bool, &MergeSource)> = None;
@@ -44,9 +48,11 @@ pub fn blamed_source<'a>(
             );
         }
     }
-    for (record_path, source) in include_sources {
-        if path_matches(record_path, path) {
-            consider(&mut best, record_path, source.priority, false, source);
+    if best.is_none() {
+        for (record_path, source) in include_sources {
+            if path_matches(record_path, path) {
+                consider(&mut best, record_path, source.priority, false, source);
+            }
         }
     }
     let (_, priority, agreed, source) = best?;
@@ -211,6 +217,55 @@ mod tests {
         provenance.record_agreed("port", &source(MergePriority::Profile, "profile \"prod\""));
         let none = no_includes();
         assert!(blamed_source(&provenance, &none, "port").is_none());
+    }
+
+    #[test]
+    fn runtime_records_take_precedence_over_deeper_includes() {
+        // A profile replaced the whole array; the parser's per-element
+        // include records describe a value the final tree no longer
+        // contains (round-21 review).
+        let mut provenance = MergeProvenance::new();
+        record(
+            &mut provenance,
+            "arr",
+            source(MergePriority::Profile, "profile \"prod\""),
+        );
+        let mut includes = BTreeMap::new();
+        includes.insert(
+            "arr[0]".to_string(),
+            source(MergePriority::Include, "include \"lib\""),
+        );
+        let blamed = blamed_source(&provenance, &includes, "arr[0]").expect("profile wins");
+        assert_eq!(blamed.priority, MergePriority::Profile);
+
+        // Agreement at the container suppresses the include too: nobody
+        // introduced a different value.
+        let mut agreed = MergeProvenance::new();
+        agreed.record_agreed("arr", &source(MergePriority::Profile, "profile \"prod\""));
+        assert!(blamed_source(&agreed, &includes, "arr[0]").is_none());
+    }
+
+    #[test]
+    fn a_patched_path_is_never_blamed() {
+        let mut provenance = MergeProvenance::new();
+        record(
+            &mut provenance,
+            "port",
+            source(MergePriority::Profile, "profile \"prod\""),
+        );
+        provenance.mark_patched("port");
+        assert!(blamed_source(&provenance, &no_includes(), "port").is_none());
+
+        // A patch that rewrote a table suppresses the include attribution
+        // for every field below it.
+        let mut provenance = MergeProvenance::new();
+        provenance.mark_patched("server");
+        let mut includes = BTreeMap::new();
+        includes.insert(
+            "server.port".to_string(),
+            source(MergePriority::Include, "include \"lib\""),
+        );
+        assert!(blamed_source(&provenance, &includes, "server.port").is_none());
     }
 
     #[test]

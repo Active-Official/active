@@ -600,7 +600,17 @@ pub fn inspect_path_with_layers(
     let mut report =
         inspect_path_with_profile_env(module, root, path, override_profile, env, seeds)?;
     if let Some(layer) = layers.get(path) {
-        report["layer"] = JsonValue::String(layer.clone());
+        // A profile name is authored text and can be material (a profile
+        // named after a secret literal or an environment value): redact it
+        // like every other authored label, or the layer becomes a leak
+        // (round-21 review).
+        let profile =
+            crate::secret::SecretProfile::with_context(module, override_profile, env, seeds);
+        profile.begin_redaction_pass();
+        let redacted = profile
+            .redact_authored_text(layer)
+            .unwrap_or_else(|| layer.clone());
+        report["layer"] = JsonValue::String(redacted);
     }
     Ok(report)
 }
@@ -624,20 +634,40 @@ pub fn inspect_path_with_layers_and_merges(
     if let Some(map) = merges {
         report["merge_truncated"] = JsonValue::Bool(map.truncated());
     }
-    let runtime = merges.and_then(|map| map.get(path));
-    // A plain include fill has no runtime merge record. Attribute it from
-    // the parser's include map, but only when the runtime map is complete:
-    // a truncated map could have dropped a profile override (L-P21).
-    let from_include = if runtime.is_none() && !merges.is_some_and(|map| map.truncated()) {
-        module
-            .include_sources
-            .iter()
-            .filter(|(record_path, _)| crate::contracts::path_matches(record_path, path))
-            .max_by_key(|(record_path, _)| record_path.len())
-            .map(|(_, source)| source)
-    } else {
+    // A patch rewrote this value (or a subtree containing it): the value
+    // has no merge author, and the parser's include map describes the
+    // pre-patch tree (round-21 review).
+    let patched = merges.is_some_and(|map| map.is_patched(path));
+    // Runtime records resolve exactly like diagnostics: the deepest record
+    // at the path or at an array container above it wins. A complete runtime
+    // map also takes precedence over the include map when one matches: a
+    // container replacement means the include's deeper records describe a
+    // value the final tree no longer contains.
+    let runtime = if patched {
         None
+    } else {
+        merges.and_then(|map| {
+            map.iter()
+                .filter(|(record_path, _)| crate::contracts::path_matches(record_path, path))
+                .max_by_key(|(record_path, _)| record_path.len())
+                .map(|(_, record)| record)
+        })
     };
+    // A plain include fill has no runtime merge record. Attribute it from
+    // the parser's include map only when the caller supplied a complete map:
+    // `None` cannot prove that no runtime record exists, and a truncated
+    // map could have dropped the profile override (L-P21, round-21 review).
+    let from_include =
+        if runtime.is_none() && !patched && merges.is_some_and(|map| !map.truncated()) {
+            module
+                .include_sources
+                .iter()
+                .filter(|(record_path, _)| crate::contracts::path_matches(record_path, path))
+                .max_by_key(|(record_path, _)| record_path.len())
+                .map(|(_, source)| source)
+        } else {
+            None
+        };
     if let Some(record) = runtime {
         // Use the same context as the value report: runtime env values
         // and seeds can appear in source labels/paths.

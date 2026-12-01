@@ -60,18 +60,6 @@ impl Drop for EnvPinGuard {
     }
 }
 
-/// Ends the merge recorder this walk started (L-P21 blame). A recorder an
-/// outer surface owns (inspect) is left untouched.
-struct MergeBlameGuard(bool);
-
-impl Drop for MergeBlameGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = crate::unify::finish_recording(true);
-        }
-    }
-}
-
 /// True when a document has any merge source whose winner could be blamed:
 /// a profile, an include, a patch, or a deferred merge candidate.
 fn has_merge_sources(module: &Module) -> bool {
@@ -3545,10 +3533,15 @@ impl Engine {
         let module: &Module = expanded.as_ref();
         // L-P21: record merge provenance while this evaluation runs, so a
         // contract failure at an overlay-written path can name the source.
-        // An outer recorder (inspect) keeps ownership; this guard only
-        // ends a recorder the walk started, on every exit path.
-        let blame_owner = has_merge_sources(module) && crate::unify::begin_recording();
-        let _blame_guard = MergeBlameGuard(blame_owner);
+        // A walk always takes a scope when any recorder is active, even
+        // with no local merge source: a reentrant host evaluation must not
+        // write into an outer frame (round-21 review). The guard closes
+        // the scope on every exit path, including an unwind.
+        let _blame_scope = (has_merge_sources(module) || crate::unify::is_recording())
+            .then(crate::unify::begin_recording);
+        // Layer provenance gets the same isolation: a reentrant
+        // evaluation's profile/patch writes stay in its own scope.
+        let _layer_scope = crate::layers::is_active().then(crate::layers::begin_scope);
         // G16 (spec/specification.md §3.4): a cycle is detected FIRST,
         // before any value is produced and before the static shape
         // budgets. The spec is normative; the pre-G16 order ran budgets
@@ -3946,14 +3939,16 @@ impl Engine {
                     }
                     memo_fp = Some(fp);
                     // A table `+` records provenance as a side effect of its
-                    // evaluation; a memo hit would skip it. While a recorder
-                    // is active a `+` node re-evaluates instead (its positions
-                    // are current, and a miss charges and stores normally).
+                    // evaluation, and a table with deferred include merges
+                    // records them in its `Table` arm; a memo hit would skip
+                    // both. While a recorder is active those nodes
+                    // re-evaluate instead, so a warm run carries the same
+                    // provenance as a cold one (round-21 review).
                     let skip_hit = recording
-                        && matches!(
+                        && (matches!(
                             module.get(node_id),
                             Some(Node::Binary { op: BinOp::Add, .. })
-                        );
+                        ) || module.merge_pending.contains_key(&node_id));
                     if let Some(entry) = memo.map.get(&fp).filter(|_| !skip_hit) {
                         // Replay the charge the minting evaluation paid. The
                         // accountant is a walk side effect, not part of the
@@ -5161,13 +5156,9 @@ impl Engine {
         &self,
         module: &Module,
     ) -> Result<(Value, Vec<Diagnostic>, LayerMap), EvalError> {
-        let owned = crate::layers::begin();
+        let owner = crate::layers::begin_owner();
         let outcome = self.evaluate(module);
-        let layers = if owned {
-            crate::layers::finish()
-        } else {
-            LayerMap::new()
-        };
+        let layers = owner.finish();
         outcome.map(|(value, diagnostics)| (value, diagnostics, layers))
     }
 
@@ -5178,9 +5169,9 @@ impl Engine {
         &self,
         module: &Module,
     ) -> Result<(Value, Vec<Diagnostic>, MergeProvenance), EvalError> {
-        let owned = crate::unify::begin_recording_owner();
+        let owner = crate::unify::begin_recording_owner();
         let outcome = self.evaluate(module);
-        let provenance = crate::unify::finish_recording(owned).unwrap_or_default();
+        let provenance = owner.finish();
         outcome.map(|(value, diagnostics)| (value, diagnostics, provenance))
     }
 
@@ -5209,15 +5200,11 @@ impl Engine {
         ),
         EvalError,
     > {
-        let owned_layers = crate::layers::begin();
-        let owned_merges = crate::unify::begin_recording_owner();
+        let layer_owner = crate::layers::begin_owner();
+        let merge_owner = crate::unify::begin_recording_owner();
         let (outcome, seeds) = self.evaluate_collecting_seeds(module);
-        let layers = if owned_layers {
-            crate::layers::finish()
-        } else {
-            LayerMap::new()
-        };
-        let provenance = crate::unify::finish_recording(owned_merges).unwrap_or_default();
+        let layers = layer_owner.finish();
+        let provenance = merge_owner.finish();
         outcome.map(|(value, diagnostics)| (value, diagnostics, layers, provenance, seeds))
     }
 
@@ -5242,17 +5229,13 @@ impl Engine {
         EvalError,
     > {
         let (closure, _) = self.demand_closure(module, demand);
-        let owned_layers = crate::layers::begin();
-        let owned_merges = crate::unify::begin_recording_owner();
+        let layer_owner = crate::layers::begin_owner();
+        let merge_owner = crate::unify::begin_recording_owner();
         let mut seeds = crate::secret::SecretRedactor::new();
         let outcome =
             self.evaluate_inner_demanded(module, &closure, None, None, Some(&mut seeds), None);
-        let layers = if owned_layers {
-            crate::layers::finish()
-        } else {
-            LayerMap::new()
-        };
-        let provenance = crate::unify::finish_recording(owned_merges).unwrap_or_default();
+        let layers = layer_owner.finish();
+        let provenance = merge_owner.finish();
         outcome.map(|(value, diagnostics, _)| (value, diagnostics, layers, provenance, seeds))
     }
 
@@ -5489,8 +5472,14 @@ impl Engine {
                             "W004",
                             format!("patch target `{target}` is blocked or out of bounds"),
                         );
-                    } else if crate::layers::is_active() {
-                        crate::layers::record(&target, "patch:set");
+                    } else {
+                        if crate::layers::is_active() {
+                            crate::layers::record(&target, "patch:set");
+                        }
+                        // The final value came from an authored directive,
+                        // so no earlier merge source owns it and the
+                        // include map is stale for this subtree.
+                        crate::unify::mark_patched(&target);
                     }
                 }
                 PatchOp::Remove { .. } => {
@@ -5499,6 +5488,15 @@ impl Engine {
                     account.charge(module, Some(patch_id), segs.len() as u64)?;
                     if !patch_remove(&mut staged, &segs) {
                         warn("W004", format!("remove target `{target}` does not exist"));
+                    } else {
+                        crate::unify::mark_patched(&target);
+                        // Removing an array element shifts later indices,
+                        // so no element's earlier attribution survives.
+                        if matches!(segs.last(), Some(PathSeg::Index(_))) {
+                            if let Some(container) = patch_container(&target) {
+                                crate::unify::mark_patched(container);
+                            }
+                        }
                     }
                 }
                 PatchOp::Rename { to, .. } => {
@@ -5506,7 +5504,12 @@ impl Engine {
                     // charge both.
                     account.charge(module, Some(patch_id), segs.len().saturating_add(1) as u64)?;
                     match patch_rename(&mut staged, &segs, &to) {
-                        RenameOutcome::Ok => {}
+                        RenameOutcome::Ok => {
+                            crate::unify::mark_patched(&target);
+                            crate::unify::mark_patched(&crate::ir::rename_destination(
+                                &target, &to,
+                            ));
+                        }
                         RenameOutcome::Missing => {
                             warn("W004", format!("rename source `{target}` does not exist"));
                         }
@@ -6012,6 +6015,13 @@ fn patch_parent<'a>(root: &'a mut Value, segs: &[PathSeg], create: bool) -> Opti
         i += 1;
     }
     Some(cur)
+}
+
+/// The container of a patch target (`arr` for `arr[1]`, `a.b` for
+/// `a.b[0]`). None for a root key.
+fn patch_container(path: &str) -> Option<&str> {
+    let cut = path.rfind(['.', '['])?;
+    (cut > 0).then_some(&path[..cut])
 }
 
 /// Set the value at `path`, creating missing intermediate tables.

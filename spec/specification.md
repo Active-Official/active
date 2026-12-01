@@ -378,6 +378,18 @@ that source (`... (introduced by profile "prod" at config.active:12)`);
 The value-disagreement code E046 is never annotated: it reports that two
 equal-priority operands disagree, not a value an overlay introduced.
 
+Attribution is exact: only a record at the path, or an array-container
+record above it, proves authorship — a table record never proves a dotted
+child. When several records qualify the deepest wins, and a runtime record
+takes precedence over the parser's include map. Agreement is whole-value
+equality, so a table composition names the overlay that contributed while
+inherited leaves keep the include attribution they already had. A patch
+marks every path it rewrote, and no merge or include author is named
+there. A provenance map that hit its cap refuses to guess, and that
+refusal covers include fallback. Provenance is per evaluation: a reentrant
+host evaluation cannot contribute records or layers to the outer document,
+and a caught panic leaves no recorder behind.
+
 ---
 
 ## Chapter 4 — The unit system

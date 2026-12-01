@@ -10,42 +10,171 @@
 //! from the base document, a profile, or a patch.
 //!
 //! This module records that provenance on demand (it costs nothing when off):
-//! a thread-local map from value path to the layer that wrote it last, filled
-//! while merges run and consumed by the inspection surface
+//! thread-local frames from value path to the layer that wrote it last,
+//! filled while merges run and consumed by the inspection surface
 //! (`inspect_path_with_layers`) or the audit trail. Merge semantics are
-//! unchanged; only bookkeeping is added.
+//! unchanged; only bookkeeping is added. Frames isolate a reentrant host
+//! evaluation from the outer document, and every frame is removed on drop
+//! so a caught panic cannot leave stale state (round-21 review).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+type LayerMap = BTreeMap<String, String>;
+
 thread_local! {
-    /// `None` when the recorder is off (the normal case). A running
-    /// evaluation that requested layers owns the map until it finishes.
-    static LAYERS: RefCell<Option<BTreeMap<String, String>>> = const { RefCell::new(None) };
+    /// Active layer frames, innermost last.
+    static LAYERS: RefCell<Vec<LayerFrame>> = const { RefCell::new(Vec::new()) };
+    /// Unique frame identity, so a guard removes exactly its own frame.
+    static NEXT_FRAME_ID: Cell<u64> = const { Cell::new(0) };
+    /// The owner a wrapper just opened and whose walk has not started yet.
+    /// The walk's own scope takes it; a reentrant walk finds it empty and
+    /// its records are discarded.
+    static PENDING_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Start recording for this thread. Returns `false` when a recorder is
-/// already running (nested evaluations keep the outer one).
-pub(crate) fn begin() -> bool {
-    LAYERS.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(BTreeMap::new());
-        true
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Owner(u64),
+    Scope { id: u64 },
+}
+
+struct LayerFrame {
+    map: LayerMap,
+    kind: FrameKind,
+}
+
+fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.with(|id| {
+        let value = id.get().wrapping_add(1);
+        id.set(value);
+        value
     })
 }
 
-/// Stop recording and hand back the map, or an empty map when nothing ran.
-pub(crate) fn finish() -> BTreeMap<String, String> {
-    LAYERS.with(|cell| cell.borrow_mut().take().unwrap_or_default())
+fn clear_pending(id: u64) {
+    PENDING_OWNER.with(|pending| {
+        if pending.get() == Some(id) {
+            pending.set(None);
+        }
+    });
 }
 
-/// True while a recorder is active; merge sites check this before building
-/// any path string, so the off case costs one thread-local read.
+/// A caller-owned layer recorder (inspect and the `evaluate_with_*`
+/// wrappers). Dropping without [`Self::finish`] removes its frame.
+pub(crate) struct LayerOwner {
+    id: u64,
+    finished: bool,
+}
+
+impl LayerOwner {
+    /// Close the owner and return its map. Consuming, so the normal return
+    /// path and the unwind path cannot both close one frame.
+    pub(crate) fn finish(mut self) -> LayerMap {
+        self.finished = true;
+        clear_pending(self.id);
+        LAYERS.with(|slot| {
+            let mut frames = slot.borrow_mut();
+            let index = frames
+                .iter()
+                .position(|frame| matches!(frame.kind, FrameKind::Owner(id) if id == self.id));
+            index.map_or_else(LayerMap::new, |index| frames.remove(index).map)
+        })
+    }
+}
+
+impl Drop for LayerOwner {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        clear_pending(self.id);
+        LAYERS.with(|slot| {
+            let mut frames = slot.borrow_mut();
+            if let Some(index) = frames
+                .iter()
+                .position(|frame| matches!(frame.kind, FrameKind::Owner(id) if id == self.id))
+            {
+                frames.remove(index);
+            }
+        });
+    }
+}
+
+/// Start a caller-owned layer recorder.
+pub(crate) fn begin_owner() -> LayerOwner {
+    let id = next_frame_id();
+    LAYERS.with(|slot| {
+        slot.borrow_mut().push(LayerFrame {
+            map: LayerMap::new(),
+            kind: FrameKind::Owner(id),
+        });
+    });
+    PENDING_OWNER.with(|pending| pending.set(Some(id)));
+    LayerOwner {
+        id,
+        finished: false,
+    }
+}
+
+/// One evaluation's layer scope. Dropping closes it on every exit path.
+pub(crate) struct LayerScope {
+    id: u64,
+    merge_into: Option<u64>,
+}
+
+impl Drop for LayerScope {
+    fn drop(&mut self) {
+        finish_scope(self.id, self.merge_into);
+    }
+}
+
+fn finish_scope(id: u64, merge_into: Option<u64>) {
+    LAYERS.with(|slot| {
+        let mut frames = slot.borrow_mut();
+        let Some(index) = frames.iter().position(
+            |frame| matches!(frame.kind, FrameKind::Scope { id: frame_id, .. } if frame_id == id),
+        ) else {
+            return;
+        };
+        let popped = frames.remove(index);
+        let Some(owner_id) = merge_into else {
+            return;
+        };
+        if let Some(owner) = frames
+            .iter_mut()
+            .find(|frame| matches!(frame.kind, FrameKind::Owner(id) if id == owner_id))
+        {
+            owner.map.extend(popped.map);
+        }
+    });
+}
+
+/// Start one evaluation's layer scope. Only the scope that takes a pending
+/// owner token merges into that owner; a reentrant scope is discarded.
+pub(crate) fn begin_scope() -> LayerScope {
+    let id = next_frame_id();
+    let merge_into = PENDING_OWNER.with(|pending| pending.take());
+    LAYERS.with(|slot| {
+        slot.borrow_mut().push(LayerFrame {
+            map: LayerMap::new(),
+            kind: FrameKind::Scope { id },
+        });
+    });
+    LayerScope { id, merge_into }
+}
+
+/// True while a layer recorder is active; merge sites check this before
+/// building any path string, so the off case costs one thread-local read.
 pub(crate) fn is_active() -> bool {
-    LAYERS.with(|cell| cell.borrow().is_some())
+    LAYERS.with(|slot| !slot.borrow().is_empty())
+}
+
+/// Number of live layer frames. Test-only observation of the unwind
+/// guarantee; hosts never need this.
+#[cfg(test)]
+pub(crate) fn frame_depth() -> usize {
+    LAYERS.with(|slot| slot.borrow().len())
 }
 
 /// Record that `layer` wrote the value at `path` (last writer wins).
@@ -67,15 +196,47 @@ fn bounded(text: &str) -> String {
 }
 
 pub(crate) fn record(path: &str, layer: &str) {
-    if !is_active() {
-        return;
-    }
-    LAYERS.with(|cell| {
-        if let Some(map) = cell.borrow_mut().as_mut() {
-            if map.len() >= MAX_LAYER_PATHS && !map.contains_key(path) {
-                return;
-            }
-            map.insert(bounded(path), bounded(layer));
+    LAYERS.with(|slot| {
+        let mut frames = slot.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if frame.map.len() >= MAX_LAYER_PATHS && !frame.map.contains_key(path) {
+            return;
         }
+        frame.map.insert(bounded(path), bounded(layer));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reentrant_scope_is_discarded() {
+        let owner = begin_owner();
+        let walk = begin_scope();
+        record("outer", "profile:outer");
+        {
+            let _inner = begin_scope();
+            record("inner", "profile:inner");
+        }
+        drop(walk);
+        let map = owner.finish();
+        assert_eq!(map.get("outer").map(String::as_str), Some("profile:outer"));
+        assert!(!map.contains_key("inner"));
+        assert_eq!(frame_depth(), 0);
+    }
+
+    #[test]
+    fn a_caught_panic_removes_layer_frames() {
+        let caught = std::panic::catch_unwind(|| {
+            let _owner = begin_owner();
+            let _walk = begin_scope();
+            record("x", "profile:p");
+            panic!("boom");
+        });
+        assert!(caught.is_err());
+        assert_eq!(frame_depth(), 0, "a caught panic left a layer frame");
+    }
 }

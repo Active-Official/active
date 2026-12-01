@@ -959,11 +959,11 @@ fn a_warm_memo_hit_replays_table_merge_provenance() {
     let engine = Engine::new();
     let mut memo = IncrementalMemo::default();
     let record = |memo: &mut IncrementalMemo| {
-        let owned = active_core::unify::begin_recording_owner();
+        let owner = active_core::unify::begin_recording_owner();
         let _ = engine
             .evaluate_incremental(&module, memo)
             .expect("resilient");
-        active_core::unify::finish_recording(owned).expect("owned")
+        owner.finish()
     };
     let cold = record(&mut memo);
     assert!(cold.get("out.x").is_some(), "cold: {cold:?}");
@@ -1093,5 +1093,51 @@ fn a_memo_hit_restores_the_size_bookkeeping_for_new_dependents() {
             .expect_err("the hit must restore the target's measured size")
             .code(),
         "X006"
+    );
+}
+
+#[test]
+fn a_warm_memo_run_keeps_deferred_include_provenance() {
+    // Deferred include merges record provenance in the `Table` arm, which a
+    // memo hit skips. While a recorder is active those nodes re-evaluate, so
+    // a warm run carries the same records a cold one does (round-21 review).
+    use active_core::parser::{parse_with, IncludeLoader, ParseOptions};
+    use std::sync::Arc;
+    let loader: IncludeLoader = Arc::new(|path: &str| {
+        if path.ends_with("a.active") {
+            Ok("[server]\nport = 100\n".to_string())
+        } else if path.ends_with("b.active") {
+            Ok("[server]\nport = 200\n".to_string())
+        } else {
+            Err(format!("unexpected include {path}"))
+        }
+    });
+    let options = ParseOptions {
+        enable_includes: true,
+        include_loader: Some(loader),
+        ..ParseOptions::default()
+    };
+    let module = parse_with(
+        "include \"a.active\"\ninclude \"b.active\"\n",
+        "warm-merge",
+        options,
+    )
+    .expect("parses");
+    let engine = Engine::new();
+    let mut memo = IncrementalMemo::default();
+    let record = |memo: &mut IncrementalMemo| {
+        let owner = active_core::unify::begin_recording_owner();
+        let _ = engine
+            .evaluate_incremental(&module, memo)
+            .expect("resilient");
+        owner.finish()
+    };
+    let cold = record(&mut memo);
+    assert!(cold.get("server.port").is_some(), "cold: {cold:?}");
+    let warm = record(&mut memo);
+    assert!(memo.last_memo_hits > 0, "the warm run must hit the memo");
+    assert!(
+        warm.get("server.port").is_some(),
+        "warm lost the deferred merge record: {warm:?}"
     );
 }

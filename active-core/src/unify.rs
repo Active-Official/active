@@ -26,63 +26,166 @@ thread_local! {
     /// (round-20 review).
     static RECORDER: std::cell::RefCell<Vec<RecorderFrame>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Unique frame identity, so a guard removes exactly the frame it
+    /// opened even when a caught panic left inner frames above it.
+    static NEXT_FRAME_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The owner a wrapper just opened and whose walk has not started yet.
+    /// The walk's own scope takes it, so only that scope merges into that
+    /// owner; a reentrant walk finds it empty and its records are
+    /// discarded even when an owner frame sits below (round-21 review).
+    static PENDING_OWNER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Owner(u64),
+    Scope { id: u64 },
 }
 
 struct RecorderFrame {
     provenance: MergeProvenance,
-    /// An owner frame is a caller that wants the map back (inspect and the
-    /// `evaluate_with_*` wrappers). A scope frame belongs to one walk and
-    /// merges up only into an owner.
-    owner: bool,
+    kind: FrameKind,
 }
 
-/// Start a caller-owned recorder (inspect and the `evaluate_with_*`
-/// wrappers). The evaluator's own scope merges into it when the walk
-/// ends, and [`finish_recording`] returns it.
-pub fn begin_recording_owner() -> bool {
-    RECORDER.with(|slot| {
-        slot.borrow_mut().push(RecorderFrame {
-            provenance: MergeProvenance::new(),
-            owner: true,
-        });
-        true
+fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.with(|id| {
+        let value = id.get().wrapping_add(1);
+        id.set(value);
+        value
     })
 }
 
-/// Start one evaluation's recorder scope. Records made inside the scope
-/// go to its own frame, so a reentrant host evaluation cannot contaminate
-/// the outer document; on finish the frame merges into an enclosing
-/// *owner* only.
-pub fn begin_recording() -> bool {
-    RECORDER.with(|slot| {
-        slot.borrow_mut().push(RecorderFrame {
-            provenance: MergeProvenance::new(),
-            owner: false,
-        });
-        true
-    })
+fn clear_pending(id: u64) {
+    PENDING_OWNER.with(|pending| {
+        if pending.get() == Some(id) {
+            pending.set(None);
+        }
+    });
 }
 
-/// Close the frame this call opened. An owner frame returns its records;
-/// a scope frame returns `None`, merging up into an owner frame when one
-/// encloses it and otherwise discarding (blame already consumed it).
-pub fn finish_recording(owned: bool) -> Option<MergeProvenance> {
-    if !owned {
-        return None;
+/// A caller-owned recorder (inspect and the `evaluate_with_*` wrappers).
+/// Dropping without [`Self::finish`] removes its frame, so a caught panic
+/// cannot leave a stale owner on the thread (round-21 review).
+pub struct RecordingOwner {
+    id: u64,
+    finished: bool,
+}
+
+impl RecordingOwner {
+    /// Close the owner and return its records. Consuming, so the normal
+    /// return path and the unwind path cannot both close one frame.
+    pub fn finish(mut self) -> MergeProvenance {
+        self.finished = true;
+        clear_pending(self.id);
+        RECORDER.with(|slot| {
+            let mut frames = slot.borrow_mut();
+            let index = frames
+                .iter()
+                .position(|frame| matches!(frame.kind, FrameKind::Owner(id) if id == self.id));
+            index.map_or_else(MergeProvenance::new, |index| {
+                frames.remove(index).provenance
+            })
+        })
     }
-    RECORDER.with(|slot| {
-        let popped = slot.borrow_mut().pop()?;
-        if popped.owner {
-            return Some(popped.provenance);
+}
+
+impl Drop for RecordingOwner {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
         }
-        let mut frames = slot.borrow_mut();
-        if let Some(parent) = frames.last_mut() {
-            if parent.owner {
-                parent.provenance.extend(popped.provenance);
+        clear_pending(self.id);
+        RECORDER.with(|slot| {
+            let mut frames = slot.borrow_mut();
+            if let Some(index) = frames
+                .iter()
+                .position(|frame| matches!(frame.kind, FrameKind::Owner(id) if id == self.id))
+            {
+                frames.remove(index);
             }
+        });
+    }
+}
+
+/// Start a caller-owned recorder. The evaluator's own walk scope merges
+/// into it when the walk ends, and [`RecordingOwner::finish`] returns it.
+pub fn begin_recording_owner() -> RecordingOwner {
+    let id = next_frame_id();
+    RECORDER.with(|slot| {
+        slot.borrow_mut().push(RecorderFrame {
+            provenance: MergeProvenance::new(),
+            kind: FrameKind::Owner(id),
+        });
+    });
+    PENDING_OWNER.with(|pending| pending.set(Some(id)));
+    RecordingOwner {
+        id,
+        finished: false,
+    }
+}
+
+/// One evaluation's recorder scope. Records made inside go to its own
+/// frame; a reentrant host evaluation's scope is discarded. Dropping
+/// closes the frame on every exit path, including an unwind.
+pub struct RecordingScope {
+    id: u64,
+    merge_into: Option<u64>,
+    finished: bool,
+}
+
+impl RecordingScope {
+    pub fn finish(mut self) {
+        self.finished = true;
+        finish_scope(self.id, self.merge_into);
+    }
+}
+
+impl Drop for RecordingScope {
+    fn drop(&mut self) {
+        if !self.finished {
+            finish_scope(self.id, self.merge_into);
         }
-        None
-    })
+    }
+}
+
+fn finish_scope(id: u64, merge_into: Option<u64>) {
+    RECORDER.with(|slot| {
+        let mut frames = slot.borrow_mut();
+        let Some(index) = frames.iter().position(
+            |frame| matches!(frame.kind, FrameKind::Scope { id: frame_id, .. } if frame_id == id),
+        ) else {
+            return;
+        };
+        let popped = frames.remove(index);
+        let Some(owner_id) = merge_into else {
+            return;
+        };
+        if let Some(owner) = frames
+            .iter_mut()
+            .find(|frame| matches!(frame.kind, FrameKind::Owner(id) if id == owner_id))
+        {
+            owner.provenance.extend(popped.provenance);
+        }
+    });
+}
+
+/// Start one evaluation's recorder scope. The scope merges into the owner
+/// whose walk it is (taken from `PENDING_OWNER`); a reentrant walk's
+/// scope has no pending owner and is discarded on finish.
+pub fn begin_recording() -> RecordingScope {
+    let id = next_frame_id();
+    let merge_into = PENDING_OWNER.with(|pending| pending.take());
+    RECORDER.with(|slot| {
+        slot.borrow_mut().push(RecorderFrame {
+            provenance: MergeProvenance::new(),
+            kind: FrameKind::Scope { id },
+        });
+    });
+    RecordingScope {
+        id,
+        merge_into,
+        finished: false,
+    }
 }
 
 /// A copy of the innermost frame's map, if any. Callers that only need to
@@ -106,6 +209,13 @@ pub(crate) fn is_recording() -> bool {
     RECORDER.with(|slot| !slot.borrow().is_empty())
 }
 
+/// Number of live recorder frames. Test-only observation of the unwind
+/// guarantee; hosts never need this.
+#[doc(hidden)]
+pub fn recording_depth() -> usize {
+    RECORDER.with(|slot| slot.borrow().len())
+}
+
 /// Absorb one merge's records under a document path. A table `+` merges
 /// values, not document paths, so each record's local key (`x`, or the empty
 /// union root) is rebased to `prefix` or `prefix.x` before it enters the
@@ -119,9 +229,23 @@ pub(crate) fn record_under(provenance: &MergeProvenance, prefix: &str) {
     });
 }
 
+/// Mark a path a patch rewrote in the innermost recorder frame, dropping
+/// the merge records its old value had. A missing recorder is a no-op.
+pub(crate) fn mark_patched(path: &str) {
+    RECORDER.with(|slot| {
+        if let Some(frame) = slot.borrow_mut().last_mut() {
+            frame.provenance.prune_subtree(path);
+            frame.provenance.mark_patched(path);
+        }
+    });
+}
+
 /// Largest provenance map kept in memory. Beyond this the map reports
 /// truncation; a merge never fails just because provenance is large.
 pub const MAX_PROVENANCE_PATHS: usize = 65_536;
+/// Most patch-rewritten paths tracked per evaluation. A document with more
+/// reports truncation, which suppresses attribution (fail closed).
+const MAX_PATCHED_PATHS: usize = 4_096;
 /// One candidate in a deferred merge: the parsed value and its source
 /// identity. The parser keeps the first candidate in the tree; the
 /// evaluator unifies the candidates once their values exist.
@@ -239,6 +363,10 @@ pub struct MergeRecord {
 #[derive(Debug, Clone)]
 pub struct MergeProvenance {
     records: BTreeMap<String, MergeRecord>,
+    /// Paths a patch rewrote after the merges ran. Values there came from
+    /// authored patch directives, so no merge source can be blamed and the
+    /// parser's include map is stale for the subtree (round-21 review).
+    patched: Vec<String>,
     limit: usize,
     byte_limit: usize,
     bytes: usize,
@@ -255,6 +383,7 @@ impl MergeProvenance {
     pub fn new() -> Self {
         Self {
             records: BTreeMap::new(),
+            patched: Vec::new(),
             limit: MAX_PROVENANCE_PATHS,
             byte_limit: MAX_PROVENANCE_BYTES,
             bytes: 0,
@@ -266,6 +395,7 @@ impl MergeProvenance {
     pub fn with_limit(limit: usize) -> Self {
         Self {
             records: BTreeMap::new(),
+            patched: Vec::new(),
             limit,
             byte_limit: MAX_PROVENANCE_BYTES,
             bytes: 0,
@@ -277,6 +407,7 @@ impl MergeProvenance {
     pub fn with_limits(paths: usize, bytes: usize) -> Self {
         Self {
             records: BTreeMap::new(),
+            patched: Vec::new(),
             limit: paths,
             byte_limit: bytes,
             bytes: 0,
@@ -296,6 +427,34 @@ impl MergeProvenance {
     /// Agreement is not an introduction, so L-P21 blame skips it.
     pub(crate) fn record_agreed(&mut self, path: &str, winner: &MergeSource) {
         self.record_inner(path, winner, None, true);
+    }
+
+    /// Mark a path a patch rewrote. The runtime value there (and below)
+    /// came from an authored directive, so no earlier merge source owns it
+    /// and the parser's include map is stale for the subtree. A set that
+    /// would exceed the provenance caps reports truncation: attribution
+    /// then fails closed rather than guessing.
+    pub(crate) fn mark_patched(&mut self, path: &str) {
+        if self.truncated || self.patched.iter().any(|target| target == path) {
+            return;
+        }
+        if self.patched.len() >= MAX_PATCHED_PATHS || !self.try_charge(path.len() + 16, 0) {
+            self.truncated = true;
+            return;
+        }
+        self.patched.push(path.to_string());
+        self.patched.sort();
+    }
+
+    /// True when a patch rewrote `path` or a subtree that contains it.
+    /// Such a value has no merge or include author to name.
+    pub fn is_patched(&self, path: &str) -> bool {
+        self.patched.iter().any(|target| {
+            path == target
+                || path
+                    .strip_prefix(target.as_str())
+                    .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+        })
     }
 
     /// Look up one path. When [`Self::truncated`] is true, `None` means
@@ -427,11 +586,18 @@ impl MergeProvenance {
             self.bytes = 0;
             return;
         }
+        // Dot children are table descendants; bracket children are array
+        // elements, whose provenance the container record subsumes.
         let prefix = format!("{path}.");
+        let elements = format!("{path}[");
         let stale: Vec<String> = self
             .records
             .keys()
-            .filter(|candidate| candidate.as_str() == path || candidate.starts_with(&prefix))
+            .filter(|candidate| {
+                candidate.as_str() == path
+                    || candidate.starts_with(&prefix)
+                    || candidate.starts_with(&elements)
+            })
             .cloned()
             .collect();
         for key in stale {
@@ -455,6 +621,9 @@ impl MergeProvenance {
         if other.truncated {
             self.truncated = true;
         }
+        for target in &other.patched {
+            self.mark_patched(target);
+        }
         for (path, record) in &other.records {
             self.record_inner(path, &record.winner, None, record.agreed);
             for loser in &record.losers {
@@ -474,6 +643,16 @@ impl MergeProvenance {
     fn extend_ref_under(&mut self, other: &MergeProvenance, prefix: &str) {
         if other.truncated {
             self.truncated = true;
+        }
+        for target in &other.patched {
+            let rebased = if prefix.is_empty() {
+                target.clone()
+            } else if target.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}.{target}")
+            };
+            self.mark_patched(&rebased);
         }
         for (path, record) in &other.records {
             let rebased = if path.is_empty() {
@@ -1107,6 +1286,13 @@ fn unify_inner(
                     merged.insert(key.clone(), value);
                 }
                 None => {
+                    // The stronger side introduced this whole key: record
+                    // the container too, so a container-level contract
+                    // failure can name it (leaf records alone do not match
+                    // a table path).
+                    if matches!(right_value, Value::Table(map) if !map.is_empty()) {
+                        walk.provenance.record(&child, walk.right_source, None);
+                    }
                     walk.state.depth += 1;
                     record_leaves(
                         right_value,
@@ -1120,43 +1306,32 @@ fn unify_inner(
                 }
             }
         }
-        for (key, left_value) in left_table {
-            if walk.mode.aborts() && walk.reported.is_some() {
-                break;
-            }
-            if !right_table.contains_key(key) {
-                let child = join(path, key);
-                walk.state.depth += 1;
-                record_leaves(
-                    left_value,
-                    walk.left_source,
-                    &child,
-                    &mut walk.provenance,
-                    &mut walk.state,
-                )?;
-                walk.state.depth -= 1;
-            }
-        }
-        // The table path belongs to a side that actually contributed keys:
-        // an empty stronger table inherits the lower table and must not
-        // claim authorship of it. When both sides contributed, the keys
-        // agreed or merged, so the container itself introduced nothing.
-        let table_winner = match (left_table.is_empty(), right_table.is_empty()) {
-            (true, true) => walk.left_source,
-            (true, false) => walk.right_source,
-            (false, true) => walk.left_source,
+        // Keys only the left side has are inherited: the merge introduced
+        // nothing there, so recording them (under the profile union's
+        // synthetic `local/base`) would shadow the parser's real include
+        // attribution (round-21 review). Absence means "not an
+        // introduction"; the include map still names the include.
+        // The table path belongs to a side that actually contributed keys.
+        // An empty table on either side contributes nothing, so there is no
+        // record at all. When both sides contributed, only whole-table
+        // equality is agreement; a composition is the higher-priority
+        // side's introduction, and a container-level contract failure can
+        // name it (round-21 review).
+        match (left_table.is_empty(), right_table.is_empty()) {
+            (true, true) | (false, true) => {}
+            (true, false) => walk.provenance.record(path, walk.right_source, None),
             (false, false) => {
-                if walk.right_source.priority > walk.left_source.priority {
+                let winner = if walk.right_source.priority > walk.left_source.priority {
                     walk.right_source
                 } else {
                     walk.left_source
+                };
+                if merge_agree(left, right) {
+                    walk.provenance.record_agreed(path, winner);
+                } else {
+                    walk.provenance.record(path, winner, None);
                 }
             }
-        };
-        if left_table.is_empty() || right_table.is_empty() {
-            walk.provenance.record(path, table_winner, None);
-        } else {
-            walk.provenance.record_agreed(path, table_winner);
         }
         return Ok(Value::Table(merged));
     }
@@ -1417,11 +1592,11 @@ mod tests {
             provenance.get("server.port").expect("port").winner.label,
             "prod"
         );
-        assert_eq!(
-            provenance.get("server.tls").expect("tls").winner.label,
-            "base"
-        );
-        assert_eq!(provenance.get("host").expect("host").winner.label, "base");
+        // `server.tls` is inherited from the base: the overlay introduced
+        // nothing there, so it is deliberately not recorded (its include
+        // attribution, when any, comes from the parser's include map).
+        assert!(provenance.get("server.tls").is_none());
+        assert!(provenance.get("host").is_none());
         assert_eq!(provenance.get("extra").expect("extra").winner.label, "prod");
         assert_eq!(
             provenance.get("server").expect("table").winner.label,
@@ -1733,10 +1908,11 @@ mod tests {
         )
         .expect("table union");
         assert!(crate::diff::same_value(&merged, &base));
-        // The empty stronger table contributed nothing, so it must not
-        // claim authorship of the inherited root path.
-        let record = provenance.get("").expect("root record");
-        assert_eq!(record.winner.label, "local");
+        // The empty stronger table contributed nothing, so the merge is no
+        // introduction at all: no record, and the base keeps whatever
+        // attribution it already had (an include fill names its include).
+        assert!(provenance.get("").is_none());
+        assert!(provenance.is_empty());
     }
 
     #[test]
@@ -2064,35 +2240,129 @@ mod tests {
 
     #[test]
     fn recorder_frames_keep_reentrant_evaluations_apart() {
-        // An owner (inspect) collects the walk's scope. A scope started
+        // The owner (inspect) collects the walk's scope. A scope started
         // inside that walk (a host callback evaluating another document)
-        // records into its own frame, whose parent is the walk's scope,
-        // not the owner: its records are discarded, never merged up
-        // (round-20 review).
-        assert!(begin_recording_owner());
-        assert!(begin_recording(), "the walk's scope");
+        // records into its own frame; it has no pending owner, so it is
+        // discarded on finish and never merges into the outer owner
+        // (round-20 and round-21 reviews).
+        let owner = begin_recording_owner();
+        let walk = begin_recording();
         let mut outer = MergeProvenance::new();
         outer.record("outer", &source(MergePriority::Local, "y"), None);
         record(&outer);
 
-        assert!(begin_recording(), "the reentrant evaluation's scope");
+        let inner_scope = begin_recording();
         let mut inner = MergeProvenance::new();
         inner.record("inner", &source(MergePriority::Local, "x"), None);
         record(&inner);
-        assert!(
-            finish_recording(true).is_none(),
-            "a scope frame returns no map"
-        );
+        inner_scope.finish();
         let current = snapshot_recording().expect("the walk's scope is current");
         assert!(current.get("outer").is_some());
         assert!(
             current.get("inner").is_none(),
             "the reentrant scope must not contaminate the walk"
         );
-        assert!(finish_recording(true).is_none(), "the walk's scope");
-        let collected = finish_recording(true).expect("the owner returns its map");
+        walk.finish();
+        let collected = owner.finish();
         assert!(collected.get("outer").is_some());
         assert!(collected.get("inner").is_none());
+    }
+
+    #[test]
+    fn a_scope_without_its_owner_is_discarded_and_owners_are_unwind_safe() {
+        // A reentrant walk directly under an owner (no outer walk scope is
+        // open in this shape) still must not merge: only the scope that
+        // took the owner's pending token owns the merge.
+        let owner = begin_recording_owner();
+        record(&{
+            let mut stray = MergeProvenance::new();
+            stray.record("stray", &source(MergePriority::Local, "x"), None);
+            stray
+        });
+        assert!(
+            snapshot_recording()
+                .and_then(|map| map.get("stray").cloned())
+                .is_some(),
+            "records land in the owner frame until its walk scope opens"
+        );
+        let walk = begin_recording();
+        let inner_scope = begin_recording();
+        record(&{
+            let mut inner = MergeProvenance::new();
+            inner.record("inner", &source(MergePriority::Local, "x"), None);
+            inner
+        });
+        inner_scope.finish();
+        walk.finish();
+        let collected = owner.finish();
+        assert!(collected.get("stray").is_some());
+        assert!(collected.get("inner").is_none());
+    }
+
+    #[test]
+    fn a_patch_marker_covers_its_subtree_but_not_siblings() {
+        let mut provenance = MergeProvenance::new();
+        provenance.mark_patched("server.port");
+        assert!(provenance.is_patched("server.port"));
+        assert!(provenance.is_patched("server.port[0]"));
+        assert!(!provenance.is_patched("server"));
+        assert!(!provenance.is_patched("server.ports"));
+        provenance.mark_patched("arr");
+        assert!(provenance.is_patched("arr[0].deep"));
+    }
+
+    #[test]
+    fn table_agreement_is_equality_not_nonemptiness() {
+        // Both sides contributed keys, so the old rule called the container
+        // agreement. A profile-only child change must leave the container
+        // attributable (round-21 review).
+        let mut provenance = MergeProvenance::new();
+        unify(
+            &table(&[(
+                "server",
+                table(&[("port", Value::Int(5)), ("host", Value::String("x".into()))]),
+            )]),
+            &source(MergePriority::Local, "base"),
+            &table(&[
+                (
+                    "server",
+                    table(&[("port", Value::Int(99)), ("extra", Value::Int(1))]),
+                ),
+                ("newtable", table(&[("x", Value::Int(1))])),
+            ]),
+            &source(MergePriority::Profile, "prod"),
+            "",
+            &mut provenance,
+        )
+        .expect("union");
+        let container = provenance.get("server").expect("container record");
+        assert!(!container.agreed, "a composition is not agreement");
+        assert_eq!(container.winner.label, "prod");
+        assert!(
+            provenance.get("server.host").is_none(),
+            "an inherited leaf is not an introduction and must keep its include attribution"
+        );
+        assert!(provenance.get("server.port").is_some());
+        // A profile-introduced table records its container, so a
+        // container-level failure names the profile.
+        assert_eq!(
+            provenance.get("newtable").expect("new table").winner.label,
+            "prod"
+        );
+        assert!(provenance.get("newtable.x").is_some());
+
+        // Equal whole tables still agree.
+        let mut provenance = MergeProvenance::new();
+        unify(
+            &table(&[("server", table(&[("port", Value::Int(5))]))]),
+            &source(MergePriority::Local, "base"),
+            &table(&[("server", table(&[("port", Value::Int(5))]))]),
+            &source(MergePriority::Profile, "prod"),
+            "",
+            &mut provenance,
+        )
+        .expect("union");
+        assert!(provenance.get("server").expect("container").agreed);
     }
 
     #[test]

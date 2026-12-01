@@ -114,12 +114,10 @@ fn incremental_matches_full_evaluation_on_10k() {
     assert_eq!(int(nested(&incr, "t0", "k199")), 199);
     assert_eq!(int(nested(&incr, "t25", "k199")), 25 + 199);
     assert_eq!(int(nested(&incr, "t49", "k199")), 49 + 199);
-    // First call populates: every chain step evaluates. The only
-    // hits are the structurally identical `1` literals shared by
-    // all 50 chains (199 each) — same fingerprint, same value, so
-    // serving them memoized is sound. The lower bound tolerates
-    // walk-order luck (whichever occurrence stores first).
-    assert!(memo.last_memo_hits >= 9_751, "{}", memo.last_memo_hits);
+    // A node-keyed store never shares an entry between two nodes, so a
+    // first call serves nothing: every node is evaluated and minted
+    // under its own identity (L-P30).
+    assert_eq!(memo.last_memo_hits, 0);
     assert!(memo.last_eval_count >= 10_000, "{}", memo.last_eval_count);
 }
 
@@ -165,12 +163,12 @@ fn leaf_edit_recomputes_only_the_affected_chain() {
 }
 
 #[test]
-fn edit_aliasing_an_existing_value_serves_shared_memo() {
-    // Companion to the propagation test above: editing t0's leaf
-    // from 0 to 1 makes its chain structurally identical to t1's
-    // (1..200), so nearly every node is served from the memo and
-    // the values are still exactly right. Same fingerprint really
-    // means same value — across tables, not just across calls.
+fn edit_aliasing_an_existing_value_reevaluates_only_its_chain() {
+    // Companion to the propagation test above: editing t0's leaf from 0
+    // to 1 makes its chain structurally identical to t1's (1..200). A
+    // node-keyed store serves by identity, so t1's entries are never
+    // consulted for t0: only t0's chain re-evaluates, and every value is
+    // still exact (L-P30).
     let src = doc_10k();
     let module = parse(&src, "incremental").expect("must parse");
     let engine = engine_10k();
@@ -186,9 +184,11 @@ fn edit_aliasing_an_existing_value_serves_shared_memo() {
         .expect("must evaluate");
     assert_eq!(int(nested(&value, "t0", "k199")), 200);
     assert_eq!(int(nested(&value, "t1", "k199")), 200);
+    // The chain's keys, their reference nodes (`t0.kN/#0`, dependents of
+    // the edited key), and the root: reachability, not the whole document.
     assert!(
-        memo.last_eval_count <= 2,
-        "aliased chain must hit: {}",
+        memo.last_eval_count <= 410,
+        "only the edited chain may re-evaluate: {}",
         memo.last_eval_count
     );
 }
@@ -532,15 +532,20 @@ fn store_eviction_keeps_a_working_set_under_version_churn() {
     // long edit history cannot grow it without bound while a repeat call
     // still finds most of its fingerprints. Churn guarantees the trip;
     // values stay exact throughout.
+    // Key names churn with the version: node identities accumulate, so
+    // the LRU cap is exercised even though the document's shape is fixed
+    // (L-P30 per-node store). Values stay exact throughout.
     fn version(v: i64) -> String {
         (0..600)
-            .map(|k| format!("k{k} = {}\n", v * 1000 + k as i64))
+            .map(|k| format!("v{v}_k{k} = {}\n", v * 1000 + k as i64))
             .collect()
     }
-    let engine = Engine::new();
+    // Structural eviction assertion: lift the load-dependent clock.
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = 60_000;
     let mut memo = IncrementalMemo::default();
     let mut evicted = None;
-    let mut previous_len = 0usize;
+
     for v in 0..30 {
         let src = version(v);
         let module = parse(&src, "incremental").expect("must parse");
@@ -549,9 +554,10 @@ fn store_eviction_keeps_a_working_set_under_version_churn() {
             .expect("must evaluate");
         let full_count = memo.last_eval_count;
         assert!(full_count > 500, "{full_count}");
+        let last = format!("v{v}_k599");
         match &first {
             Value::Table(map) => assert_eq!(
-                int(map.get("k599").expect("k599 present")),
+                int(map.get(&last).expect("k599 present")),
                 v * 1000 + 599,
                 "wrong values at v{v}"
             ),
@@ -559,23 +565,21 @@ fn store_eviction_keeps_a_working_set_under_version_churn() {
         }
         // The cap is applied at the end of the call, so a shrink between
         // versions is the eviction.
-        let len_after_first = memo.len();
-        let dropped = len_after_first < previous_len;
-        previous_len = len_after_first;
+        // LRU evicts to the cap, so the length can plateau at the cap
+        // between versions; the call's own counter is the signal.
+        let dropped = memo.last_evicted > 0;
+
         let (second, _) = engine
             .evaluate_incremental(&module, &mut memo)
             .expect("must evaluate");
         assert_eq!(json(&second), json(&first), "repeat diverged at v{v}");
         if dropped {
-            // Partial eviction: the repeat recomputes the evicted half,
-            // never everything and never nothing.
-            assert!(
-                memo.last_eval_count > 0,
-                "partial eviction must miss some fingerprints at v{v}"
-            );
-            assert!(
-                memo.last_eval_count < full_count,
-                "partial eviction must keep some fingerprints at v{v}"
+            // Per-node LRU evicts the oldest identities; the version just
+            // evaluated was touched last, so the repeat still serves every
+            // current node. The working set never collapses.
+            assert_eq!(
+                memo.last_eval_count, 0,
+                "the current version must stay resident at v{v}"
             );
             evicted = Some(v);
             break;
@@ -590,7 +594,7 @@ fn store_eviction_keeps_a_working_set_under_version_churn() {
         .expect("must evaluate");
     match &value {
         Value::Table(map) => assert_eq!(
-            int(map.get("k0").expect("k0 present")),
+            int(map.get(&format!("v{v}_k0")).expect("k0 present")),
             v * 1000,
             "values stay exact after eviction"
         ),
@@ -646,16 +650,19 @@ fn memo_eviction_keeps_a_working_set_instead_of_clearing() {
     // a substantial working set behind, not a handful of fresh entries.
     let engine = Engine::new();
     let mut memo = active_core::IncrementalMemo::default();
-    let mut previous = 0usize;
+
     let mut evictions = 0;
     for i in 0..400 {
-        let src = format!("a = {i}\nb = a + 1\nc = b + 1\n");
+        // Fresh key names every document: identities accumulate, so the
+        // per-node LRU cap is reached without relying on fingerprint
+        // deduplication (L-P30).
+        let src = format!("a{i} = {i}\nb{i} = a{i} + 1\nc{i} = b{i} + 1\n");
         let module = parse(&src, "memo-evict").expect("parse");
         engine
             .evaluate_incremental(&module, &mut memo)
             .expect("evaluate");
         let len = memo.len();
-        if len < previous {
+        if memo.last_evicted > 0 {
             // An eviction just happened. Partial eviction leaves roughly
             // half the store; clear-all would leave only this call's
             // fresh entries.
@@ -665,7 +672,6 @@ fn memo_eviction_keeps_a_working_set_instead_of_clearing() {
                 "eviction dropped to {len} entries (a clear-all cliff)"
             );
         }
-        previous = len;
     }
     assert!(evictions >= 1, "the cap was never reached");
     assert!(
@@ -1140,4 +1146,102 @@ fn a_warm_memo_run_keeps_deferred_include_provenance() {
         warm.get("server.port").is_some(),
         "warm lost the deferred merge record: {warm:?}"
     );
+}
+
+#[test]
+fn a_warm_replay_keeps_the_cold_diagnostic_order() {
+    // Served diagnostics must interleave at their topological position:
+    // a separate serve pass would emit every unaffected node's findings
+    // before the affected node's, so a partial edit would reorder the
+    // report against a cold run (L-P30 review). One failing field per
+    // table keeps the order assertion simple and deterministic.
+    let src = "schema = { a = Int, b = Int, c = Int }\na = \"x\"\nb = \"y\"\nc = \"z\"\n";
+    let first = parse(src, "diag-order").expect("parses");
+    let engine = Engine::new();
+    let mut memo = IncrementalMemo::default();
+    let (_, cold) = engine
+        .evaluate_incremental(&first, &mut memo)
+        .expect("cold");
+    assert!(
+        cold.iter().any(|d| d.path.as_deref() == Some("a"))
+            && cold.iter().any(|d| d.path.as_deref() == Some("b")),
+        "fixture must report both fields: {cold:?}"
+    );
+    let edited_src = "schema = { a = Int, b = Int, c = Int }\na = \"x\"\nb = \"yy\"\nc = \"z\"\n";
+    let edited = parse(edited_src, "diag-order").expect("parses");
+    let (_, warm) = engine
+        .evaluate_incremental(&edited, &mut memo)
+        .expect("warm");
+    let (_, full) = engine.evaluate(&edited).expect("full");
+    let shape = |diagnostics: &[active_core::Diagnostic]| {
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code.clone(), diagnostic.path.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shape(&warm),
+        shape(&full),
+        "a warm replay must report in the cold order"
+    );
+}
+
+#[test]
+fn a_warm_replay_matches_the_cold_diagnostic_order() {
+    // Missing identifiers on two statements; edit only the second. Warm
+    // and cold must report the same order (L-P30 review: a separate serve
+    // pass emitted the unaffected node first).
+    let old = parse("a = missing_a\nb = missing_b\n", "order-mix").expect("parses");
+    let engine = Engine::new();
+    let mut memo = IncrementalMemo::default();
+    engine
+        .evaluate_incremental(&old, &mut memo)
+        .expect("warm baseline");
+    let new = parse("a = missing_a\nb = changed_b\n", "order-mix").expect("parses");
+    let (_, warm) = engine
+        .evaluate_incremental(&new, &mut memo)
+        .expect("incremental");
+    let (_, cold) = engine.evaluate(&new).expect("full");
+    let shape = |diagnostics: &[active_core::Diagnostic]| {
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code.clone(), diagnostic.path.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&warm), shape(&cold), "warm and cold must agree");
+}
+
+#[test]
+fn the_global_conflict_cap_keeps_the_cold_conflicts() {
+    // 1,024 equal-priority conflicts fill the global diagnostic cap. A
+    // warm run must not let cached later nodes consume the cap before
+    // earlier new conflicts: the surviving set must match a cold run
+    // (L-P30 review).
+    let old = (0..1024)
+        .map(|i| format!("out{i} = {{ k{i} = 1 }} + {{ k{i} = 2 }}\n"))
+        .collect::<String>();
+    let new =
+        format!("{old}new0 = {{ n0 = 1 }} + {{ n0 = 2 }}\nnew1 = {{ n1 = 1 }} + {{ n1 = 2 }}\n");
+    // Structural cap assertion on a 6k-node document: lift the clock.
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = 60_000;
+    let mut memo = IncrementalMemo::default();
+    let first = parse(&old, "cap-order").expect("parses");
+    engine
+        .evaluate_incremental(&first, &mut memo)
+        .expect("warm baseline");
+    let edited = parse(&new, "cap-order").expect("parses");
+    let (_, warm) = engine
+        .evaluate_incremental(&edited, &mut memo)
+        .expect("incremental");
+    let (_, cold) = engine.evaluate(&edited).expect("full");
+    let paths = |diagnostics: &[active_core::Diagnostic]| {
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "E046")
+            .map(|diagnostic| diagnostic.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&warm).len(), paths(&cold).len(), "same cap");
+    assert_eq!(paths(&warm), paths(&cold), "the same conflicts survive");
 }

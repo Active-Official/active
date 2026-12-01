@@ -92,13 +92,15 @@ fn a_reentrant_evaluation_does_not_share_attribution() {
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let inner = inner_src.to_string();
     let fired_cb = fired.clone();
-    let engine = Engine::hermetic().with_env_fallback(Arc::new(move |name: &str| {
+    let mut engine = Engine::hermetic().with_env_fallback(Arc::new(move |name: &str| {
         if name == "R20" && !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let inner_module = parse(&inner, "inner").expect("inner parses");
             let _ = Engine::new().evaluate(&inner_module);
         }
         None
     }));
+    // Structural attribution assertion: lift the load-dependent clock.
+    engine.budget.max_wall_ms = 60_000;
     let (_, diags) = engine.evaluate(&module).expect("resilient");
     assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
     let failure = t002(&diags);

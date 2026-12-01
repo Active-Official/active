@@ -10,6 +10,25 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P30: the dependency graph is the incremental substrate
+
+The memo is keyed by node identity (a keyed value path, or a keyed
+ancestor plus child slots for anonymous nodes) instead of an opaque
+fingerprint. A local-input fingerprint (`self_fp`, child slots folded by
+identity) seeds the change; reachability over the complete dependency
+graph — table nodes included — turns the seeds into the affected set, and
+the topological walk iterates only that set. Every other node is served
+by one identity lookup, so an edit skips the walk, not just evaluation.
+The arbitrary half-drop eviction is replaced by per-node LRU under the
+unchanged cap `max(1024, 4 × arena)`; stale identities from renames age
+out. `active/analysis` keeps its shape: `memo_hits` is `nodes_served`,
+and `nodes_walked + nodes_served` covers every value node (schema default
+expressions are walked each call; demand-excluded and check nodes are
+outside both). Incremental output stays byte-identical
+to a full evaluation. Equal values at different nodes are separate
+entries by design, so a first call serves nothing; the old
+fingerprint-shared aliasing is gone.
+
 ### L-P46 (recovery + quick fixes): the tree stays visible, the fix is one action
 
 The language server surfaces the shipped `suggest` planner as an eighth

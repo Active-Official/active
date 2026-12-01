@@ -69,26 +69,40 @@ Run with `cargo bench`. Two gates apply (LANG-K-002/K-004):
 
 `evaluate()` is untouched (always full — every existing caller
 keeps exact behavior). `evaluate_incremental(&self, module,
-memo: &mut IncrementalMemo)` reuses fingerprints memoized from
-previous calls in `memo` (one memo per document for long-lived
+memo: &mut IncrementalMemo)` reuses the per-node entries memoized
+from previous calls in `memo` (one memo per document for long-lived
 hosts; sharing a memo across engines is supported — the env
 test does exactly that):
 
-- Fingerprint per node: structural hash over the node tag, its
-  literal data, the environment values it reads, and its
-  dependencies' fingerprints (arena-indexed cache filled during
-  the topo walk — no recursion, no pre-pass, no per-edge map
-  lookup). Same fingerprint ⇒ same value: the engine's env
-  snapshot and all dependency values feed the hash
-  (`Engine::evaluate` never reads ambient state, §1
-  hermeticity), so rotation invalidates exactly the affected
-  cone. Profile selection, resilient mode, and budgets do NOT
-  travel in the hash — they form the config token, which
-  clears the store on any change (correctness over
-  cleverness).
-- The walk still visits every node in topological order, but
-  fingerprint hits skip evaluation and serve the memoized value
-  to dependents. Misses evaluate and store.
+- Node identity per entry: a keyed value path (`server.port`), or a
+  keyed ancestor plus the child-slot chain for an anonymous node
+  (`server.port/#0`); profiles root at `profile:<name>`, patches at
+  `patch:<index>`. Entries are keyed by identity, so an edit that does
+  not move a node keeps its entry.
+- Two fingerprints per node. `self_fp` covers local inputs only (tag,
+  literal, env value, keys, merge candidates) and folds each child
+  slot's *identity*, never a dependency's value: one O(V) pass. `eval_fp`
+  is the value fingerprint (dependencies folded by value), computed for
+  a node that is evaluated. Seeds are nodes whose `self_fp` differs from
+  the previous call, nodes with no comparable identity, and nodes with no
+  entry; the affected set is the seeds plus their transitive dependents
+  over the complete graph (table nodes included — the `impact` rendering
+  exclusion is not an invalidation rule). A first call, a configuration
+  change, an unkeyable document, or a missing baseline affects
+  everything: the rule errs toward recomputation.
+- The walk iterates the topological order and dispatches each node. An
+  unaffected node is answered by one identity lookup (value, diagnostics,
+  replayed charge, and size bookkeeping): no fingerprint is computed and
+  no evaluation runs. An affected node evaluates and mints. Dispatch is
+  O(V) and cheap, and doing it in topological order keeps served
+  diagnostics and replayed charges in the same order a cold run produces;
+  a separate pre-pass would reorder both (L-P30 review). `last_eval_count`
+  counts evaluated nodes and `last_memo_hits` counts served ones; together
+  they cover every value node. Schema default expressions are value nodes:
+  they carry no stable entry, so they are evaluated and counted as walked
+  on every call. Demand-excluded and check nodes are outside both.
+  `active/analysis` reports the two counters plus `nodes_total` (the
+  arena size).
 - Served diagnostics are re-anchored: memo entries hold
   diagnostics (with positions) from an earlier parse, so the
   hit path rewrites each served diagnostic's span/file from
@@ -99,22 +113,22 @@ test does exactly that):
   node-local; post-walk transforms (profiles, patches,
   validation) re-run every call rather than serving memoized
   diagnostics.
-- Fingerprint keys are salted per memo (`memo_salt`, getrandom
-  with a fixed fallback): keys are never a stable cross-process
-  oracle for short secret-derived values, and any collision
-  search restarts per memo. Output determinism is unaffected —
-  the salt only names internal keys. The 64-bit width stays
+- Fingerprints are salted per memo (`memo_salt`, getrandom with a fixed
+  fallback): they are never a stable cross-process oracle for short
+  secret-derived values, and any collision search restarts per memo.
+  Output determinism is unaffected — the salt only names internal
+  values. The 64-bit width stays
   load-bearing (a collision would serve a stale value): see
   the threat-model note (spec/threat-model.md, memo entries).
 - Telemetry per call: `last_eval_count` (actually evaluated) and
   `last_memo_hits`. Tests assert a leaf edit recomputes O(depth)
   nodes, not N.
 - Memory: the store is capped at `max(1024, 4 × arena nodes)`
-  entries per memo. Past the cap, roughly half the entries are evicted
-  (LANG-K-006), so a long-lived server keeps a working set instead of
-  collapsing to zero hits; which fingerprints survive is arbitrary (an
-  opaque cache key, never an input to results), and the store stays
-  linear in the document, never growing with edit history. Engines are
+  entries per memo. Past the cap the least-recently-used node is evicted
+  (a monotone tick), so a long-lived server keeps a working set instead
+  of collapsing to zero hits; eviction affects hit rate only (never an
+  input to results), and stale identities from renames and churn age out
+  instead of accumulating. Engines are
   cheap to drop;
   long-lived servers (the language server) reuse one memo per
   document to compound the wins: `Doc.memo` is carried across
@@ -148,18 +162,20 @@ criterion means, 100 samples each):
   `leaf_edit_recomputes_only_the_affected_chain` pins the exact
   coverage `hits + evals` across both calls)
 - structural sharing: the 9 950 identical `1` literals across
-  the 50 chains evaluate once and hit thereafter; an edit that
-  aliases a sibling chain (0→1) re-evaluates a single node
-  (the root table) with byte-identical output
-  (`edit_aliasing_an_existing_value_serves_shared_memo`)
+  the 50 chains evaluate once and are then served; an edit that
+  aliases a sibling chain (0→1) re-evaluates only the edited chain,
+  its reference nodes, and the root - never the aliased chain, whose
+  entries are keyed to its own identities
+  (`edit_aliasing_an_existing_value_reevaluates_only_its_chain`)
 - end-to-end `ACTIVE eval` (release CLI, pretty JSON to file):
   ~120 ms ≈ 36 ms startup/parse-input + 47 ms parse +
   25 ms eval + ~10 ms serialize; `ACTIVE check` (no serialize):
   ~111 ms. The in-process criterion numbers above are the
   C-055 acceptance basis; CLI startup is one-time process cost.
-- memory: linear by construction (at most one memo entry per
-  distinct fingerprint; steady-state re-evaluation allocates no
-  new entries — `last_eval_count == 0` in
+- memory: linear in the document plus identities that no longer
+  exist (one entry per node identity; LRU ages stale ones out;
+  steady-state re-evaluation allocates no new entries —
+  `last_eval_count == 0` in
   `steady_state_reevaluation_serves_everything_from_memo`)
 
 Optimization notes (2026-10-16): the first incremental cut was

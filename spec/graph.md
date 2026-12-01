@@ -23,6 +23,10 @@ language-server methods for agents and dashboards.
   of that exclusion, text output prints
   `note: no non-table dependents (table dependents excluded by design)`
   and JSON adds the same string as `"note"` (LANG-G-016).
+  The exclusion is a *rendering* rule: incremental invalidation
+  (spec/performance.md §2) uses the complete dependent set, table nodes
+  included, because a table carries a value that must recompute when a
+  field changes.
 - **why \<key\>** = transitive dependencies (what this value is
   built from), excluding the key itself, sorted by path.
 - Key resolution mirrors the evaluator: `resolve_value_path`

@@ -2129,6 +2129,7 @@ type MemoConfig = (
 /// the entry because the accountant is a walk side effect: a hit must replay
 /// it, or an incremental run's cumulative budget — and its X006 refusal —
 /// would depend on which nodes happened to be cached.
+#[derive(Clone)]
 struct MemoEntry {
     value: Value,
     diagnostics: Vec<Diagnostic>,
@@ -2146,10 +2147,29 @@ struct MemoEntry {
     /// `reported_sizes[node]` (0 unless the document carries material),
     /// restored so a dependent's report-side charge matches.
     report_size: u64,
+
+    /// The shipped value fingerprint (children folded by value). Served
+    /// only when the node is outside the affected set, so this is the
+    /// proof the entry still describes the current inputs.
+    eval_fp: u64,
+    /// Last-touch tick for the per-node LRU.
+    tick: u64,
 }
 
 pub struct IncrementalMemo {
-    map: HashMap<u64, MemoEntry>,
+    /// One entry per node identity (L-P30 §4.2): the key is the node's
+    /// canonical path, stable across parses, so a structural edit does
+    /// not reshuffle the store.
+    entries: HashMap<String, MemoEntry>,
+    /// The previous call's node-local fingerprints, by identity. The seed
+    /// pass compares against this map; a missing identity is a seed.
+    local: HashMap<String, u64>,
+    /// LRU index: tick -> identity. A stale tick whose entry is gone is
+    /// skipped by eviction.
+    lru: std::collections::BTreeMap<u64, String>,
+    /// Monotone touch counter (deterministic across the same call
+    /// sequence).
+    tick: u64,
     // The configuration token covers
     // (resilient, profile override, budget, materialise flag, taint
     // probe, mode, env-fallback presence): any configuration change
@@ -2173,22 +2193,31 @@ pub struct IncrementalMemo {
 }
 
 impl IncrementalMemo {
-    /// Number of memoized fingerprints. Telemetry only: the store is a
+    /// Number of memoized nodes. Telemetry only: the store is a
     /// performance cache, never an input to results.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.entries.len()
     }
 
-    /// True when the store holds no fingerprints.
+    /// True when the store holds no nodes.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.entries.is_empty()
+    }
+
+    /// Drop every entry and the seed baseline. Correctness never depends
+    /// on the store, so a configuration or environment change may clear
+    /// it wholesale (L-P30 §4.5 errs toward recomputation).
+    fn clear_store(&mut self) {
+        self.entries.clear();
+        self.local.clear();
+        self.lru.clear();
     }
 }
 
 impl std::fmt::Debug for IncrementalMemo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IncrementalMemo")
-            .field("entries", &self.map.len())
+            .field("entries", &self.entries.len())
             .field("last_eval_count", &self.last_eval_count)
             .field("last_memo_hits", &self.last_memo_hits)
             .field("last_evicted", &self.last_evicted)
@@ -2199,7 +2228,10 @@ impl std::fmt::Debug for IncrementalMemo {
 impl Default for IncrementalMemo {
     fn default() -> Self {
         Self {
-            map: HashMap::new(),
+            entries: HashMap::new(),
+            local: HashMap::new(),
+            lru: std::collections::BTreeMap::new(),
+            tick: 0,
             config: None,
             env_digest: None,
             salt: memo_salt(),
@@ -2210,20 +2242,20 @@ impl Default for IncrementalMemo {
     }
 }
 
-/// Bound the memo store, dropping at least `len - cap` entries so the bound
-/// actually holds; half the store is the floor, which avoids the full/empty
-/// oscillation a long-lived editor memo showed at the boundary (LANG-K-006).
-/// The number dropped is added to [`IncrementalMemo::last_evicted`].
+/// Bound the memo store, evicting the least-recently-used nodes (L-P30 §6).
+/// The cap is unchanged (`max(1024, 4 x arena)`); only the policy inside
+/// the bound changed, from an arbitrary half to per-node LRU. The number
+/// dropped is added to [`IncrementalMemo::last_evicted`].
 fn evict_memo(memo: &mut IncrementalMemo, cap: usize) -> u64 {
-    let len = memo.map.len();
-    if len <= cap {
-        return 0;
-    }
-    let drop = (len - cap).max(len / 2);
-    let doomed: Vec<u64> = memo.map.keys().take(drop).copied().collect();
-    let dropped = doomed.len() as u64;
-    for fingerprint in doomed {
-        memo.map.remove(&fingerprint);
+    let mut dropped = 0u64;
+    while memo.entries.len() > cap {
+        let Some((_, identity)) = memo.lru.pop_first() else {
+            break;
+        };
+        if memo.entries.remove(&identity).is_some() {
+            memo.local.remove(&identity);
+            dropped += 1;
+        }
     }
     memo.last_evicted = memo.last_evicted.saturating_add(dropped);
     dropped
@@ -2392,18 +2424,31 @@ fn canonical_env_map<I: Iterator<Item = (String, String)>>(
 /// Same fingerprint ⇒ same value: every input the evaluator can
 /// observe (literals, env snapshot, dependency values) feeds the
 /// hash.
-fn fingerprint_one(
-    engine: &Engine,
-    module: &Module,
-    id: NodeId,
-    cache: &[Option<u64>],
+/// One canonical structural fingerprint over a node's inputs.
+///
+/// `FpMode::Eval` is the shipped fingerprint: children are folded by
+/// their value fingerprints, read from `cache`. `FpMode::Local` (L-P30)
+/// hashes the same local inputs but folds each child SLOT's stable
+/// identity instead of the child's value, so it never reads a
+/// dependency's result: it answers "did this node's own inputs or shape
+/// change", and the reachability step turns that answer into the affected
+/// set. A slot with no identity makes the node non-memoizable under
+/// `Local`, which is conservative: a node that cannot be keyed is always
+/// evaluated.
+struct FpCx<'a> {
+    engine: &'a Engine,
+    module: &'a Module,
+    cache: &'a [Option<u64>],
+    identities: Option<&'a HashMap<NodeId, String>>,
     salt: u64,
-    materials: Option<&SecretProfile>,
-) -> Option<u64> {
+    materials: Option<&'a SecretProfile>,
+    mode: FpMode,
+}
+
+fn fingerprint_inner(cx: &FpCx<'_>, id: NodeId) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let child = |dep: &NodeId| cache.get(dep.0 as usize).copied().flatten();
-    let mut hasher = FpHasher::new(salt);
-    match module.get(id)? {
+    let mut hasher = FpHasher::new(cx.salt);
+    match cx.module.get(id)? {
         Node::Literal(v) => {
             0u8.hash(&mut hasher);
             fp_value(&mut hasher, v);
@@ -2414,24 +2459,24 @@ fn fingerprint_one(
             // A lazy host fallback can answer for an absent key with a
             // value this engine cannot hash. Never memoize that node
             // (or anything depending on it) across engines.
-            if engine.env_fallback.is_some() && !engine.env.contains_key(&key) {
+            if cx.engine.env_fallback.is_some() && !cx.engine.env.contains_key(&key) {
                 return None;
             }
             1u8.hash(&mut hasher);
             key.hash(&mut hasher);
-            engine.env.get(&key).hash(&mut hasher);
+            cx.engine.env.get(&key).hash(&mut hasher);
             match default {
-                Some(d) => child(d)?.hash(&mut hasher),
+                Some(d) => hash_child(&mut hasher, cx, *d)?,
                 None => 0u8.hash(&mut hasher),
             }
         }
         Node::Secret { locator } => {
             2u8.hash(&mut hasher);
-            child(locator)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *locator)?;
         }
         Node::Ref(target) => {
             3u8.hash(&mut hasher);
-            child(target)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *target)?;
         }
         Node::Ident(name) => {
             4u8.hash(&mut hasher);
@@ -2448,7 +2493,7 @@ fn fingerprint_one(
                     }
                     crate::ir::InterpPart::Expr(e) => {
                         1u8.hash(&mut hasher);
-                        child(e)?.hash(&mut hasher);
+                        hash_child(&mut hasher, cx, *e)?;
                     }
                 }
             }
@@ -2456,19 +2501,19 @@ fn fingerprint_one(
         Node::Binary { op, lhs, rhs } => {
             6u8.hash(&mut hasher);
             op.hash(&mut hasher);
-            child(lhs)?.hash(&mut hasher);
-            child(rhs)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *lhs)?;
+            hash_child(&mut hasher, cx, *rhs)?;
         }
         Node::Unary { op, expr } => {
             7u8.hash(&mut hasher);
             op.hash(&mut hasher);
-            child(expr)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *expr)?;
         }
         Node::Array { elements } => {
             8u8.hash(&mut hasher);
             elements.len().hash(&mut hasher);
             for element in elements {
-                child(element)?.hash(&mut hasher);
+                hash_child(&mut hasher, cx, *element)?;
             }
         }
         Node::Table { fields } => {
@@ -2476,11 +2521,11 @@ fn fingerprint_one(
             fields.len().hash(&mut hasher);
             for (key, child_id) in fields {
                 key.hash(&mut hasher);
-                child(child_id)?.hash(&mut hasher);
+                hash_child(&mut hasher, cx, *child_id)?;
             }
             // Deferred merges change this table's value, so every
             // candidate is an input to the fingerprint.
-            if let Some(pending) = module.merge_pending.get(&id) {
+            if let Some(pending) = cx.module.merge_pending.get(&id) {
                 pending.len().hash(&mut hasher);
                 for entry in pending {
                     entry.path.hash(&mut hasher);
@@ -2490,13 +2535,13 @@ fn fingerprint_one(
                         // are part of the diagnostic, so they are part of
                         // the fingerprint too.
                         candidate.source.hash(&mut hasher);
-                        module.node_files.get(&candidate.node).hash(&mut hasher);
-                        module
+                        cx.module.node_files.get(&candidate.node).hash(&mut hasher);
+                        cx.module
                             .node_spans
                             .get(&candidate.node)
                             .map(|s| (s.line, s.column, s.end_line, s.end_column))
                             .hash(&mut hasher);
-                        child(&candidate.node)?.hash(&mut hasher);
+                        hash_child(&mut hasher, cx, candidate.node)?;
                     }
                 }
             }
@@ -2504,24 +2549,24 @@ fn fingerprint_one(
         Node::Quantity { value, unit } => {
             10u8.hash(&mut hasher);
             unit.hash(&mut hasher);
-            child(value)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *value)?;
         }
         Node::Semantic { tag, inner } => {
             11u8.hash(&mut hasher);
             tag.as_str().hash(&mut hasher);
-            child(inner)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *inner)?;
         }
         Node::ContentAddressed { media_type, data } => {
             12u8.hash(&mut hasher);
-            child(media_type)?.hash(&mut hasher);
-            child(data)?.hash(&mut hasher);
+            hash_child(&mut hasher, cx, *media_type)?;
+            hash_child(&mut hasher, cx, *data)?;
             // Structural taint is an input to the value: adding a
             // `secret(data)` or `secret(media)` elsewhere in the
             // document must not serve a memoized untainted blob.
-            materials
+            cx.materials
                 .is_some_and(|profile| profile.node_is_secret(*data))
                 .hash(&mut hasher);
-            materials
+            cx.materials
                 .is_some_and(|profile| profile.node_is_secret(*media_type))
                 .hash(&mut hasher);
         }
@@ -2532,16 +2577,234 @@ fn fingerprint_one(
     // structurally identical nodes must not share an entry when one reports
     // at the marker and the other at its real size. `materials` is present
     // whenever a charge is reported.
-    if let Some(profile) = materials {
+    if let Some(profile) = cx.materials {
         profile.node_is_secret(id).hash(&mut hasher);
         profile.node_is_path_material(id).hash(&mut hasher);
-        if let Some(Node::Env { name, .. }) = module.get(id) {
+        if let Some(Node::Env { name, .. }) = cx.module.get(id) {
             profile.env_is_material(name).hash(&mut hasher);
         }
     }
     Some(hasher.finish())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FpMode {
+    Local,
+    Eval,
+}
+
+/// Fold one child slot into the fingerprint: its value fingerprint in
+/// `Eval` mode, its stable identity in `Local` mode.
+fn hash_child(hasher: &mut FpHasher, cx: &FpCx<'_>, dep: NodeId) -> Option<()> {
+    use std::hash::Hash;
+    match cx.mode {
+        FpMode::Eval => cx
+            .cache
+            .get(dep.0 as usize)
+            .copied()
+            .flatten()?
+            .hash(hasher),
+        FpMode::Local => cx.identities?.get(&dep)?.hash(hasher),
+    }
+    Some(())
+}
+
+/// The shipped fingerprint (`FpMode::Eval`).
+fn fingerprint_one(
+    engine: &Engine,
+    module: &Module,
+    id: NodeId,
+    cache: &[Option<u64>],
+    salt: u64,
+    materials: Option<&SecretProfile>,
+) -> Option<u64> {
+    fingerprint_inner(
+        &FpCx {
+            engine,
+            module,
+            cache,
+            identities: None,
+            salt,
+            materials,
+            mode: FpMode::Eval,
+        },
+        id,
+    )
+}
+
+/// The node-local fingerprint (`FpMode::Local`, L-P30): a change means
+/// the node's own inputs or shape changed.
+fn local_fingerprint_one(
+    engine: &Engine,
+    module: &Module,
+    id: NodeId,
+    identities: &HashMap<NodeId, String>,
+    salt: u64,
+    materials: Option<&SecretProfile>,
+) -> Option<u64> {
+    fingerprint_inner(
+        &FpCx {
+            engine,
+            module,
+            cache: &[],
+            identities: Some(identities),
+            salt,
+            materials,
+            mode: FpMode::Local,
+        },
+        id,
+    )
+}
+
+/// Stable node identities for the incremental substrate (L-P30 §4.2).
+///
+/// A keyed value path (`server.port`) is the identity. An anonymous
+/// descendant appends `/#<slot>` (or `/<key>` under a table) to its
+/// ancestor's identity; a profile body is rooted at `profile:<name>` and a
+/// patch at `patch:<source index>`. `None` when two nodes claim one
+/// identity, which makes the caller treat the document as fully affected.
+fn memo_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
+    let keyed = module.value_paths();
+    let mut identities: HashMap<NodeId, String> = HashMap::new();
+    let mut claimed: HashMap<String, NodeId> = HashMap::new();
+    let mut stack: Vec<(NodeId, String)> = Vec::new();
+    if let Some(root) = module.root {
+        stack.push((root, String::new()));
+    }
+    for (name, id) in &module.bindings {
+        stack.push((*id, name.clone()));
+    }
+    for (name, id) in &module.profiles {
+        stack.push((*id, format!("profile:{name}")));
+    }
+    for (index, id) in module.patches.iter().enumerate() {
+        stack.push((*id, format!("patch:{index}")));
+    }
+    while let Some((id, base)) = stack.pop() {
+        let identity = keyed.get(&id).cloned().unwrap_or(base);
+        match identities.get(&id) {
+            // The same node reached by two routes with the same canonical
+            // name (a binding and a reference to it): already walked.
+            Some(existing) if existing == &identity => continue,
+            Some(_) => return None,
+            None => {
+                // Two DIFFERENT nodes claiming one identity would make the
+                // store serve one node's value for another (a dotted key
+                // and a nested path can alias). Fall back to a full walk.
+                if claimed.insert(identity.clone(), id).is_some() {
+                    return None;
+                }
+                identities.insert(id, identity.clone());
+            }
+        }
+        let Some(node) = module.get(id) else {
+            continue;
+        };
+        match node {
+            // A patch directive's value is outside `node_children`.
+            Node::PatchDirective { op } => {
+                if let crate::ir::PatchOp::Set { value, .. } = op {
+                    stack.push((*value, format!("{identity}/value")));
+                }
+            }
+            // Table fields use their key, so inserting a sibling cannot
+            // shift a later field's identity.
+            Node::Table { fields } => {
+                for (key, child) in fields {
+                    stack.push((*child, format!("{identity}/{key}")));
+                }
+            }
+            _ => {
+                for (slot, child) in crate::secret::node_children(node).into_iter().enumerate() {
+                    stack.push((child, format!("{identity}/#{slot}")));
+                }
+            }
+        }
+    }
+    Some(identities)
+}
+
+/// The nodes this call must evaluate, plus the current local fingerprints
+/// (L-P30 §4.4). Seeds are nodes whose local fingerprint differs from the
+/// previous call and nodes with no comparable identity (which are always
+/// evaluated); the affected set adds every transitive dependent over the
+/// complete graph (table nodes included - never the `impact` rendering
+/// view, which excludes them).
+fn memo_affected(
+    engine: &Engine,
+    module: &Module,
+    memo: &IncrementalMemo,
+    identities: &HashMap<NodeId, String>,
+    order: &[NodeId],
+    materials: Option<&SecretProfile>,
+) -> (std::collections::HashSet<NodeId>, HashMap<String, u64>) {
+    let mut seeds: Vec<NodeId> = Vec::new();
+    let mut current: HashMap<String, u64> = HashMap::with_capacity(identities.len());
+    for &id in order {
+        let Some(identity) = identities.get(&id) else {
+            // A node that cannot be keyed cannot be compared or served:
+            // always evaluate it, and let reachability cover its
+            // dependents.
+            seeds.push(id);
+            continue;
+        };
+        let Some(local) =
+            local_fingerprint_one(engine, module, id, identities, memo.salt, materials)
+        else {
+            seeds.push(id);
+            continue;
+        };
+        current.insert(identity.clone(), local);
+        if memo.local.get(identity) != Some(&local) {
+            seeds.push(id);
+        }
+    }
+    let mut affected: std::collections::HashSet<NodeId> = seeds.iter().copied().collect();
+    let mut stack = seeds;
+    while let Some(id) = stack.pop() {
+        let Some(&index) = module.node_to_graph.get(&id) else {
+            continue;
+        };
+        for dependent in module
+            .graph
+            .neighbors_directed(index, petgraph::Direction::Outgoing)
+        {
+            let dependent = module.graph[dependent];
+            if affected.insert(dependent) {
+                stack.push(dependent);
+            }
+        }
+    }
+    (affected, current)
+}
+
+/// Store one entry and stamp it for the LRU. An overwritten entry's old
+/// tick key must be retired first, or eviction would later pop a stale
+/// tick and remove the live entry (L-P30 review).
+fn memo_insert(memo: &mut IncrementalMemo, identity: &str, entry: MemoEntry) {
+    memo.tick = memo.tick.wrapping_add(1);
+    let tick = memo.tick;
+    let mut entry = entry;
+    entry.tick = tick;
+    if let Some(old) = memo.entries.insert(identity.to_string(), entry) {
+        memo.lru.remove(&old.tick);
+    }
+    memo.lru.insert(tick, identity.to_string());
+}
+
+/// Touch an entry for the per-node LRU: retire the old tick key and stamp
+/// a new one (L-P30 §6.1).
+fn memo_touch(memo: &mut IncrementalMemo, identity: &str) {
+    if let Some(old) = memo.entries.get(identity).map(|entry| entry.tick) {
+        memo.lru.remove(&old);
+    }
+    memo.tick = memo.tick.wrapping_add(1);
+    let tick = memo.tick;
+    if let Some(entry) = memo.entries.get_mut(identity) {
+        entry.tick = tick;
+    }
+    memo.lru.insert(tick, identity.to_string());
+}
 /// Digest of the material inputs a redacting path absorbs (L-P12 reviews).
 /// The engine snapshot and the per-walk fallback snapshot are the values;
 /// the profile's two text sets are the authored and runtime secret text.
@@ -3274,7 +3537,7 @@ impl Engine {
                 }),
         );
         if memo.config.as_ref() != Some(&token) {
-            memo.map.clear();
+            memo.clear_store();
             memo.config = Some(token);
         }
         memo.last_eval_count = 0;
@@ -3287,6 +3550,7 @@ impl Engine {
         // not grow the store, so bound it here too. The authored arena is
         // the only length available; the tighter cap is still safe.
         if outcome.is_err() {
+            memo.local.clear();
             evict_memo(memo, module.arena.len().saturating_mul(4).max(1024));
         }
         outcome.map(|(value, diagnostics)| (value, diagnostics, seeds))
@@ -3666,7 +3930,7 @@ impl Engine {
                 .as_ref()
                 .map(|profile| material_env_digest(profile, &self.env, &material_fallback));
             if memo.env_digest != digest {
-                memo.map.clear();
+                memo.clear_store();
                 memo.env_digest = digest;
             }
         }
@@ -3873,6 +4137,58 @@ impl Engine {
         } else {
             Vec::new()
         };
+        // L-P30: node identities and the affected set. A first call, a
+        // configuration change, an unkeyable document, or a missing
+        // baseline affects everything - the rule errs toward
+        // recomputation. `current_local` is the next call's seed baseline.
+        let node_identities = memo.as_deref().and_then(|_| memo_identities(module));
+        let order_ids: Vec<NodeId> = order.iter().map(|&index| module.graph[index]).collect();
+        let mut affected: std::collections::HashSet<NodeId> = order_ids.iter().copied().collect();
+        let mut current_local: HashMap<String, u64> = HashMap::new();
+        if let (Some(memo_ctx), Some(identities)) = (memo.as_deref(), node_identities.as_ref()) {
+            if memo_ctx.local.is_empty() {
+                // No baseline yet: no entry can be served, so the walk
+                // evaluates everything while recording the baseline.
+                for &id in &order_ids {
+                    let Some(identity) = identities.get(&id) else {
+                        continue;
+                    };
+                    if let Some(local) = local_fingerprint_one(
+                        self,
+                        module,
+                        id,
+                        identities,
+                        memo_ctx.salt,
+                        secret_profile.as_ref(),
+                    ) {
+                        current_local.insert(identity.clone(), local);
+                    }
+                }
+            } else {
+                let (next_affected, next_local) = memo_affected(
+                    self,
+                    module,
+                    memo_ctx,
+                    identities,
+                    &order_ids,
+                    secret_profile.as_ref(),
+                );
+                affected = next_affected;
+                current_local = next_local;
+            }
+            // Recording forces `+` and deferred-merge tables to evaluate:
+            // their provenance is an evaluation side effect a serve would
+            // skip (round-21 review).
+            if recording {
+                for &id in &order_ids {
+                    if matches!(module.get(id), Some(Node::Binary { op: BinOp::Add, .. }))
+                        || module.merge_pending.contains_key(&id)
+                    {
+                        affected.insert(id);
+                    }
+                }
+            }
+        }
         // The demanded path, or `None` for `All`; a cone restricts the
         // post-walk transforms to the paths it materialised (§2.3).
         let cone = demand.path();
@@ -3906,6 +4222,89 @@ impl Engine {
             if !demand.contains(node_id) {
                 continue;
             }
+            // L-P30: an unaffected node is answered here, in topological
+            // order, so served diagnostics and replayed charges interleave
+            // exactly as a cold run's would. No fingerprint is computed and
+            // no evaluation runs; the dispatch itself is O(V) and cheap.
+            if let (Some(memo_ctx), Some(identities)) =
+                (memo.as_deref_mut(), node_identities.as_ref())
+            {
+                if !affected.contains(&node_id) {
+                    if let Some(identity) = identities.get(&node_id) {
+                        if let Some(entry) = memo_ctx.entries.get(identity).cloned() {
+                            memo_touch(memo_ctx, identity);
+                            memo_ctx.last_memo_hits += 1;
+                            account.charge_scoped(
+                                module,
+                                Some(node_id),
+                                entry.spent,
+                                entry.reported,
+                            )?;
+                            let index = node_id.0 as usize;
+                            if let Some(slot) = actual_sizes.get_mut(index) {
+                                *slot = entry.actual_size;
+                            }
+                            if let Some(actual) = entry.actual_override {
+                                actuals.insert(node_id, actual);
+                            }
+                            if has_material {
+                                if let Some(slot) = reported_sizes.get_mut(index) {
+                                    *slot = entry.report_size;
+                                }
+                            }
+                            if let Some(slot) = fp_cache.get_mut(index) {
+                                *slot = Some(entry.eval_fp);
+                            }
+                            let value = entry.value.clone();
+                            let span = module.node_spans.get(&node_id).cloned();
+                            let file = module.node_files.get(&node_id).cloned();
+                            for d in &entry.diagnostics {
+                                if d.code == "E046" {
+                                    if merge_reported >= MAX_MERGE_DIAGNOSTICS {
+                                        continue;
+                                    }
+                                    merge_reported += 1;
+                                }
+                                let mut fresh = d.clone();
+                                let add_merge = fresh.code == "E046"
+                                    && matches!(
+                                        module.get(node_id),
+                                        Some(Node::Binary { op: BinOp::Add, .. })
+                                    );
+                                if fresh.code != "E046" || add_merge {
+                                    fresh.span = span.clone();
+                                    fresh.file = file.clone();
+                                }
+                                if add_merge {
+                                    refresh_table_merge_message(module, node_id, &mut fresh);
+                                }
+                                diagnostics.push(fresh);
+                            }
+                            if let Some(out) = seeds.as_deref_mut() {
+                                if let Some(profile) = secret_profile.as_ref() {
+                                    let structural = profile.node_is_secret(node_id);
+                                    let path_material = profile.node_is_path_material(node_id)
+                                        && !profile.node_is_export_visible(node_id);
+                                    if structural || path_material {
+                                        let text = match &value {
+                                            Value::Secret(text) => Some(text.to_string()),
+                                            Value::String(text) => Some(text.clone()),
+                                            _ => None,
+                                        };
+                                        if let Some(text) = text {
+                                            if structural || text.len() >= 4 {
+                                                out.insert(text);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            values.insert(node_id, value);
+                            continue;
+                        }
+                    }
+                }
+            }
             let diag_start = diagnostics.len();
             let node = module.get(node_id).ok_or(EvalError::MissingNode(node_id))?;
             // Incremental fast path: the fingerprint is computed
@@ -3938,131 +4337,8 @@ impl Engine {
                         }
                     }
                     memo_fp = Some(fp);
-                    // A table `+` records provenance as a side effect of its
-                    // evaluation, and a table with deferred include merges
-                    // records them in its `Table` arm; a memo hit would skip
-                    // both. While a recorder is active those nodes
-                    // re-evaluate instead, so a warm run carries the same
-                    // provenance as a cold one (round-21 review).
-                    let skip_hit = recording
-                        && (matches!(
-                            module.get(node_id),
-                            Some(Node::Binary { op: BinOp::Add, .. })
-                        ) || module.merge_pending.contains_key(&node_id));
-                    if let Some(entry) = memo.map.get(&fp).filter(|_| !skip_hit) {
-                        // Replay the charge the minting evaluation paid. The
-                        // accountant is a walk side effect, not part of the
-                        // memoized result; without this, a hit would skip the
-                        // growth a `+` union, a clone, or an env read owes, so
-                        // an incremental run could accept a document a fresh
-                        // run refuses (X006). Charge BEFORE materialising the
-                        // cached value: the fresh Env and Ref paths charge
-                        // before they clone, so the allocation guard must hold
-                        // on a hit too.
-                        account.charge_scoped(
-                            module,
-                            Some(node_id),
-                            entry.spent,
-                            entry.reported,
-                        )?;
-                        // Restore the size bookkeeping a hit skips. A
-                        // dependent `Ref` or container charges the clone
-                        // growth it reads here, and a report-side dependent
-                        // reads `reported_sizes`; without this a warm run
-                        // under-charges a newly added alias (`out = base`
-                        // after `base` was warmed).
-                        let index = node_id.0 as usize;
-                        if let Some(slot) = actual_sizes.get_mut(index) {
-                            *slot = entry.actual_size;
-                        }
-                        if let Some(actual) = entry.actual_override {
-                            actuals.insert(node_id, actual);
-                        }
-                        if has_material {
-                            if let Some(slot) = reported_sizes.get_mut(index) {
-                                *slot = entry.report_size;
-                            }
-                        }
-                        let value = entry.value.clone();
-                        let span = module.node_spans.get(&node_id).cloned();
-                        let file = module.node_files.get(&node_id).cloned();
-                        for d in &entry.diagnostics {
-                            // The global E046 cap covers memo-served
-                            // diagnostics too: a warm run must not report
-                            // more conflicts than a cold one.
-                            if d.code == "E046" {
-                                if merge_reported >= MAX_MERGE_DIAGNOSTICS {
-                                    continue;
-                                }
-                                merge_reported += 1;
-                            }
-                            let mut fresh = d.clone();
-                            // A served diagnostic must carry the CURRENT
-                            // parse's position: the memo can hold a
-                            // structurally identical node from an earlier
-                            // parse that sat on different lines (locations
-                            // are not part of the fingerprint). Walk
-                            // diagnostics are node-local — emitted while
-                            // evaluating this node — so re-anchor to its
-                            // span/file. The two E046 producers differ: a
-                            // table `+` (`eval_table_add`) anchors its E046
-                            // to this `+` node, so it re-anchors and its
-                            // message — naming both operands, whose
-                            // positions the fingerprint omits — is
-                            // re-rendered from the current module; a merge
-                            // candidate (`apply_pending_merges`) runs during
-                            // the `Table` arm but anchors its E046 to the
-                            // CANDIDATE node, not this one, so it keeps the
-                            // stored position (re-anchoring would misfile it,
-                            // often onto a scope with no span).
-                            let add_merge = fresh.code == "E046"
-                                && matches!(
-                                    module.get(node_id),
-                                    Some(Node::Binary { op: BinOp::Add, .. })
-                                );
-                            if fresh.code != "E046" || add_merge {
-                                fresh.span = span.clone();
-                                fresh.file = file.clone();
-                            }
-                            if add_merge {
-                                refresh_table_merge_message(module, node_id, &mut fresh);
-                            }
-                            diagnostics.push(fresh);
-                        }
-                        memo.last_memo_hits += 1;
-                        if let Some(out) = seeds.as_deref_mut() {
-                            if let Some(profile) = secret_profile.as_ref() {
-                                let structural = profile.node_is_secret(node_id);
-                                // A node served at a material path is
-                                // material for this evaluation unless it
-                                // is still exported through a benign
-                                // path (the renderer redacts the material
-                                // occurrence; spreading the seed would
-                                // corrupt the benign one).
-                                let path_material = profile.node_is_path_material(node_id)
-                                    && !profile.node_is_export_visible(node_id);
-                                if structural || path_material {
-                                    let text = match &value {
-                                        Value::Secret(text) => Some(text.to_string()),
-                                        Value::String(text) => Some(text.clone()),
-                                        _ => None,
-                                    };
-                                    if let Some(text) = text {
-                                        if structural || text.len() >= 4 {
-                                            out.insert(text);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // One value, one clone: the seeds above borrow it,
-                        // then the walk map takes ownership.
-                        values.insert(node_id, value);
-                        continue;
-                    }
                 }
             }
-
             let diag_mark = diagnostics.len();
             // What this node's own evaluation charges; stored with the memo
             // entry so a hit can replay it (the accountant is not memoized).
@@ -4685,27 +4961,37 @@ impl Engine {
             // later calls (misses only — hits continued above).
             if let Some(memo) = memo.as_mut() {
                 memo.last_eval_count += 1;
+
                 // A node evaluated once the global E046 cap was full may have
                 // had a conflict suppressed. The cap state is not part of the
                 // fingerprint, so caching that empty slice would hide the
                 // conflict on a later run whose cap has room. Such a node is
                 // not memoized, so the next run re-evaluates it.
                 if merge_reported < MAX_MERGE_DIAGNOSTICS {
-                    if let Some(fp) = memo_fp {
-                        let fresh = diagnostics[diag_mark..].to_vec();
-                        let index = node_id.0 as usize;
-                        memo.map.insert(
-                            fp,
-                            MemoEntry {
-                                value: value.clone(),
-                                diagnostics: fresh,
-                                spent: account.spent.saturating_sub(spent_before),
-                                reported: account.reported.saturating_sub(reported_before),
-                                actual_size: actual_sizes.get(index).copied().unwrap_or(0),
-                                actual_override: actuals.get(&node_id).copied(),
-                                report_size: reported_sizes.get(index).copied().unwrap_or(0),
-                            },
-                        );
+                    if let Some(identity) = node_identities
+                        .as_ref()
+                        .and_then(|identities| identities.get(&node_id))
+                        .cloned()
+                    {
+                        if let Some(eval_fp) = memo_fp {
+                            let fresh = diagnostics[diag_mark..].to_vec();
+                            let index = node_id.0 as usize;
+                            memo_insert(
+                                memo,
+                                &identity,
+                                MemoEntry {
+                                    value: value.clone(),
+                                    diagnostics: fresh,
+                                    spent: account.spent.saturating_sub(spent_before),
+                                    reported: account.reported.saturating_sub(reported_before),
+                                    actual_size: actual_sizes.get(index).copied().unwrap_or(0),
+                                    actual_override: actuals.get(&node_id).copied(),
+                                    report_size: reported_sizes.get(index).copied().unwrap_or(0),
+                                    eval_fp,
+                                    tick: 0,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -5142,6 +5428,15 @@ impl Engine {
         // not enough; drop at least `len - cap`, keeping half as the floor
         // that avoids the full/empty oscillation (LANG-K-006).
         if let Some(memo) = memo.as_mut() {
+            // The next call's seed baseline. Only a successful walk
+            // publishes it; an error clears it so the next call re-seeds.
+            // Keep only identities the store actually holds (a node whose
+            // mint was skipped at the diagnostic cap has a local
+            // fingerprint but no entry; keeping it would let the baseline
+            // outgrow the store - L-P30 review).
+            current_local.retain(|identity, _| memo.entries.contains_key(identity));
+            memo.local = std::mem::take(&mut current_local);
+
             evict_memo(memo, module.arena.len().saturating_mul(4).max(1024));
         }
         Ok((result, diagnostics, expanded))
@@ -7780,3 +8075,103 @@ other:
         );
     }
 }
+
+#[cfg(test)]
+mod lp30_tests {
+    use super::*;
+
+    #[test]
+    fn identities_stay_stable_across_value_and_sibling_edits() {
+        let a = crate::parse("server = { host = \"h\", port = 1 }\nkeep = 2\n", "id-a")
+            .expect("parses");
+        let b = crate::parse(
+            "server = { host = \"h\", port = 9 }\nkeep = 2\nextra = 3\n",
+            "id-b",
+        )
+        .expect("parses");
+        let first = memo_identities(&a).expect("identities");
+        let second = memo_identities(&b).expect("identities");
+        let second_paths: std::collections::HashSet<&String> = second.values().collect();
+        for (_, path) in first.iter().filter(|(_, path)| path.starts_with("server")) {
+            assert!(
+                second_paths.contains(path),
+                "identity {path} moved across a value edit and a new sibling"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dotted_key_and_a_nested_path_cannot_claim_one_identity() {
+        // A host-built (or future parsed) module can carry a flat key whose
+        // text equals a nested path; both would resolve to `x.y` and the
+        // store would serve one node's value for the other. Identity
+        // construction must refuse (full fallback) - L-P30 review.
+        let mut module = crate::parse("x = { y = 1 }\n", "dup-id").expect("parses");
+        let root = module.root.expect("root");
+        let literal = NodeId(module.arena.len() as u32);
+        module.arena.push(Node::Literal(Value::Int(2)));
+        let Node::Table { fields } = module.get_mut(root).expect("root") else {
+            panic!("root must be a table");
+        };
+        fields.insert("x.y".to_string(), literal);
+        assert!(
+            memo_identities(&module).is_none(),
+            "two nodes claiming x.y must fall back to a full walk"
+        );
+    }
+
+    #[test]
+    fn the_seed_baseline_never_exceeds_the_store() {
+        // The root table has a local fingerprint (its child's identity)
+        // but no value entry (the lazy env fallback makes the child
+        // unhashable), so a naive baseline would outgrow the store.
+        use std::sync::Arc;
+        let module = crate::parse("x = env.MISSING\n", "local-bound").expect("parses");
+        let engine = Engine::hermetic().with_env_fallback(Arc::new(|_| None));
+        let mut memo = IncrementalMemo::default();
+        engine
+            .evaluate_incremental(&module, &mut memo)
+            .expect("evaluates");
+        assert!(
+            memo.local.len() <= memo.entries.len(),
+            "baseline {} exceeds the store {}",
+            memo.local.len(),
+            memo.entries.len()
+        );
+    }
+
+    #[test]
+    fn a_table_node_is_affected_by_its_field() {
+        let engine = Engine::new();
+        let old = crate::parse("t = { a = 1, b = 2 }\nother = 5\n", "aff-old").expect("parses");
+        let mut memo = IncrementalMemo::default();
+        engine
+            .evaluate_incremental(&old, &mut memo)
+            .expect("evaluates");
+
+        let new = crate::parse("t = { a = 9, b = 2 }\nother = 5\n", "aff-new").expect("parses");
+        let identities = memo_identities(&new).expect("identities");
+        let order: Vec<NodeId> = petgraph::algo::toposort(&new.graph, None)
+            .expect("acyclic")
+            .into_iter()
+            .map(|index| new.graph[index])
+            .collect();
+        // The walk builds a material profile when it collects seeds;
+        // reproduce that context so the baseline and the comparison hash
+        // the same tail bits.
+        let profile = crate::secret::SecretProfile::analyze(&new);
+        let (affected, _) =
+            memo_affected(&engine, &new, &memo, &identities, &order, Some(&profile));
+        let table = new.resolve_value_path("t").expect("t");
+        assert!(
+            affected.contains(&table),
+            "a table node must be affected by its field (reachability includes tables)"
+        );
+        let other = new.resolve_value_path("other").expect("other");
+        assert!(
+            !affected.contains(&other),
+            "an unrelated sibling must not be affected"
+        );
+    }
+}
+

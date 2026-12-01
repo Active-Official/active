@@ -8,16 +8,16 @@ SHA-256 pin for each unchanged artifact.
 
 | Artifact | Command | SHA-256 (first 16 hex) | Outcome |
 |---|---|---|---|
-| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `6AB142EEBBF43C12` | byte-identical to the `e06df6d` capture; `ok: true`, `parity: []`, 10 pass and 18 toolchain-absent skips on this host |
+| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `9ccceb0` (2026-12-01); `ok: true`, `secret_leak: false`, `parity: []`, 11 pass and 17 toolchain-absent skips on this host |
 | `codegen.log` | `python conformance/evidence/codegen_check.py` | `E5FC6797C82C14FA` | byte-identical to the `56ef612` capture; `CODEGEN: ALL PASS` |
 | `output-schema.log` | `python conformance/evidence/output_schema_check.py` | `1647A4418EF38296` | regenerated for L-P16 (2026-11-18); 11/11 outputs (diff, plan, and plan-receipt added) |
 | `catalog-diff.log` | `python conformance/evidence/catalog_diff.py` | `D5A909141B29AC94` | byte-identical to the `e06df6d` capture; 89/90/0 |
 | `agentkit-eval.json` / `agentkit.log` | `python agent-kit/eval/run.py --out conformance/evidence/agentkit-eval.json` | `1B40F36277FE5158` | byte-identical to the `204af76` capture; `ok: true` |
-| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `81FFC4407038FB38` (`.json`), `275903A061F4599D` (`.log`) | regenerated at `a2e66db` (2026-11-30, L-P12 + round-15 fixes); 28/28 pass, 0 skipped, 90 cases / 12 pinned |
-| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | - | regenerated; 3,250 tests, all exit 0 |
+| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `96BDDA786990E934` (`.json`), `703603186CE5B319` (`.log`) | regenerated at `9ccceb0` (2026-12-01, L-P21 + rounds 20-23); 28/28 pass, 0 skipped, 91 cases / 12 pinned |
+| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `4FDCFD04D0E44FA9` | regenerated at `9ccceb0` (2026-12-01); 4,348 tests, every exit 0 |
 | `harness-tests.log` | `test_run.py`, `test_diff_vectors.py`, `run.py --self-check`, `test_capability.py`, `test_short_circuit.py` | - | regenerated |
 | `miri.log` | `cargo +nightly miri test -p active-core --lib trace::` and `--lib blob` | - | regenerated; 3/3 and 3/3 |
-| `binding-proof.log` | `python bindings/python/test_active.py` | - | regenerated; 10/10 |
+| `binding-proof.log` | `python bindings/python/test_active.py` | `1CF2682E7ADF7E6B` | regenerated at `9ccceb0`; 11/11 |
 | `ci.log` | `gh run list` / `gh run view` on both remotes | - | updated with each pushed tree's verdicts |
 | `packaging-audit.log` | `pwsh -NoProfile -File conformance/evidence/packaging_audit.ps1` | - | regenerated; `PACKAGING-AUDIT: PASS` |
 
@@ -67,3 +67,25 @@ mounted checkout:
 SHA-256 `03D5A0D4E121D5C7` (`.json`), `E98CD9F475419C0A` (`.log`). The
 `.log` header now names `195b589` (tree `f51afb7`); its body is that run's
 raw output.
+
+## Evidence refresh 2026-12-01 (L-P21 merge contracts and blame)
+
+`9ccceb0` (tree `35e7df0`) changed core evaluation provenance and the
+inspection surface (L-P21 plus review rounds 20-21: exact/array blame,
+patch invalidation, recorder isolation, inspect parity). The host harness
+and the zero-SKIP container harness were re-run at this head:
+
+- `python conformance/harness/run.py --out conformance/evidence/harness.json`
+  -> SHA-256 `E17E54DA2C9D8C4E...` for both `harness.json` and `harness.log`;
+  `ok: true`, `secret_leak: false`, `parity: []`, 11 pass / 17
+  toolchain-absent skips on this host.
+- The container command from `container-harness.log` (image
+  `active-all-toolchains:phase2`) -> `container-harness.json`
+  SHA-256 `96BDDA786990E934...`, `container-harness.log`
+  SHA-256 `703603186CE5B319...`; `ok: true`, 28/28 pass, 0 skipped,
+  0 failed, `secret_leak: false`, `parity: []` (wasm tally 79/91 with
+  12 pinned cases, including 0091-profile-contract-blame).
+- Round-23 review of `9ccceb0` found no reproducible defects; targeted
+  suites (166 lib, 19 contracts, 31 incremental, 142 secrets, 34
+  format-roundtrip) and the differential (91/91 corpus + 300/300 Monte
+  Carlo) passed. CI is green on both remotes at this head.

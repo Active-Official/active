@@ -318,3 +318,28 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
                      CodSpeed 40255397680                    (all success)
   ff445b0  official  CI 40255400927  Conformance 40255400998
                      CodSpeed 40255401002                    (all success)
+
+  9ccceb0  (L-P21 merge contracts and blame, rounds 20-23)
+    origin    CI 46581411744 success   Conformance 46581411865 success
+              CodSpeed 46581411810 success (rerun; first attempt hit an upstream
+              installer JWT expiry, HTTP 618)
+              Fuzz 46581411871 success   Miri 46581411847 success
+    official  CI 46581417209 success   Conformance 46581417409 success
+              CodSpeed 46581417129 success (rerun after the same upstream failure)
+              Fuzz 46581417240 success   Miri 46581417135 success
+
+  a87ca2e  (L-P21 round-21 fixes)
+    origin    CI 46569654354 success   Conformance 46569654358 success
+              CodSpeed 46569654352 success  Fuzz 46569654356 success
+              Miri 46569654420 success
+    official  CI 46569659997 success   Conformance 46569660101 success
+              CodSpeed 46569660113 success  Fuzz 46569660081 success
+              Miri 46569660143 success
+
+  150343d  (L-P21 round-20 fixes)
+    origin    CI 46551152451 success   Conformance 46551152020 success
+              CodSpeed 46551152212 success  Fuzz 46551152105 success
+              Miri 46551152040 success
+    official  CI 46551157444 success   Conformance 46551158165 success
+              CodSpeed 46551157836 success  Fuzz 46551157636 success
+              Miri 46551157533 success

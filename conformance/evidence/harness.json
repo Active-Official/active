@@ -15,7 +15,7 @@
     "wasm": {
       "status": "pass",
       "exit": 0,
-      "tally": "19/21 pass, 2 pinned",
+      "tally": "79/91 pass, 12 pinned",
       "secret_clean": true
     },
     "go": {
@@ -61,9 +61,9 @@
       "secret_clean": true
     },
     "lua": {
-      "status": "skipped",
+      "status": "pass",
       "exit": 0,
-      "tally": null,
+      "tally": "SMOKE-OK",
       "secret_clean": true
     },
     "ruby": {

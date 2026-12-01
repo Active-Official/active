@@ -1,4 +1,4 @@
-# Zero-SKIP container harness at a2e66db (content tree 059f39a), 2026-11-30T12:36:55.4765410-06:00
+# Zero-SKIP container harness at 9ccceb0 (content tree 35e7df0), 2026-12-01T00:05:40-06:00
 # Image: active-all-toolchains:phase2 (Ubuntu 24.04, every harness toolchain)
 # Command: docker run --rm -e CARGO_TARGET_DIR=/tmp/target -e ACTIVE_FFI_LIB=/tmp/target/release/libactive_ffi.so -e ACTIVE_WASM_PATH=/tmp/target/wasm32-unknown-unknown/debug/active_wasm.wasm -v "F:\QQQ-AUDIT\SOLID:/work" -w /work active-all-toolchains:phase2 bash -lc 'cargo build --release -p active-ffi && cargo build -p active-wasm --target wasm32-unknown-unknown && python3 conformance/harness/run.py --out /work/conformance/evidence/container-harness.json'
 warning: Cargo.toml: unused manifest key `lints.cargo` (may be supported in a future version)
@@ -51,95 +51,95 @@ switch to nightly channel you can pass
 warning: `active-cli` (manifest) generated 1 warning
     Updating crates.io index
  Downloading crates ...
-  Downloaded anstyle v1.0.14
-  Downloaded cpufeatures v0.3.1
-  Downloaded arrayvec v0.7.8
+  Downloaded block-buffer v0.10.4
   Downloaded crypto-common v0.1.7
-  Downloaded crypto-common v0.2.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded cpufeatures v0.2.17
+  Downloaded cfg-if v1.0.5
+  Downloaded colorchoice v1.0.5
+  Downloaded anstyle-query v1.1.5
+  Downloaded serde_spanned v1.1.2
   Downloaded block-buffer v0.12.1
   Downloaded curve25519-dalek-derive v0.1.1
-  Downloaded block-buffer v0.10.4
+  Downloaded crypto-common v0.2.2
+  Downloaded anstyle v1.0.14
   Downloaded rustc_version v0.4.1
-  Downloaded colorchoice v1.0.5
-  Downloaded cpufeatures v0.2.17
-  Downloaded toml_write v0.1.2
-  Downloaded anstyle-query v1.1.5
+  Downloaded is_terminal_polyfill v1.70.2
   Downloaded fixedbitset v0.4.2
+  Downloaded generic-array v0.14.7
+  Downloaded version_check v0.9.5
+  Downloaded errno v0.3.14
+  Downloaded serde_spanned v0.6.9
   Downloaded equivalent v1.0.3
   Downloaded heck v0.5.0
-  Downloaded serde_spanned v0.6.9
-  Downloaded errno v0.3.14
-  Downloaded itoa v1.0.18
-  Downloaded cfg-if v1.0.5
-  Downloaded clap_lex v1.1.1
-  Downloaded subtle v2.6.1
-  Downloaded signature v3.0.0
-  Downloaded is_terminal_polyfill v1.70.2
   Downloaded strsim v0.11.1
-  Downloaded toml_datetime v0.6.11
-  Downloaded digest v0.11.3
+  Downloaded itoa v1.0.18
   Downloaded utf8parse v0.2.2
-  Downloaded version_check v0.9.5
-  Downloaded generic-array v0.14.7
-  Downloaded foldhash v0.2.0
+  Downloaded signature v3.0.0
+  Downloaded subtle v2.6.1
+  Downloaded toml_datetime v0.6.11
+  Downloaded find-msvc-tools v0.1.15
   Downloaded anstyle-parse v1.0.0
-  Downloaded quote v1.0.47
-  Downloaded digest v0.10.7
-  Downloaded ed25519 v3.0.0
+  Downloaded constant_time_eq v0.4.2
   Downloaded anstream v1.0.0
+  Downloaded ed25519 v3.0.0
+  Downloaded digest v0.10.7
+  Downloaded clap_lex v1.1.1
+  Downloaded zeroize v1.9.1
+  Downloaded foldhash v0.2.0
+  Downloaded quote v1.0.47
   Downloaded shlex v2.0.1
-  Downloaded serde_spanned v1.1.2
-  Downloaded toml_writer v1.1.3+spec-1.1.0
+  Downloaded thiserror v1.0.69
+  Downloaded digest v0.11.3
+  Downloaded toml_write v0.1.2
   Downloaded sha2 v0.10.9
   Downloaded toml_datetime v0.7.5+spec-1.1.0
-  Downloaded constant_time_eq v0.4.2
-  Downloaded zeroize v1.9.1
+  Downloaded toml_writer v1.1.3+spec-1.1.0
   Downloaded zmij v1.0.23
-  Downloaded unicode-ident v1.0.27
-  Downloaded once_cell v1.21.4
-  Downloaded semver v1.0.28
-  Downloaded getrandom v0.2.17
-  Downloaded sha2 v0.11.2
-  Downloaded toml v0.8.23
-  Downloaded toml_parser v1.1.5+spec-1.1.0
-  Downloaded thiserror v1.0.69
-  Downloaded thiserror-impl v1.0.69
-  Downloaded tempfile v3.27.0
-  Downloaded bitflags v2.13.2
-  Downloaded find-msvc-tools v0.1.15
-  Downloaded proc-macro2 v1.0.107
+  Downloaded arrayvec v0.7.8
   Downloaded fastrand v2.5.0
-  Downloaded log v0.4.34
-  Downloaded ryu v1.0.23
+  Downloaded once_cell v1.21.4
+  Downloaded unicode-ident v1.0.27
   Downloaded hybrid-array v0.4.15
-  Downloaded serde_yaml v0.9.34+deprecated
-  Downloaded unsafe-libyaml v0.2.11
-  Downloaded toml v0.9.12+spec-1.1.0
-  Downloaded getrandom v0.4.3
-  Downloaded base64 v0.22.1
-  Downloaded clap v4.6.7
-  Downloaded serde_derive v1.0.229
-  Downloaded toml_edit v0.22.27
-  Downloaded serde v1.0.229
+  Downloaded getrandom v0.2.17
+  Downloaded semver v1.0.28
+  Downloaded toml v0.8.23
+  Downloaded thiserror-impl v1.0.69
+  Downloaded sha2 v0.11.2
   Downloaded serde_core v1.0.229
-  Downloaded ed25519-dalek v3.0.0
+  Downloaded serde_derive v1.0.229
+  Downloaded log v0.4.34
+  Downloaded toml v0.9.12+spec-1.1.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded unsafe-libyaml v0.2.11
+  Downloaded tempfile v3.27.0
+  Downloaded serde_yaml v0.9.34+deprecated
+  Downloaded clap v4.6.7
+  Downloaded bitflags v2.13.2
+  Downloaded base64 v0.22.1
+  Downloaded ryu v1.0.23
+  Downloaded toml_edit v0.22.27
+  Downloaded getrandom v0.4.3
+  Downloaded serde v1.0.229
   Downloaded indexmap v2.14.2
-  Downloaded typenum v1.20.1
   Downloaded memchr v2.8.3
-  Downloaded regex v1.13.1
-  Downloaded serde_json v1.0.154
-  Downloaded hashbrown v0.17.1
+  Downloaded typenum v1.20.1
+  Downloaded ed25519-dalek v3.0.0
   Downloaded cc v1.9.0
   Downloaded aho-corasick v1.1.5
+  Downloaded serde_json v1.0.154
   Downloaded clap_builder v4.6.7
-  Downloaded winnow v0.7.15
+  Downloaded hashbrown v0.17.1
   Downloaded winnow v1.0.4
+  Downloaded regex v1.13.1
+  Downloaded winnow v0.7.15
   Downloaded blake3 v1.8.7
   Downloaded cbindgen v0.29.4
-  Downloaded syn v3.0.9
   Downloaded syn v2.0.119
-  Downloaded curve25519-dalek v5.1.0
+  Downloaded syn v3.0.9
   Downloaded regex-syntax v0.8.11
+  Downloaded curve25519-dalek v5.1.0
   Downloaded rustix v1.1.6
   Downloaded regex-automata v0.4.18
   Downloaded petgraph v0.6.5
@@ -167,22 +167,22 @@ warning: `active-cli` (manifest) generated 1 warning
    Compiling generic-array v0.14.7
    Compiling getrandom v0.4.3
    Compiling is_terminal_polyfill v1.70.2
-   Compiling anstream v1.0.0
-   Compiling find-msvc-tools v0.1.15
-   Compiling rustc_version v0.4.1
-   Compiling memchr v2.8.3
    Compiling cpufeatures v0.3.1
+   Compiling rustc_version v0.4.1
+   Compiling anstream v1.0.0
    Compiling clap_lex v1.1.1
    Compiling winnow v1.0.4
    Compiling strsim v0.11.1
    Compiling serde_json v1.0.154
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling memchr v2.8.3
    Compiling linux-raw-sys v0.12.1
    Compiling bitflags v2.13.2
-   Compiling shlex v2.0.1
    Compiling clap_builder v4.6.7
-   Compiling cc v1.9.0
    Compiling hybrid-array v0.4.15
    Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling cc v1.9.0
    Compiling syn v3.0.9
    Compiling syn v2.0.119
    Compiling block-buffer v0.12.1
@@ -193,17 +193,17 @@ warning: `active-cli` (manifest) generated 1 warning
    Compiling cbindgen v0.29.4
    Compiling winnow v0.7.15
    Compiling itoa v1.0.18
-   Compiling indexmap v2.14.2
-   Compiling digest v0.11.3
    Compiling block-buffer v0.10.4
    Compiling crypto-common v0.1.7
-   Compiling blake3 v1.8.7
+   Compiling digest v0.11.3
    Compiling aho-corasick v1.1.5
+   Compiling blake3 v1.8.7
    Compiling serde_spanned v1.1.2
    Compiling toml_datetime v0.7.5+spec-1.1.0
    Compiling clap v4.6.7
-   Compiling tempfile v3.27.0
    Compiling thiserror v1.0.69
+   Compiling indexmap v2.14.2
+   Compiling tempfile v3.27.0
    Compiling log v0.4.34
    Compiling toml_write v0.1.2
    Compiling subtle v2.6.1
@@ -211,20 +211,20 @@ warning: `active-cli` (manifest) generated 1 warning
    Compiling regex-syntax v0.8.11
    Compiling heck v0.5.0
    Compiling ed25519 v3.0.0
-   Compiling digest v0.10.7
    Compiling serde_derive v1.0.229
-   Compiling sha2 v0.11.2
    Compiling toml v0.9.12+spec-1.1.0
+   Compiling sha2 v0.11.2
+   Compiling digest v0.10.7
    Compiling unsafe-libyaml v0.2.11
    Compiling fixedbitset v0.4.2
-   Compiling constant_time_eq v0.4.2
    Compiling arrayvec v0.7.8
+   Compiling constant_time_eq v0.4.2
    Compiling foldhash v0.2.0
    Compiling ryu v1.0.23
    Compiling cpufeatures v0.2.17
    Compiling sha2 v0.10.9
-   Compiling getrandom v0.2.17
    Compiling petgraph v0.6.5
+   Compiling getrandom v0.2.17
    Compiling base64 v0.22.1
    Compiling regex-automata v0.4.18
    Compiling curve25519-dalek-derive v0.1.1
@@ -232,14 +232,14 @@ warning: `active-cli` (manifest) generated 1 warning
    Compiling toml_datetime v0.6.11
    Compiling serde_spanned v0.6.9
    Compiling zeroize v1.9.1
-   Compiling toml_edit v0.22.27
    Compiling serde_yaml v0.9.34+deprecated
-   Compiling ed25519-dalek v3.0.0
+   Compiling toml_edit v0.22.27
    Compiling regex v1.13.1
+   Compiling ed25519-dalek v3.0.0
    Compiling toml v0.8.23
    Compiling active-core v1.4.0 (/work/active-core)
    Compiling active-ffi v1.4.0 (/work/active-ffi)
-    Finished `release` profile [optimized] target(s) in 48.78s
+    Finished `release` profile [optimized] target(s) in 56.87s
 warning: Cargo.toml: unused manifest key `lints.cargo` (may be supported in a future version)
 
 this Cargo does not support nightly features, but if you
@@ -303,45 +303,45 @@ warning: `active-cli` (manifest) generated 1 warning
    Compiling shlex v2.0.1
    Compiling find-msvc-tools v0.1.15
    Compiling zmij v1.0.23
-   Compiling rustc_version v0.4.1
-   Compiling cc v1.9.0
-   Compiling thiserror v1.0.69
    Compiling regex-syntax v0.8.11
+   Compiling signature v3.0.0
+   Compiling subtle v2.6.1
+   Compiling cc v1.9.0
+   Compiling rustc_version v0.4.1
+   Compiling thiserror v1.0.69
    Compiling generic-array v0.14.7
    Compiling serde_json v1.0.154
-   Compiling signature v3.0.0
    Compiling winnow v0.7.15
-   Compiling subtle v2.6.1
-   Compiling aho-corasick v1.1.5
-   Compiling curve25519-dalek v5.1.0
    Compiling itoa v1.0.18
    Compiling toml_write v0.1.2
+   Compiling aho-corasick v1.1.5
+   Compiling curve25519-dalek v5.1.0
    Compiling ed25519 v3.0.0
-   Compiling foldhash v0.2.0
+   Compiling syn v3.0.9
+   Compiling hybrid-array v0.4.15
+   Compiling syn v2.0.119
+   Compiling arrayvec v0.7.8
    Compiling fixedbitset v0.4.2
    Compiling unsafe-libyaml v0.2.11
    Compiling constant_time_eq v0.4.2
    Compiling ryu v1.0.23
-   Compiling arrayvec v0.7.8
-   Compiling getrandom v0.2.17
-   Compiling syn v3.0.9
-   Compiling hybrid-array v0.4.15
-   Compiling syn v2.0.119
-   Compiling base64 v0.22.1
-   Compiling crypto-common v0.2.2
-   Compiling block-buffer v0.12.1
+   Compiling foldhash v0.2.0
    Compiling block-buffer v0.10.4
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
    Compiling crypto-common v0.1.7
+   Compiling getrandom v0.2.17
    Compiling digest v0.10.7
+   Compiling base64 v0.22.1
    Compiling sha2 v0.10.9
    Compiling blake3 v1.8.7
-   Compiling regex-automata v0.4.18
    Compiling digest v0.11.3
    Compiling sha2 v0.11.2
    Compiling indexmap v2.14.2
+   Compiling regex-automata v0.4.18
    Compiling serde_derive v1.0.229
-   Compiling thiserror-impl v1.0.69
    Compiling petgraph v0.6.5
+   Compiling thiserror-impl v1.0.69
    Compiling regex v1.13.1
    Compiling toml_datetime v0.6.11
    Compiling serde_spanned v0.6.9
@@ -352,7 +352,7 @@ warning: `active-cli` (manifest) generated 1 warning
    Compiling toml v0.8.23
    Compiling active-core v1.4.0 (/work/active-core)
    Compiling active-wasm v1.4.0 (/work/active-wasm)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.96s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 32.85s
 {
   "paths": {
     "reference": {
@@ -370,7 +370,7 @@ warning: `active-cli` (manifest) generated 1 warning
     "wasm": {
       "status": "pass",
       "exit": 0,
-      "tally": "78/90 pass, 12 pinned",
+      "tally": "79/91 pass, 12 pinned",
       "secret_clean": true
     },
     "go": {

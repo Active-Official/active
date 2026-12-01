@@ -385,8 +385,10 @@ takes precedence over the parser's include map. Agreement is whole-value
 equality, so a table composition names the overlay that contributed while
 inherited leaves keep the include attribution they already had. A patch
 marks every path it rewrote, and no merge or include author is named
-there. A provenance map that hit its cap refuses to guess, and that
-refusal covers include fallback. Provenance is per evaluation: a reentrant
+there. A provenance map that hit its cap refuses to guess: diagnostics
+attribute nothing from it and `inspect` reports no winner, since a
+dropped deeper record could have taken precedence. Provenance is per
+evaluation: a reentrant
 host evaluation cannot contribute records or layers to the outer document,
 and a caught panic leaves no recorder behind.
 

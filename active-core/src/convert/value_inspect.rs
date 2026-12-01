@@ -642,8 +642,11 @@ pub fn inspect_path_with_layers_and_merges(
     // at the path or at an array container above it wins. A complete runtime
     // map also takes precedence over the include map when one matches: a
     // container replacement means the include's deeper records describe a
-    // value the final tree no longer contains.
-    let runtime = if patched {
+    // value the final tree no longer contains. A truncated map proves
+    // neither precedence nor absence — a deeper record may have been
+    // dropped — so it reports no merge at all (round-22 review), matching
+    // diagnostics.
+    let runtime = if patched || merges.is_some_and(|map| map.truncated()) {
         None
     } else {
         merges.and_then(|map| {

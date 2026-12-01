@@ -42,8 +42,10 @@ to the outer document; owner and scope guards unwind on a caught panic; a
 warm incremental run re-evaluates tables with deferred include merges so
 its records match a cold run; and `inspect` redacts the layer text like any
 other authored label, resolves array-container records, and reports no
-merge source for a patch-rewritten value or when the caller supplied no
-runtime map. The public recorder helpers `begin_recording_owner` and
+merge source for a patch-rewritten value, from a truncated map, or when
+the caller supplied no runtime map. `layer` records every patch operation
+(`patch:set`, `patch:remove`, `patch:rename`), including a rename
+destination. The public recorder helpers `begin_recording_owner` and
 `begin_recording` now return unwind-safe guards (owner `finish`, scope
 drop), and `finish_recording` is removed.
 

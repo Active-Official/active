@@ -40,9 +40,10 @@ validation failure at a path an include or profile wrote names that
 source in its message (L-P21), and a plain include fill — which has no
 merge conflict — is attributed through the include's recorded source.
 The `layer` text is redacted like any other authored label. A patch-rewritten
-value reports its `patch:<op>` layer and no merge source, an array-container
-record covers every element, and a caller that supplies no runtime map gets
-no guessed merge source. Taint is structural and value-aware: a plain
+value reports its `patch:<op>` layer (`patch:set`, `patch:remove`,
+`patch:rename`, including a rename destination) and no merge source, an
+array-container record covers every element, and a caller that supplies no
+runtime map — or a truncated one — gets no guessed merge source. Taint is structural and value-aware: a plain
 value used as a `secret(...)` locator (a `let`, table field, or `env`
 lookup), any interpolation or container built from it, a copy of a
 runtime secret, and a blob payload embedding one all report

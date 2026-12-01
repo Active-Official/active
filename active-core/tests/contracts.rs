@@ -607,3 +607,71 @@ fn an_agreeing_table_container_is_never_blamed() {
         failure.message
     );
 }
+
+#[test]
+fn inspect_never_guesses_from_a_truncated_map() {
+    // A retained record cannot prove precedence over a deeper record the
+    // cap dropped: inspect reports no merge, matching diagnostics
+    // (round-22 review).
+    use active_core::unify::{MergePriority, MergeProvenance, MergeSource};
+    let module = parse("arr = [0]\n", "trunc-inspect").expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, _, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("evaluates");
+    let mut provenance = MergeProvenance::with_limit(1);
+    provenance.record_for_test(
+        "arr",
+        MergeSource::new(MergePriority::Include, None, 1, "include"),
+    );
+    provenance.record_for_test(
+        "arr[0]",
+        MergeSource::new(MergePriority::Profile, None, 2, "profile"),
+    );
+    assert!(provenance.truncated(), "the deeper record must be dropped");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "arr[0]",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&provenance),
+    )
+    .expect("inspects");
+    assert_eq!(report["merge_truncated"].as_bool(), Some(true), "{report}");
+    assert!(
+        report.get("merge").is_none(),
+        "a truncated map must not emit a winner: {report}"
+    );
+}
+
+#[test]
+fn a_renamed_value_reports_the_patch_layer() {
+    let module = parse("a = 1\n@rename(\"a\", \"b\")\n", "rename-layer").expect("parses");
+    let engine = Engine::new();
+    let (value, _, layers, merges, _) = engine
+        .evaluate_with_layers_merges_and_seeds(&module)
+        .expect("evaluates");
+    let report = active_core::convert::inspect_path_with_layers_and_merges(
+        &module,
+        &value,
+        "b",
+        None,
+        None,
+        None,
+        &layers,
+        Some(&merges),
+    )
+    .expect("inspects");
+    assert_eq!(
+        report["layer"].as_str(),
+        Some("patch:rename"),
+        "the rename destination must carry its patch layer: {report}"
+    );
+    assert!(
+        report.get("merge").is_none(),
+        "a renamed value has no merge author: {report}"
+    );
+}

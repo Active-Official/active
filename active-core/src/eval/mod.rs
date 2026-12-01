@@ -5489,6 +5489,9 @@ impl Engine {
                     if !patch_remove(&mut staged, &segs) {
                         warn("W004", format!("remove target `{target}` does not exist"));
                     } else {
+                        if crate::layers::is_active() {
+                            crate::layers::record(&target, "patch:remove");
+                        }
                         crate::unify::mark_patched(&target);
                         // Removing an array element shifts later indices,
                         // so no element's earlier attribution survives.
@@ -5505,10 +5508,13 @@ impl Engine {
                     account.charge(module, Some(patch_id), segs.len().saturating_add(1) as u64)?;
                     match patch_rename(&mut staged, &segs, &to) {
                         RenameOutcome::Ok => {
+                            let destination = crate::ir::rename_destination(&target, &to);
+                            if crate::layers::is_active() {
+                                crate::layers::record(&target, "patch:rename");
+                                crate::layers::record(&destination, "patch:rename");
+                            }
                             crate::unify::mark_patched(&target);
-                            crate::unify::mark_patched(&crate::ir::rename_destination(
-                                &target, &to,
-                            ));
+                            crate::unify::mark_patched(&destination);
                         }
                         RenameOutcome::Missing => {
                             warn("W004", format!("rename source `{target}` does not exist"));

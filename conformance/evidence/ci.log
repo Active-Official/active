@@ -403,3 +403,12 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
   2463b46  (ci.log/REFRESH closeout)
     official all green; origin CI failed only on the now-fixed determinism
     fixture wall-clock flake (4e6acf8).
+
+  6c9d0a0  (L-P31 registry + transparency log; final code head)
+    origin    CI 46906625013 success   Conformance 46906625039 success
+              CodSpeed 46906624980 success  Fuzz 46906625066 success
+              Miri 46906624937 success
+    official  CI 46906637554 success (macOS format/lint requeued after runner
+              capacity cancellations)  Conformance 46906636744 success
+              CodSpeed 46906637902 success  Fuzz 46906637331 success
+              Miri 46906637048 success

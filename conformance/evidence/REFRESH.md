@@ -8,16 +8,16 @@ SHA-256 pin for each unchanged artifact.
 
 | Artifact | Command | SHA-256 (first 16 hex) | Outcome |
 |---|---|---|---|
-| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `3701bdb` (2026-12-01, L-P30 + work-done fix); `ok: true`, `secret_leak: false`, `parity: []`, 11 pass and 17 toolchain-absent skips on this host (byte-identical to the `9ccceb0` capture) |
+| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `6c9d0a0` (2026-12-02, L-P31 registry path); `ok: true`, `secret_leak: false`, `parity: []`, 12 pass and 17 toolchain-absent skips on this host |
 | `codegen.log` | `python conformance/evidence/codegen_check.py` | `E5FC6797C82C14FA` | byte-identical to the `56ef612` capture; `CODEGEN: ALL PASS` |
 | `output-schema.log` | `python conformance/evidence/output_schema_check.py` | `1647A4418EF38296` | regenerated for L-P16 (2026-11-18); 11/11 outputs (diff, plan, and plan-receipt added) |
 | `catalog-diff.log` | `python conformance/evidence/catalog_diff.py` | `D5A909141B29AC94` | byte-identical to the `e06df6d` capture; 89/90/0 |
 | `agentkit-eval.json` / `agentkit.log` | `python agent-kit/eval/run.py --out conformance/evidence/agentkit-eval.json` | `1B40F36277FE5158` | byte-identical to the `204af76` capture; `ok: true` |
-| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `96BDDA786990E934` (`.json`), `12BE4DD048A6487D` (`.log`) | regenerated at `3701bdb` (2026-12-01, L-P30 + work-done fix); 28/28 pass, 0 skipped, 91 cases / 12 pinned |
-| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `238241F61ADA9626` | regenerated at `3701bdb` (2026-12-01, L-P30 + work-done fix); 4,367 tests, every exit 0 |
+| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `B463EC17ED19750D` (`.json`), `EFF9006A1DE28D74` (`.log`) | regenerated at `6c9d0a0` (2026-12-02, L-P31 registry path); 29/29 pass, 0 skipped, 91 cases / 12 pinned |
+| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `2D42BCA679BE5DD0` | regenerated at `6c9d0a0` (2026-12-02, L-P31); 4,396 tests, every exit 0 |
 | `harness-tests.log` | `test_run.py`, `test_diff_vectors.py`, `run.py --self-check`, `test_capability.py`, `test_short_circuit.py` | - | regenerated |
 | `miri.log` | `cargo +nightly miri test -p active-core --lib trace::` and `--lib blob` | - | regenerated; 3/3 and 3/3 |
-| `binding-proof.log` | `python bindings/python/test_active.py` | `47D33DBA5B09B35B` | regenerated at `3701bdb`; 11/11 |
+| `binding-proof.log` | `python bindings/python/test_active.py` | `D6810F1AFE24C48B` | regenerated at `6c9d0a0`; 11/11 |
 | `ci.log` | `gh run list` / `gh run view` on both remotes | - | updated with each pushed tree's verdicts |
 | `packaging-audit.log` | `pwsh -NoProfile -File conformance/evidence/packaging_audit.ps1` | - | regenerated; `PACKAGING-AUDIT: PASS` |
 
@@ -144,3 +144,18 @@ tooling benchmark's setup clock (`75b483a`), a CI-verdict/docs update
 patch (`7e79ec2`) structural fixtures. No runtime behavior or evidence
 artifact changed; the artifacts above stay pinned to `3701bdb`, and
 `7e79ec2` is fully green on both orgs for all five workflows.
+
+## Evidence refresh 2026-12-02 (L-P31 registry + transparency log)
+
+`6c9d0a0` (L-P31) adds the registry CLI and a Tier-2 `registry` harness
+path, so the all-language matrix now has 29 paths:
+
+- host harness: 12 pass / 17 toolchain-absent skips, `ok`, no leak,
+  parity empty (`067009FFF92EF553...`).
+- container harness (image `active-all-toolchains:phase2`): 29/29 pass,
+  0 skipped, 91 cases / 12 pinned; `.json` `B463EC17ED19750D...`, `.log`
+  `EFF9006A1DE28D74...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,396 tests
+  (`2D42BCA679BE5DD0...`).
+- binding proof: 11/11 (`D6810F1AFE24C48B...`).
+- differential: 91/91 corpus + 300/300 Monte Carlo, zero divergences.

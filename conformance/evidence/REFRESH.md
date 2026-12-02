@@ -135,3 +135,12 @@ sentinel (the shipped 100 ms backstop was crossed under CodSpeed
 instrumentation, exit 101). CI is fully green on both orgs at this head
 (CI, Conformance, Miri, Fuzz smoke, CodSpeed). No runtime behavior or
 artifact changed; the evidence above remains pinned to `3701bdb`.
+
+## Final code head 2026-12-02 (7e79ec2)
+
+The last changes after `3701bdb` are benchmark- and test-only: the
+tooling benchmark's setup clock (`75b483a`), a CI-verdict/docs update
+(`2463b46`), and wall-clock lifts in the determinism (`4e6acf8`) and
+patch (`7e79ec2`) structural fixtures. No runtime behavior or evidence
+artifact changed; the artifacts above stay pinned to `3701bdb`, and
+`7e79ec2` is fully green on both orgs for all five workflows.

@@ -387,3 +387,19 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
      infrastructure flakes: an apt Tier-2 install timeout and a CodSpeed
      benchmark panic from the tooling fixture's default 100 ms wall
      budget under instrumentation; the latter is fixed here.)
+
+  7e79ec2  (final L-P30/L-P46 code head: benchmark + structural-test clocks)
+    origin    CI 46790400191 success   Conformance 46790400315 success
+              CodSpeed 46790400193 success  Fuzz 46790400241 success
+              Miri 46790400270 success
+    official  CI 46790405000 success   Conformance 46790405302 success
+              CodSpeed 46790405053 success  Fuzz 46790405091 success
+              Miri 46790405006 success
+
+  4e6acf8  (determinism fixture clock)
+    origin all green; official CI failed only on the now-fixed patches
+    fixture wall-clock flake (7e79ec2).
+
+  2463b46  (ci.log/REFRESH closeout)
+    official all green; origin CI failed only on the now-fixed determinism
+    fixture wall-clock flake (4e6acf8).

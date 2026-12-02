@@ -696,3 +696,47 @@ fn a_malformed_default_policy_refuses() {
     );
     assert!(stderr(&out).contains("E052"), "{}", stderr(&out));
 }
+
+#[test]
+fn a_non_file_default_policy_path_refuses() {
+    let dir = temp_dir("policy-dir");
+    let source = write(&dir, "a.active", "port = 8080\n");
+    let registry = dir.join("registry");
+    let (secret, _public) = keypair(&dir, "ops");
+    let address = publish(&source, &registry, &secret, 1_000);
+    std::fs::create_dir(dir.join("registry-policy.active")).expect("policy dir");
+    let out = active()
+        .current_dir(&dir)
+        .args([
+            "fetch",
+            &address,
+            "--registry",
+            registry.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("fetch");
+    assert!(!out.status.success(), "a non-file policy path must refuse");
+    assert!(stderr(&out).contains("E052"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_missing_explicit_policy_file_is_an_e052_refusal() {
+    let dir = temp_dir("policy-missing");
+    let source = write(&dir, "a.active", "port = 8080\n");
+    let registry = dir.join("registry");
+    let (secret, _public) = keypair(&dir, "ops");
+    let address = publish(&source, &registry, &secret, 1_000);
+    let out = active()
+        .args([
+            "fetch",
+            &address,
+            "--registry",
+            registry.to_str().expect("utf8"),
+            "--policy",
+            dir.join("nope.active").to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("fetch");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("E052"), "{}", stderr(&out));
+}

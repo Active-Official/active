@@ -496,7 +496,7 @@ active fetch sha256:<64 hex> --registry ./registry --policy policy.active \
 ```
 
 Any integrity or policy failure is `E052` with a nonzero exit and no
-bytes; `--resilient` does not relax it. The policy file is `registry-policy.active` in the working directory and is on by default; `--policy <file>` overrides it and `--no-policy` disables it for one invocation. All checks complete before output, and `--out` is atomic (same-directory temporary file and rename), so a refusal never leaves a partial file. A pinned head advances only when a new entry is appended; update the recorded head deliberately when the log grows. v1 is single-writer: an operator
+bytes; `--resilient` does not relax it. The policy file is `registry-policy.active` in the working directory and is on by default; `--policy <file>` overrides it and `--no-policy` disables it for one invocation. A regular file or a symlink to one applies; a directory or dangling symlink refuses (fail closed). All checks complete before output, and `--out` is atomic (same-directory temporary file and rename), so a refusal never leaves a partial file. A pinned head advances only when a new entry is appended; update the recorded head deliberately when the log grows. v1 is single-writer: an operator
 owns the append key and the storage; reads are unauthenticated and fully
 verifiable. A divergent or truncated chain is refused against a recorded
 head (`--expect-head`); without a pin, verification establishes internal

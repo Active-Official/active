@@ -8643,14 +8643,45 @@ fn main() -> anyhow::Result<()> {
                     Some(path) => Some(path.clone()),
                     None => {
                         let default = std::path::PathBuf::from("registry-policy.active");
-                        default.is_file().then_some(default)
+                        // A present but unusable path is a refusal, never an
+                        // absent policy: only a real (or symlinked real) file
+                        // applies, and a dangling link fails closed.
+                        match std::fs::symlink_metadata(&default) {
+                            Ok(metadata) => {
+                                let resolved = if metadata.file_type().is_symlink() {
+                                    std::fs::metadata(&default)
+                                } else {
+                                    Ok(metadata)
+                                };
+                                match resolved {
+                                    Ok(metadata) if metadata.is_file() => Some(default),
+                                    Ok(_) => registry_refuse(
+                                        "registry-policy.active exists but is not a regular file",
+                                    ),
+                                    Err(error) => registry_refuse(&format!(
+                                        "registry-policy.active symlink is unusable: {error}"
+                                    )),
+                                }
+                            }
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                None
+                            }
+                            Err(error) => registry_refuse(&format!(
+                                "cannot inspect registry-policy.active: {error}"
+                            )),
+                        }
                     }
                 }
             };
             let consumer_policy = match policy_path.as_ref() {
                 None => None,
                 Some(path) => {
-                    let module = parse_input_unpinned(path, false, false, &None, None)?;
+                    let module = parse_input_unpinned(path, false, false, &None, None)
+                        .unwrap_or_else(|e| {
+                            registry_refuse(&format!("policy document: {e}"))
+                        });
                     let engine = engine(
                         false,
                         &None,
@@ -8659,7 +8690,9 @@ fn main() -> anyhow::Result<()> {
                     );
                     let (value, diags) = engine
                         .evaluate(&module)
-                        .map_err(|e| anyhow::anyhow!("policy document: {e}"))?;
+                        .unwrap_or_else(|e| {
+                            registry_refuse(&format!("policy document: {e}"))
+                        });
                     if had_failure(&diags, false) {
                         let codes: Vec<&str> =
                             diags.iter().map(|d| d.code.as_str()).collect();

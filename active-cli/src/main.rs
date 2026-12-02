@@ -1172,8 +1172,14 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Consumer policy document with a `registry_policy` table
+        /// (overrides the default `registry-policy.active` in the
+        /// consumer's working directory)
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Disable the consumer's default-on `registry-policy.active` for
+        /// this invocation
+        #[arg(long, conflicts_with = "policy")]
+        no_policy: bool,
         /// Trusted keys for publisher signatures
         #[arg(long)]
         trust_keys: Option<PathBuf>,
@@ -8586,6 +8592,7 @@ fn main() -> anyhow::Result<()> {
             registry,
             out,
             policy,
+            no_policy,
             trust_keys,
             time,
             expect_head,
@@ -8626,7 +8633,21 @@ fn main() -> anyhow::Result<()> {
                 active_core::registry::verify_entry_signature(entry, trusted)
                     .unwrap_or_else(|failure| registry_refuse(&failure.message));
             }
-            let consumer_policy = match policy.as_ref() {
+            // Q4: the consumer's policy file is default-on. `--policy`
+            // overrides the discovered file; `--no-policy` disables it for
+            // this invocation.
+            let policy_path = if no_policy {
+                None
+            } else {
+                match policy.as_ref() {
+                    Some(path) => Some(path.clone()),
+                    None => {
+                        let default = std::path::PathBuf::from("registry-policy.active");
+                        default.is_file().then_some(default)
+                    }
+                }
+            };
+            let consumer_policy = match policy_path.as_ref() {
                 None => None,
                 Some(path) => {
                     let module = parse_input_unpinned(path, false, false, &None, None)?;

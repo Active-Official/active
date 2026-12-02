@@ -20,7 +20,9 @@ both the bytes' hash and their inclusion in a chain that recomputes from
 genesis; `active log verify` recomputes the chain and, with a trust file,
 verifies every publisher signature (the shipped detached Ed25519 model,
 bound to `registry/<address>`). A consumer declares its supersession
-policy in its own document (`registry_policy`: `max_superseded_days`,
+policy in `registry-policy.active` in its working directory (on by
+default; `--policy` overrides it, `--no-policy` disables it for one
+invocation; the table is `registry_policy` with `max_superseded_days`,
 `allowed_publishers`, `require_signature`) and the client refuses with
 `E052` and a nonzero exit when a version is too stale, the publisher is
 not allowed, or a required signature is missing; `--resilient` does not

@@ -589,3 +589,110 @@ fn an_unusable_registry_path_is_an_e052_refusal() {
     assert!(!out.status.success(), "an unusable registry must refuse");
     assert!(stderr(&out).contains("E052"), "{}", stderr(&out));
 }
+
+#[test]
+fn the_consumer_policy_file_is_default_on_and_overridable() {
+    let dir = temp_dir("policy-default");
+    let first = write(&dir, "a.active", "port = 8080\n");
+    let second = write(&dir, "b.active", "port = 9090\n");
+    let registry = dir.join("registry");
+    let (secret, _public) = keypair(&dir, "ops");
+    let old = publish(&first, &registry, &secret, 1_000);
+    let _new = publish(&second, &registry, &secret, 200_000);
+    let head = head_of(&registry);
+    write(
+        &dir,
+        "registry-policy.active",
+        "registry_policy = { max_superseded_days = 1 }\n",
+    );
+    let default_on = active()
+        .current_dir(&dir)
+        .args([
+            "fetch",
+            &old,
+            "--registry",
+            registry.to_str().expect("utf8"),
+            "--time",
+            &300_000u64.to_string(),
+            "--expect-head",
+            &head,
+        ])
+        .output()
+        .expect("fetch");
+    assert!(
+        !default_on.status.success(),
+        "the policy file must apply by default"
+    );
+    assert!(
+        stderr(&default_on).contains("E052"),
+        "{}",
+        stderr(&default_on)
+    );
+    let disabled = active()
+        .current_dir(&dir)
+        .args([
+            "fetch",
+            &old,
+            "--registry",
+            registry.to_str().expect("utf8"),
+            "--time",
+            &300_000u64.to_string(),
+            "--expect-head",
+            &head,
+            "--no-policy",
+        ])
+        .output()
+        .expect("fetch");
+    assert!(disabled.status.success(), "{}", stderr(&disabled));
+    let other = write(
+        &dir,
+        "other-policy.active",
+        "registry_policy = { max_superseded_days = 1000 }\n",
+    );
+    let overridden = active()
+        .current_dir(&dir)
+        .args([
+            "fetch",
+            &old,
+            "--registry",
+            registry.to_str().expect("utf8"),
+            "--policy",
+            other.to_str().expect("utf8"),
+            "--time",
+            &300_000u64.to_string(),
+            "--expect-head",
+            &head,
+        ])
+        .output()
+        .expect("fetch");
+    assert!(overridden.status.success(), "{}", stderr(&overridden));
+}
+
+#[test]
+fn a_malformed_default_policy_refuses() {
+    let dir = temp_dir("policy-malformed");
+    let source = write(&dir, "a.active", "port = 8080\n");
+    let registry = dir.join("registry");
+    let (secret, _public) = keypair(&dir, "ops");
+    let address = publish(&source, &registry, &secret, 1_000);
+    write(
+        &dir,
+        "registry-policy.active",
+        "registry_policy = { max_superseded_days = \"many\" }\n",
+    );
+    let out = active()
+        .current_dir(&dir)
+        .args([
+            "fetch",
+            &address,
+            "--registry",
+            registry.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("fetch");
+    assert!(
+        !out.status.success(),
+        "a malformed default policy must refuse"
+    );
+    assert!(stderr(&out).contains("E052"), "{}", stderr(&out));
+}

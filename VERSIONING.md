@@ -37,6 +37,11 @@ only as a patch version, and only with the same procedure (§5).
 The freeze never blocks code fixes, tests, commits, GitHub pushes, or CI. It
 blocks only version bumps and registry publishes.
 
+Here "registry publishes" means package-registry releases (crates.io, PyPI,
+npm, the VS Code Marketplace). It does not cover publication of config
+content through L-P31's `active publish`, which writes only to an
+operator-provided local registry directory.
+
 ## 2. One version, one line
 
 - One workspace version (`[workspace.package] version`); every member crate

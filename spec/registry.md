@@ -147,7 +147,7 @@ registry_policy = {
 }
 ```
 
-All fields are optional. `active fetch --policy <file>` reads the table:
+All fields are optional. The consumer's policy file is `registry-policy.active` in the working directory and applies to every `active fetch` by default; `--policy <file>` overrides it, and `--no-policy` disables it for one invocation. A present but invalid policy file refuses; it is never ignored.
 
 - **Supersession.** A later entry (higher `seq`) with the same logical
   `name` supersedes the fetched version; log order decides, so an entry

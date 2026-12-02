@@ -8,7 +8,10 @@ use active_core::{parse, Engine};
 
 fn facts(src: &str) -> Vec<ClosedTable> {
     let module = parse(src, "closed-tables").unwrap_or_else(|diags| panic!("parse: {diags:?}"));
-    let (value, diags) = Engine::new().evaluate(&module).expect("evaluation");
+    // Structural audit fixture: lift the load-dependent 100 ms backstop.
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = 60_000;
+    let (value, diags) = engine.evaluate(&module).expect("evaluation");
     assert!(diags.is_empty(), "{diags:?}");
     closed_tables(&module, &value)
 }

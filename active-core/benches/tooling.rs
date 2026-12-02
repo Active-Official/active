@@ -30,7 +30,13 @@ fn bench_graph(c: &mut Criterion) {
 
 fn bench_inspect(c: &mut Criterion) {
     let module = parse(&document(), "bench").expect("must parse");
-    let (value, _) = Engine::new().evaluate(&module).expect("must evaluate");
+    // The fixture is 4k nodes and the measured operation is inspection,
+    // not evaluation: the shipped 100 ms clock is a load-dependent
+    // backstop that instrumentation can cross (CodSpeed), so switch it
+    // off for the setup evaluation.
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = active_core::eval::UNLIMITED;
+    let (value, _) = engine.evaluate(&module).expect("must evaluate");
     c.bench_function("inspect_path_4k", |b| {
         b.iter(|| inspect_path_with_profile(&module, &value, "t7.k50", None).expect("known path"));
     });

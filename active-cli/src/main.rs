@@ -367,6 +367,25 @@ enum GraphQuery {
 }
 
 #[derive(Subcommand)]
+enum LogAction {
+    /// Verify the hash chain and (with --trust-keys) every publisher signature
+    Verify {
+        /// Registry directory
+        #[arg(long)]
+        registry: PathBuf,
+        /// Trusted keys for publisher signatures
+        #[arg(long)]
+        trust_keys: Option<PathBuf>,
+        /// Refuse unless the log head still equals this recorded `sha256:` hash
+        #[arg(long)]
+        expect_head: Option<String>,
+        /// Print a JSON object instead of a line
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum StoreAction {
     /// List stored content digests
     List {
@@ -1089,6 +1108,89 @@ enum Commands {
     Store {
         #[command(subcommand)]
         action: StoreAction,
+    },
+    /// Publish a document's content address and append a transparency-log entry
+    ///
+    /// The address is the shipped `content_hash` over the canonical,
+    /// redacted, payload-free tree. The registry stores the canonical bytes
+    /// and appends one signed, hash-chained entry (L-P31).
+    Publish {
+        /// Input .active file
+        file: PathBuf,
+        /// Registry directory (created when absent)
+        #[arg(long)]
+        registry: PathBuf,
+        /// Ed25519 secret key file (64 hex chars)
+        #[arg(long)]
+        key: PathBuf,
+        /// Key id recorded in the log entry
+        #[arg(long)]
+        kid: String,
+        /// Logical config name used by consumer supersession policy (default: file stem)
+        #[arg(long)]
+        name: Option<String>,
+        /// Publication time in Unix seconds (default: now; tests pin it)
+        #[arg(long)]
+        time: Option<u64>,
+        /// Verify the root document and its includes against a trusted-keys file
+        #[arg(long)]
+        trust_keys: Option<PathBuf>,
+        /// Enable medium-confidence healing repairs (resilient mode)
+        #[arg(long)]
+        resilient: bool,
+        /// Allow includes to use absolute paths or escape the directory
+        #[arg(long)]
+        allow_parent_escapes: bool,
+        /// Store every include's parsed bytes in this content-addressed directory
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Select a profile by name, overriding the active_profile key
+        #[arg(long)]
+        profile: Option<String>,
+        /// Declare this host's reader version (`major.minor.patch`)
+        #[arg(long)]
+        reader_version: Option<String>,
+        #[command(flatten)]
+        budget: BudgetArgs,
+        /// Print a JSON object instead of a line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a config version by address, verifying its hash and inclusion
+    ///
+    /// Both checks must pass: the canonical bytes must hash to the
+    /// address, and the address must appear in a log whose chain
+    /// recomputes cleanly. A consumer policy document may also refuse a
+    /// superseded version (E052).
+    Fetch {
+        /// Address: `sha256:<64 hex>`
+        address: String,
+        /// Registry directory
+        #[arg(long)]
+        registry: PathBuf,
+        /// Write the canonical bytes here instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Consumer policy document with a `registry_policy` table
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Trusted keys for publisher signatures
+        #[arg(long)]
+        trust_keys: Option<PathBuf>,
+        /// Policy clock in Unix seconds (default: now; tests pin it)
+        #[arg(long)]
+        time: Option<u64>,
+        /// Refuse unless the log head still equals this recorded `sha256:` hash
+        #[arg(long)]
+        expect_head: Option<String>,
+        /// Print a JSON status object instead of the bytes
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the registry's transparency log
+    Log {
+        #[command(subcommand)]
+        action: LogAction,
     },
     /// Run schema validation, lint, fmt-check, and conformance vectors in one pass
     ///
@@ -4261,6 +4363,21 @@ fn report(d: &Diagnostic, fallback_file: &str) {
 
 /// Print an evaluation failure. Schema violations (strict mode) print
 /// every carried diagnostic before the summary error.
+/// Unix seconds for log and policy clocks.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// A registry refusal is always the documented E052 with a nonzero exit:
+/// a partial pass never returns bytes and never silently proceeds.
+fn registry_refuse(message: &str) -> ! {
+    eprintln!("E052: {message}");
+    std::process::exit(1);
+}
+
 fn report_eval_error(e: &EvalError, name: &str) {
     if let EvalError::ValidationFailed { diagnostics } = e {
         for d in diagnostics {
@@ -5393,6 +5510,14 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         | Commands::Mode { .. }
         | Commands::Doctor { .. } => Some(Capability::Inspect),
         Commands::Sign { .. } | Commands::Keygen { .. } => Some(Capability::Sign),
+        // Publication consumes the signing key (the key is the narrower
+        // authority; the registry write is named in spec/registry.md).
+        Commands::Publish { .. } => Some(Capability::Sign),
+        Commands::Fetch { out, .. } => out
+            .as_ref()
+            .map(|_| Capability::Apply)
+            .or(Some(Capability::Inspect)),
+        Commands::Log { .. } => Some(Capability::Inspect),
         // Evaluation-only surfaces: the engine enforces evaluate and
         // read-secrets; no additional authority is required.
         Commands::Check { .. }
@@ -5464,6 +5589,14 @@ fn main() -> anyhow::Result<()> {
                 required.as_str()
             );
         }
+    }
+    // Publication both signs and writes the registry. The single mapped
+    // authority is `sign` (the narrower key-consuming one), so require
+    // `apply` for the write explicitly as well.
+    if matches!(cli.command, Commands::Publish { .. })
+        && !held.contains(active_core::Capability::Apply)
+    {
+        anyhow::bail!("E049: capability 'apply' is not granted");
     }
     if let Some(manifest) = cli.sandbox_closure.clone() {
         install_sandbox_manifest(&manifest);
@@ -8352,6 +8485,268 @@ fn main() -> anyhow::Result<()> {
             }
             if had_failure(&diags, resilient) {
                 std::process::exit(1);
+            }
+        }
+        Commands::Publish {
+            file,
+            registry,
+            key,
+            kid,
+            name,
+            time,
+            trust_keys,
+            resilient,
+            allow_parent_escapes,
+            store,
+            profile,
+            reader_version,
+            budget,
+            json,
+        } => {
+            let label = file.to_string_lossy().to_string();
+            let trust = load_trust(&trust_keys)?;
+            let module = parse_input_unpinned(
+                &file,
+                resilient,
+                allow_parent_escapes,
+                &trust,
+                store,
+            )?;
+            let engine = engine(
+                resilient,
+                &profile,
+                budget.resolve()?,
+                reader_version.as_deref(),
+            );
+            let (value, diags, seeds) = engine
+                .evaluate_with_seeds(&module)
+                .inspect_err(|e| report_eval_error(e, &label))?;
+            for diagnostic in &diags {
+                report(diagnostic, &label);
+            }
+            if had_failure(&diags, resilient) {
+                std::process::exit(1);
+            }
+            let payload = active_core::registry::canonical_payload(
+                &module, &engine, &value, &seeds,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let secret = active_core::registry::load_secret_key(&key)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !active_core::sign::valid_kid(&kid) {
+                anyhow::bail!("invalid key id for publication");
+            }
+            let logical = name.or_else(|| {
+                file.file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+            });
+            // A bounds violation must refuse before any registry write.
+            if let Some(name) = logical.as_deref() {
+                active_core::registry::validate_name(name)
+                    .unwrap_or_else(|e| registry_refuse(&e));
+            }
+            let registry_root = active_core::registry::Registry::open(&registry, true)
+                .unwrap_or_else(|e| registry_refuse(&e));
+            registry_root
+                .put(&payload.address, &payload.bytes)
+                .unwrap_or_else(|e| registry_refuse(&e));
+            let published_at = time.unwrap_or_else(unix_now);
+            let signer = active_core::registry::Signer {
+                key: &secret,
+                kid: kid.clone(),
+            };
+            let entry = registry_root
+                .append(
+                    active_core::registry::Draft {
+                        address: &payload.address,
+                        name: logical.as_deref(),
+                        time: published_at,
+                    },
+                    &signer,
+                )
+                .unwrap_or_else(|e| registry_refuse(&e));
+            if json {
+                outln!(
+                    "{}",
+                    serde_json::json!({
+                        "address": payload.address.as_str(),
+                        "seq": entry.seq,
+                        "hash": entry.hash,
+                        "name": entry.name,
+                        "publisher": entry.publisher,
+                        "time": entry.time,
+                    })
+                );
+            } else {
+                outln!("{} (log entry {})", payload.address, entry.seq);
+            }
+        }
+        Commands::Fetch {
+            address,
+            registry,
+            out,
+            policy,
+            trust_keys,
+            time,
+            expect_head,
+            json,
+        } => {
+            let address = active_core::registry::Address::parse(&address)
+                .unwrap_or_else(|e| registry_refuse(&e));
+            let registry_root = active_core::registry::Registry::open(&registry, false)
+                .unwrap_or_else(|e| registry_refuse(&e));
+            let bytes = registry_root
+                .get(&address)
+                .unwrap_or_else(|e| registry_refuse(&e));
+            let digest = active_core::provenance::sha256_hex(&bytes);
+            if digest != address.hex() {
+                registry_refuse(&format!(
+                    "the fetched bytes do not hash to {address}; refusing"
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| registry_refuse(&format!("stored payload is not JSON: {e}")));
+            if active_core::envelope::canonical_json(&value).as_bytes() != bytes.as_slice() {
+                registry_refuse("the fetched bytes are not in canonical form");
+            }
+            let entries = registry_root
+                .entries()
+                .unwrap_or_else(|e| registry_refuse(&e));
+            if let Some(head) = expect_head.as_deref() {
+                active_core::registry::verify_head(&entries, head)
+                    .unwrap_or_else(|e| registry_refuse(&e));
+            }
+            let entry =
+                active_core::registry::Registry::latest_for_address(&entries, address.as_str())
+                    .unwrap_or_else(|| {
+                        registry_refuse(&format!("{address} is not included in the log"))
+                    });
+            let trusted = load_trust(&trust_keys)?;
+            if let Some(trusted) = &trusted {
+                active_core::registry::verify_entry_signature(entry, trusted)
+                    .unwrap_or_else(|failure| registry_refuse(&failure.message));
+            }
+            let consumer_policy = match policy.as_ref() {
+                None => None,
+                Some(path) => {
+                    let module = parse_input_unpinned(path, false, false, &None, None)?;
+                    let engine = engine(
+                        false,
+                        &None,
+                        active_core::eval::Budget::default(),
+                        None,
+                    );
+                    let (value, diags) = engine
+                        .evaluate(&module)
+                        .map_err(|e| anyhow::anyhow!("policy document: {e}"))?;
+                    if had_failure(&diags, false) {
+                        let codes: Vec<&str> =
+                            diags.iter().map(|d| d.code.as_str()).collect();
+                        registry_refuse(&format!(
+                            "policy document has diagnostics: {}",
+                            codes.join(", ")
+                        ));
+                    }
+                    Some(
+                        active_core::registry::Policy::from_value(&value)
+                            .unwrap_or_else(|e| registry_refuse(&e)),
+                    )
+                }
+            };
+            if let Some(policy) = &consumer_policy {
+                if policy.require_signature && trusted.is_none() {
+                    registry_refuse(
+                        "the consumer policy requires a publisher signature; pass --trust-keys",
+                    );
+                }
+                // A supersession rule without an anchored head can be
+                // defeated by truncating the log, so require the pin: the
+                // consumer records a head from `log verify --json` and
+                // passes it on every policy fetch.
+                if policy.max_superseded_days.is_some() && expect_head.is_none() {
+                    registry_refuse(
+                        "a supersession policy requires --expect-head; record one with \
+                         `active log verify --json`",
+                    );
+                }
+                let now = time.unwrap_or_else(unix_now);
+                policy
+                    .check(&entries, address.as_str(), now)
+                    .unwrap_or_else(|e| registry_refuse(&e));
+            }
+            if let Some(path) = out.as_ref() {
+                active_core::registry::write_atomic_file(path, &bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            } else if !json {
+                use std::io::Write;
+                std::io::stdout()
+                    .write_all(&bytes)
+                    .map_err(|e| anyhow::anyhow!("cannot write the payload: {e}"))?;
+            }
+            if json {
+                outln!(
+                    "{}",
+                    serde_json::json!({
+                        "address": address.as_str(),
+                        "seq": entry.seq,
+                        "hash": entry.hash,
+                        "name": entry.name,
+                        "publisher": entry.publisher,
+                        "time": entry.time,
+                        "bytes": bytes.len(),
+                        "out": out.as_ref().map(|path| path.display().to_string()),
+                    })
+                );
+            }
+        }
+        Commands::Log {
+            action: LogAction::Verify {
+                registry,
+                trust_keys,
+                expect_head,
+                json,
+            },
+        } => {
+            let registry_root = active_core::registry::Registry::open(&registry, false)
+                .unwrap_or_else(|e| registry_refuse(&e));
+            let entries = registry_root
+                .entries()
+                .unwrap_or_else(|e| registry_refuse(&e));
+            if let Some(head) = expect_head.as_deref() {
+                active_core::registry::verify_head(&entries, head)
+                    .unwrap_or_else(|e| registry_refuse(&e));
+            }
+            let trusted = load_trust(&trust_keys)?;
+            if let Some(trusted) = &trusted {
+                for entry in &entries {
+                    active_core::registry::verify_entry_signature(entry, trusted)
+                        .unwrap_or_else(|failure| registry_refuse(&failure.message));
+                }
+            }
+            let head = entries
+                .last()
+                .map(|entry| entry.hash.clone())
+                .unwrap_or_else(|| active_core::registry::GENESIS.to_string());
+            if json {
+                outln!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "entries": entries.len(),
+                        "head": head,
+                        "signatures_checked": trusted.is_some(),
+                    })
+                );
+            } else {
+                outln!(
+                    "log ok: {} entries, head {}{}",
+                    entries.len(),
+                    head,
+                    if trusted.is_some() {
+                        ", signatures verified"
+                    } else {
+                        ""
+                    }
+                );
             }
         }
         Commands::Test {

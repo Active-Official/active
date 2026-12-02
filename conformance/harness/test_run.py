@@ -202,6 +202,7 @@ class RegistryTest(unittest.TestCase):
         expected = {
             "reference",
             "c_abi",
+            "registry",
             "wasm",
             "go",
             "python",

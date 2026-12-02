@@ -10,6 +10,28 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P31: content-addressed registry and transparency log
+
+A config version's shipped `content_hash` is now an address someone else
+can fetch: `active publish` stores the canonical, redacted,
+payload-free bytes in a registry directory and appends one signed,
+hash-chained publication entry (`log_version` 1); `active fetch` verifies
+both the bytes' hash and their inclusion in a chain that recomputes from
+genesis; `active log verify` recomputes the chain and, with a trust file,
+verifies every publisher signature (the shipped detached Ed25519 model,
+bound to `registry/<address>`). A consumer declares its supersession
+policy in its own document (`registry_policy`: `max_superseded_days`,
+`allowed_publishers`, `require_signature`) and the client refuses with
+`E052` and a nonzero exit when a version is too stale, the publisher is
+not allowed, or a required signature is missing; `--resilient` does not
+relax it. The registry records only - it never evaluates, never enforces
+policy, and is never the only copy. v1 is single-writer per registry;
+reads are unauthenticated and fully verifiable. A divergent or truncated
+chain is refused against a recorded head (`--expect-head`); without a
+pin, verification establishes internal chain integrity only. New normative surface:
+`spec/registry.md`; vectors drive the real CLI against throwaway
+registries and are part of the conformance harness. No workspace/package version bump and no package-registry publication; config publication through `active publish` is the feature.
+
 ### L-P30: the dependency graph is the incremental substrate
 
 The memo is keyed by node identity (a keyed value path, or a keyed
@@ -144,7 +166,7 @@ and computed text, and a strict taint refusal redacts repair payloads
 exactly like the terminal refusal. The Python reference
 interpreter (L-P37) implements both forms — comprehension expansion with
 clause-spanned E050/E051 and the table union with E046 — so the
-differential keeps 90/90 corpus and 300/300 Monte Carlo agreement.
+differential keeps 91/91 corpus and 300/300 Monte Carlo agreement.
 
 ### Security: ed25519-dalek 3 (RUSTSEC-2026-0620)
 

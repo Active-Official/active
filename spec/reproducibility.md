@@ -206,6 +206,15 @@ G13. The v2 `bound_content_hash` is length-prefixed over the fixed tuple
 `(payload, schema_version, profile, resolved budget, mode, capability)`
 in that order, matching `envelope::bound_content_hash`.
 
+The same hash is the config's registry address (`spec/registry.md`):
+`active publish` stores the canonical redacted payload-free bytes under
+`sha256:<hex>` and appends a hash-chained publication entry; a fetch
+recomputes both the address and inclusion. One identity serves the
+lockfile, a v1 envelope result, and the registry; a clean v2 envelope
+result is the distinct `bound_content_hash` over payload + schema
+version + profile + resolved budget + mode + capability
+(`spec/tool-result-envelope.md`), not this payload-only hash.
+
 ## 4. Lockfile format (`ACTIVE lock`)
 
 TOML, versioned (`version = 2`; version 1 files still parse as legacy):

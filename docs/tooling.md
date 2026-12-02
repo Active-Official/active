@@ -445,3 +445,59 @@ an out-of-closure env/include/profile read is E048. Graph/impact/why are
 parse-only and never evaluate. The
 closure may carry secrets and is never logged or written to a
 world-readable temp file. Full contract: `spec/sandbox.md`.
+
+## Registry and transparency log (L-P31)
+
+A config version's address is its shipped `content_hash`
+(`sha256:<64 hex>` over the canonical, redacted, payload-free tree). A
+registry directory stores the canonical bytes under that address and an
+append-only, hash-chained log of publication events. The protocol is
+normative in `spec/registry.md`; the registry records and never
+evaluates, enforces policy, or holds the only copy.
+
+```sh
+# Generate the publisher key once (Ed25519; the shipped sign model)
+active keygen --out ops
+
+# Publish: evaluate, redact, canonicalise, store, append one signed entry
+active publish svc.active --registry ./registry --key ops.secret --kid ops --name svc
+
+# Fetch by address: hash AND inclusion must both verify
+active fetch sha256:<64 hex> --registry ./registry --out svc.json
+active fetch sha256:<64 hex> --registry ./registry --trust-keys trust.toml
+
+# Recompute the chain (and verify every publisher signature with a trust file)
+active log verify --registry ./registry --trust-keys trust.toml
+```
+
+`publish --name` (default: the file stem) is the logical config used by
+supersession. The log entry's `signature` is a detached sidecar bound to
+`registry/<address>`, so an entry cannot be replayed as another
+publication.
+
+**Consumer policy.** The supersession rule is the consumer's, declared in
+the consumer's own document and evaluated by the client:
+
+```active
+registry_policy = {
+  max_superseded_days = 30,       # refuse when superseded longer ago
+  allowed_publishers = ["ops"],  # optional publisher allow-list
+  require_signature = true,      # require --trust-keys and a valid signature
+}
+```
+
+```sh
+# Record the head once: `active log verify --registry ./registry --json`.
+# A supersession policy requires it on every fetch (an unanchored rule can
+# be defeated by truncating the log), and a signature requirement needs
+# the trusted-key set.
+active fetch sha256:<64 hex> --registry ./registry --policy policy.active \
+  --trust-keys trust.toml --expect-head sha256:<recorded-head>
+```
+
+Any integrity or policy failure is `E052` with a nonzero exit and no
+bytes; `--resilient` does not relax it. All checks complete before output, and `--out` is atomic (same-directory temporary file and rename), so a refusal never leaves a partial file. A pinned head advances only when a new entry is appended; update the recorded head deliberately when the log grows. v1 is single-writer: an operator
+owns the append key and the storage; reads are unauthenticated and fully
+verifiable. A divergent or truncated chain is refused against a recorded
+head (`--expect-head`); without a pin, verification establishes internal
+chain integrity only.

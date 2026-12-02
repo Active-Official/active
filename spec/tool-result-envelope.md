@@ -47,9 +47,9 @@ before or after evaluation.
 |---|---|
 | `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
 | `read-secrets` | Any evaluation of a document that can read an environment value or construct a secret. The evaluator pre-scans the arena and refuses with E049 when absent |
-| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `why`, `inspect`, `explain`, `schema`, `debug`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`) |
-| `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`) |
-| `sign` | `sign`, `keygen`. Verification is public and needs no authority |
+| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `why`, `inspect`, `explain`, `schema`, `debug`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify` |
+| `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `fetch --out`, `publish` (the registry write)) |
+| `sign` | `sign`, `keygen`, `publish` (the publication signature). Verification is public and needs no authority |
 
 The tool handshake names in `active_capabilities` (`check`, `eval`,
 `convert`, ...) are a separate namespace: they are tools this host

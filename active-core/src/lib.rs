@@ -22,6 +22,7 @@ pub mod layers;
 pub mod lint;
 pub mod parser;
 pub mod provenance;
+pub mod registry;
 pub mod sandbox;
 pub mod secret;
 pub mod sign;

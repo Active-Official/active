@@ -7,6 +7,7 @@ implementation and emits one unified JSON report.
 Paths run today:
   reference  Rust reference via `cargo test -p active-core --test conformance`
   c_abi      C ABI surface via `cargo test -p active-ffi`
+registry   L-P31 registry protocol via `cargo test -p active-cli --test registry`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -87,6 +88,15 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^test result: ok\.",
     ),
     ("c_abi", ["cargo", "test", "-p", "active-ffi"], ROOT, r"^test result: ok\."),
+    (
+        # L-P31: the registry protocol is client-side, so its vectors are
+        # the real CLI against throwaway registries (publish, fetch,
+        # tamper refusal, policy refusal).
+        "registry",
+        ["cargo", "test", "-p", "active-cli", "--test", "registry"],
+        ROOT,
+        r"^test result: ok\.",
+    ),
     (
         "wasm",
         ["node", "active-wasm/run-conformance.js"],

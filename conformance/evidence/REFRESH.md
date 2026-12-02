@@ -8,16 +8,16 @@ SHA-256 pin for each unchanged artifact.
 
 | Artifact | Command | SHA-256 (first 16 hex) | Outcome |
 |---|---|---|---|
-| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `e81dbcc` (2026-12-02, L-P31 + Q4 policy fix); `ok: true`, `secret_leak: false`, `parity: []`, 12 pass and 17 toolchain-absent skips on this host (byte-identical to the `6c9d0a0` capture) |
+| `harness.json` / `harness.log` | `python conformance/harness/run.py --out conformance/evidence/harness.json` | `E17E54DA2C9D8C4E` | re-run at `0358b11` (2026-12-02, L-P31 + Q4 policy-path hardening); `ok: true`, `secret_leak: false`, `parity: []`, 12 pass and 17 toolchain-absent skips on this host (byte-identical since `6c9d0a0`) |
 | `codegen.log` | `python conformance/evidence/codegen_check.py` | `E5FC6797C82C14FA` | byte-identical to the `56ef612` capture; `CODEGEN: ALL PASS` |
 | `output-schema.log` | `python conformance/evidence/output_schema_check.py` | `1647A4418EF38296` | regenerated for L-P16 (2026-11-18); 11/11 outputs (diff, plan, and plan-receipt added) |
 | `catalog-diff.log` | `python conformance/evidence/catalog_diff.py` | `D5A909141B29AC94` | byte-identical to the `e06df6d` capture; 89/90/0 |
 | `agentkit-eval.json` / `agentkit.log` | `python agent-kit/eval/run.py --out conformance/evidence/agentkit-eval.json` | `1B40F36277FE5158` | byte-identical to the `204af76` capture; `ok: true` |
-| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `B463EC17ED19750D` (`.json`), `6F74A40CC6CDF137` (`.log`) | regenerated at `e81dbcc` (2026-12-02, L-P31 + Q4 fix); 29/29 pass, 0 skipped, 91 cases / 12 pinned |
-| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `AC7EE904AF4E6AAC` | regenerated at `e81dbcc` (2026-12-02, L-P31 + Q4 fix); 4,398 tests, every exit 0 |
+| `container-harness.json` / `.log` | the `docker run` command in the log header (image `active-all-toolchains:phase2`) | `B463EC17ED19750D` (`.json`), `DAA5D0ABC6786282` (`.log`) | regenerated at `0358b11` (2026-12-02, L-P31 + Q4 policy paths); 29/29 pass, 0 skipped, 91 cases / 12 pinned |
+| `gates.log` | full gate battery (build, fmt, clippy, test, wasm) | `646B2A8DD6048D28` | regenerated at `0358b11` (2026-12-02, L-P31 + Q4 policy paths); 4,400 tests, every exit 0 |
 | `harness-tests.log` | `test_run.py`, `test_diff_vectors.py`, `run.py --self-check`, `test_capability.py`, `test_short_circuit.py` | - | regenerated |
 | `miri.log` | `cargo +nightly miri test -p active-core --lib trace::` and `--lib blob` | - | regenerated; 3/3 and 3/3 |
-| `binding-proof.log` | `python bindings/python/test_active.py` | `4ADC028A164777AD` | regenerated at `e81dbcc`; 11/11 |
+| `binding-proof.log` | `python bindings/python/test_active.py` | `F044F0A5A03FD8C4` | regenerated at `0358b11`; 11/11 |
 | `ci.log` | `gh run list` / `gh run view` on both remotes | - | updated with each pushed tree's verdicts |
 | `packaging-audit.log` | `pwsh -NoProfile -File conformance/evidence/packaging_audit.ps1` | - | regenerated; `PACKAGING-AUDIT: PASS` |
 
@@ -172,4 +172,17 @@ harness matrix is unchanged at 29 paths:
   `6F74A40CC6CDF137...`.
 - gates.log: 4,398 tests, every exit 0 (`AC7EE904AF4E6AAC...`).
 - binding proof: 11/11 (`4ADC028A164777AD...`).
+- differential: 91/91 + 300/300.
+
+## Evidence refresh 2026-12-02 (Q4 policy-path fail-closed)
+
+`0358b11` hardens the default-on policy path (directories and dangling
+symlinks refuse; parse/read errors are E052). The harness matrix is
+unchanged at 29 paths:
+
+- host harness: 12 pass / 17 skips (`067009FFF92EF553...`).
+- container harness: 29/29, `.json` `B463EC17ED19750D...`, `.log`
+  `DAA5D0ABC6786282...`.
+- gates.log: 4,400 tests, every exit 0 (`646B2A8DD6048D28...`).
+- binding proof: 11/11 (`F044F0A5A03FD8C4...`).
 - differential: 91/91 + 300/300.

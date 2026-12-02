@@ -425,3 +425,10 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
   b97b5e6  (Q4 policy default-on; superseded by the test-clock fix)
     official CI failed on the closed-table fixture wall-clock flake; all
     other workflows green. Fixed in e81dbcc.
+
+  0358b11  (Q4 policy-path fail-closed; final head)
+    origin    CI 46934986990 success   Conformance 46934987028 success
+              CodSpeed 46934986972 success  Miri 46934987143 success
+              (Fuzz smoke path-filtered for this change)
+    official  CI 46934991374 success   Conformance 46934991359 success
+              CodSpeed 46934991394 success  Miri 46934991360 success

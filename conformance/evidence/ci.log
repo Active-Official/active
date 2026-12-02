@@ -412,3 +412,16 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
               capacity cancellations)  Conformance 46906636744 success
               CodSpeed 46906637902 success  Fuzz 46906637331 success
               Miri 46906637048 success
+
+  e81dbcc  (Q4 default-on policy + closed-table test clock; final head)
+    origin    CI 46923607737 success   Conformance 46923607681 success
+              CodSpeed 46923607967 success  Fuzz 46923608195 success
+              Miri 46923607710 success
+    official  CI 46923614533 success (macOS format gate requeued after runner
+              capacity cancellations)  Conformance 46923614387 success
+              CodSpeed 46923615220 success  Fuzz 46923614650 success
+              Miri 46923614682 success
+
+  b97b5e6  (Q4 policy default-on; superseded by the test-clock fix)
+    official CI failed on the closed-table fixture wall-clock flake; all
+    other workflows green. Fixed in e81dbcc.

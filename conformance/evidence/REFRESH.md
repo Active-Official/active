@@ -126,3 +126,12 @@ re-run at this head:
   `12BE4DD048A6487D...`.
 - gates.log: 4,367 tests, every exit 0 (`238241F61ADA9626...`).
 - binding proof: 11/11 (`47D33DBA5B09B35B...`).
+
+## CI follow-up 2026-12-02 (benchmark setup clock)
+
+`75b483a` changes only `active-core/benches/tooling.rs`: the inspect
+benchmark's 4k-node setup evaluation now uses the unlimited wall
+sentinel (the shipped 100 ms backstop was crossed under CodSpeed
+instrumentation, exit 101). CI is fully green on both orgs at this head
+(CI, Conformance, Miri, Fuzz smoke, CodSpeed). No runtime behavior or
+artifact changed; the evidence above remains pinned to `3701bdb`.

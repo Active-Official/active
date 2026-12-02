@@ -375,3 +375,15 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
 
   8888421  (L-P30 content; superseded by the style fix 182a86b)
     format gates failed on one trailing blank line; all other jobs green.
+
+  75b483a  (benchmark setup clock fix; benchmark-only)
+    origin    CI 46780327397 success   Conformance 46780327376 success
+              CodSpeed 46780327418 success  Fuzz 46780327398 success
+              Miri 46780327494 success
+    official  CI 46780332951 success   Conformance 46780332867 success
+              CodSpeed 46780333029 success  Fuzz 46780332861 success
+              Miri 46780332795 success
+    (The preceding 484aa55 evidence head was green except two
+     infrastructure flakes: an apt Tier-2 install timeout and a CodSpeed
+     benchmark panic from the tooling fixture's default 100 ms wall
+     budget under instrumentation; the latter is fixed here.)

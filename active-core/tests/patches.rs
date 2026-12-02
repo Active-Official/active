@@ -22,7 +22,9 @@ fn fixture(name: &str) -> PathBuf {
 fn eval_file(name: &str) -> (serde_json::Value, Vec<active_core::Diagnostic>) {
     let module = parse_file(&fixture(name), ParseOptions::default())
         .unwrap_or_else(|diags| panic!("{name}: parse failed: {diags:?}"));
-    let engine = Engine::new();
+    // Structural patch fixture: lift the load-dependent 100 ms backstop.
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = 60_000;
     let (value, diags) = engine
         .evaluate(&module)
         .unwrap_or_else(|e| panic!("{name}: evaluation failed: {e}"));

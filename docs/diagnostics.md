@@ -213,7 +213,7 @@ data (use an explicit value or a schema default instead).
 | X004 | `evaluation budget exceeded: array budget (limit N)` | offending array | An array holds more elements than `Budget::max_array_len` (C-037) |
 | X005 | `evaluation budget exceeded: key budget (limit N)` | none (global condition) | Value-table keys (schema tables excluded) pass `Budget::max_keys` (C-037) |
 | X006 | `evaluation budget exceeded: value size budget (limit N)` | offending node | Materialized value size (reference expansion counted) passes `Budget::max_value_size`, or the cumulative total passes `Budget::max_total_value_size` — the billion-laughs killer (C-037) |
-| X007 | `X007: trace size budget (limit N); the trace was not emitted` | none (global condition) | A recorded trace's cumulative serialised step array passes `max_trace_bytes` (L-P51, spec/debug.md §7.5, spec/budgets.md §2c). The debugger refuses and emits no trace; the bound is a budget-profile safety invariant, not a `--max-trace-bytes` flag |
+| X007 | `X007: trace size budget (limit N); the trace was not emitted` (record) / `...; the trace exceeds this receiver's bound` (replay) | none (global condition) | A recorded trace's cumulative serialised step array passes `max_trace_bytes` (L-P51, spec/debug.md §7.5, spec/budgets.md §2c). Recording refuses and emits no trace; a replay refuses a trace over the receiver's profile bound. The bound is a budget-profile safety invariant, not a `--max-trace-bytes` flag |
 
 ## Repair policy and confidence
 

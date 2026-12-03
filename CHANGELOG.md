@@ -27,7 +27,14 @@ matcher. The recorded step array is charged against a new
 `max_trace_bytes` bound (strict 64,000,000; interactive 256,000,000;
 trusted 1,000,000,000); past it the command refuses with **X007** and
 emits no trace. The bound is a safety invariant resolved from the
-budget profile and has no command flag. Normative: `spec/debug.md §7`,
+budget profile and has no command flag. Schema, bare-include, and
+comprehension-generated artifacts are indexed by redacted, value-free
+structural roots in an `@` namespace; identities are redacted through
+the runtime secret profile. The reader accepts values up to the trusted
+depth (a deeper value is refused at record time), and `--trace` is an
+`apply` write while a trace envelope grants its receiver only
+`inspect`.
+Normative: `spec/debug.md §7`,
 `spec/budgets.md §2c`, `spec/tool-result-envelope.md §1.1c`; no
 workspace version bump.
 

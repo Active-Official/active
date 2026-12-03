@@ -120,11 +120,12 @@ and the trace queries; `--replay` conflicts with `--minimize`;
 conflict with each other; `--trace` conflicts with `--replay`,
 `--minimize`, and `--break`; `--trace-replay` reads `--from` as the
 trace file and refuses the input-evaluation flags (`--profile`,
-`--resilient`, `--allow-parent-escapes`, `--trust-keys`) instead of
-ignoring them.
+`--resilient`, `--allow-parent-escapes`, `--trust-keys`, and explicit
+`--max-*` limits) instead of ignoring them.
 An invalid combination is a usage error (exit 2 for clap conflicts,
-exit 1 for the runtime-checked `--trust-keys`/`--minimize` pair),
-never a silently ignored flag. `--minimize` honors the budget,
+exit 1 for the runtime-checked pairs `--trust-keys`/`--minimize`,
+`--expect` without a replay, and the `--trace-replay` input-flag
+refusals), never a silently ignored flag. `--minimize` honors the budget,
 `--profile`, `--resilient`, and `--allow-parent-escapes` inputs: the
 reducer parses and evaluates candidates under the same mode, options,
 profile, and count/size limits as the run being explained (it disables
@@ -252,8 +253,17 @@ path, an anonymous node's rooted structural path (a keyed ancestor plus
 unique identities - two different nodes claiming one canonical path -
 is refused for trace recording; an entry is never keyed by an arena
 index, which is not stable across parses. If the graph map is
-incomplete for a keyed entry, its recorded path is its identity. `env`
-holds environment **names**, never host values. Values are redacted
+incomplete for a keyed entry, its recorded path is its identity.
+Schema, check, and include artifacts that are not document value nodes
+are rooted in an `@` namespace no value path can occupy:
+`@schema`/`@schema:<name>`, a content-pinned `@include:<sha256>` when
+the root carries an include stamp, or a value-free `@detached/<label>`;
+duplicate roots get a deterministic ordinal. Every identity is redacted
+through the evaluator's runtime secret profile, so a key or schema text
+equal to a secret value cannot appear; a redaction collision gets a
+deterministic ordinal. An identity never embeds a schema default, a
+literal value, or an arena index. `env` holds environment
+**names**, never host values. Values are redacted
 exactly as in §1, and the step array is a full walk: recording never
 uses the incremental memo and never records a delta. Recording runs
 the same two materialised passes as replay (§3) under the finite
@@ -267,7 +277,12 @@ The trace serialises into the L-T06 tool-result envelope v2
 and `result` is `sha256:<64 hex>` over the trace's canonical redacted
 JSON (recursively sorted keys). The receipt is a clean v2 receipt with
 `result`, `mode`, the optional document profile selector, and the
-standard seven-field resolved budget. Two identical runs produce the
+standard seven-field resolved budget. The envelope grants its receiver
+`inspect` only (never the producer's evaluate/apply/sign set): a trace
+is a read-only artifact, and a `--trace-replay` receiver therefore
+needs only `inspect`. A source-backed query (`--at`/`--back`/`--forward`
+without `--trace-replay`) evaluates the document and needs `evaluate`;
+`--trace` also writes and needs `apply`. Two identical runs produce the
 same address; a loaded trace is verified by recomputing it. `--expect
 sha256:...` pins the address on both `--replay` (the evaluated
 document) and `--trace-replay` (the trace). A payload whose recomputed
@@ -328,9 +343,15 @@ partial record, with or without a marker. A partial trace would break
 the §7.1 whole-walk rule and answer queries wrongly while looking
 complete. The bound is a safety invariant, not a flag: raising it
 requires selecting a budget profile, never a `--max-trace-bytes`
-override. A receiver caps the envelope file it will read at four times
-the bound plus 2 MiB (pretty-printed JSON and the receipt add bounded
-overhead); a larger file is refused before it is read.
+override. A loaded trace is checked against the receiver's profile
+bound too; over it the receiver refuses with X007 and reports that the
+trace **exceeds this receiver's bound** (the producer did emit it). A
+receiver caps the envelope file it will read at four times the bound
+plus 2 MiB (pretty-printed JSON and the receipt add bounded overhead);
+a larger file is refused before it is read. A recorded value deeper
+than 2048 (the trusted profile's `max_depth`) is refused at record
+time, and the reader accepts up to 3072 JSON levels for the envelope
+and step wrappers; a legal trace therefore always fits its own reader.
 
 ### 7.6 What a trace is not
 

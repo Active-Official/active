@@ -1718,6 +1718,226 @@ fn trace_hash_is_stable_and_a_tampered_payload_is_refused() {
 }
 
 #[test]
+fn trace_records_schema_and_include_artifacts() {
+    use std::collections::HashSet;
+    // Schema tables and their type/field nodes are evaluated but are not
+    // value paths; a trace still needs a stable identity for each.
+    let module = module(
+        "schema = { port = Int, host = String(default = \"h\") }\nport = 8080\nhost = \"x\"\n",
+    );
+    let engine = Engine::new();
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("schema steps");
+    let trace = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    )
+    .expect("schema trace");
+    let unique: HashSet<&String> = trace.steps.iter().map(|entry| &entry.identity).collect();
+    assert_eq!(unique.len(), trace.steps.len(), "identities must be unique");
+    assert!(
+        trace.steps.len() > 4,
+        "the walk includes schema artifacts: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| (&entry.identity, entry.step.path.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    // A bare include contributes a detached root and table nodes.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/includes/main_basic.active");
+    let module = active_core::parse_file(&path, active_core::ParseOptions::default())
+        .expect("include parse");
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("include steps");
+    let trace = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    )
+    .expect("include trace");
+    let unique: HashSet<&String> = trace.steps.iter().map(|entry| &entry.identity).collect();
+    assert_eq!(unique.len(), trace.steps.len(), "identities must be unique");
+    assert!(
+        trace.steps.len() > 4,
+        "the walk includes the included bindings and root: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| (&entry.identity, entry.step.path.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_identities_redact_a_secret_used_as_a_key() {
+    // The key text equals the secret value: the step path is redacted,
+    // and the identity must be too.
+    let (_, trace) = record("hunter2KEY = 1\ntoken = secret(\"hunter2KEY\")\n");
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.contains("hunter2KEY")),
+        "identity leaked a secret key: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_identities_redact_a_runtime_secret_used_as_a_key() {
+    use std::collections::HashMap;
+    let mut env = HashMap::new();
+    env.insert("P".to_string(), "runtimeKEY".to_string());
+    let module = parse(
+        "runtimeKEY = 1\np = env.P\nk = secret(p)\n",
+        "trace-runtime-key",
+    )
+    .expect("parse");
+    let engine = Engine::hermetic().with_env(env);
+    let trace = debug::record_trace_canonical(&module, &engine, None, debug::TraceLimit::default())
+        .expect("record");
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.contains("runtimeKEY")),
+        "identity leaked a runtime secret key: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_artifact_namespace_does_not_collide_with_a_value_key() {
+    // `schema` is a legal data key; the artifact root lives in `@schema`
+    // so the two namespaces cannot collide.
+    let (_, trace) = record("schema = 1\nsub = { schema = 2 }\n");
+    assert!(trace.steps.iter().any(|entry| entry.identity == "schema"));
+    let (_, artifact) = record("schema = { a = Int }\na = 1\n");
+    assert!(
+        artifact
+            .steps
+            .iter()
+            .any(|entry| entry.identity.starts_with('@')),
+        "artifact roots use the @ namespace: {:?}",
+        artifact
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_refuses_a_value_deeper_than_the_reader_cap() {
+    // Building and dropping a >2048-deep serde_json value is recursive;
+    // give the fixture a large stack so the test measures the refusal,
+    // not the test thread's stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let module = module("a = 1\n");
+            let engine = Engine::new();
+            let (_, _, mut steps) = engine.evaluate_with_steps(&module).expect("steps");
+            let mut value = serde_json::json!(1);
+            for _ in 0..(debug::MAX_TRACE_VALUE_DEPTH + 2) {
+                value = serde_json::json!([value]);
+            }
+            steps[0].value = value;
+            let error = debug::record_trace(
+                &module,
+                &engine.budget,
+                None,
+                &steps,
+                debug::TraceLimit::default(),
+            )
+            .expect_err("a value past the reader cap must be refused");
+            assert!(matches!(
+                error,
+                debug::TraceError::TooDeep {
+                    limit: debug::MAX_TRACE_VALUE_DEPTH,
+                    ..
+                }
+            ));
+        })
+        .expect("spawn")
+        .join()
+        .expect("deep fixture");
+}
+
+#[test]
+fn text_rendering_escapes_control_characters() {
+    let step = active_core::eval::StepEvent {
+        node: 0,
+        path: Some("port\u{1b}[2J\n#0 [forged]".to_string()),
+        kind: "string\u{7}".to_string(),
+        value: serde_json::json!("x"),
+        tainted: false,
+        codes: Vec::new(),
+    };
+    let rendered = debug::render_steps(std::slice::from_ref(&step));
+    assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+    assert!(!rendered.contains('\u{7}'), "{rendered:?}");
+    assert!(!rendered.lines().any(|line| line.starts_with("#0 [forged]")));
+    let trace_step = debug::TraceStep {
+        step,
+        identity: "id\u{1b}[31m\n#0 [forged]".to_string(),
+    };
+    let rendered = debug::render_trace_steps(&[trace_step]);
+    assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+    assert!(!rendered.lines().any(|line| line.starts_with("#0 [forged]")));
+}
+
+#[test]
+fn trace_identities_never_embed_a_schema_literal() {
+    // A schema default may be sensitive source data. Identities are
+    // value-free, so the trace cannot carry it.
+    let (_, trace) = record(
+        "schema = { password = String(default = \"hunter2-default\") }\npassword = \"hunter2-default\"\n",
+    );
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.contains("hunter2-default")),
+        "a trace identity leaked a schema literal: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_empty_steps_still_charge_the_bound() {
+    let module = module("a = 1\n");
+    let engine = Engine::new();
+    let error = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &[],
+        debug::TraceLimit { max_trace_bytes: 1 },
+    )
+    .expect_err("an empty array is still two bytes");
+    assert!(matches!(error, debug::TraceError::Budget { limit: 1 }));
+}
+
+#[test]
 fn trace_refuses_ambiguous_node_identities() {
     // A flat key whose text equals a nested path (a host-built or future
     // parsed module) gives two different nodes one canonical identity.
@@ -1780,6 +2000,23 @@ fn canonical_trace_passes_use_the_canonical_wall_bound() {
         trace.budget.max_wall_ms,
         active_core::eval::CANONICAL_WALL_MS
     );
+}
+
+#[test]
+fn trace_receiver_bound_is_x007_with_the_receiver_message() {
+    let (_, trace) = record("a = 1\n");
+    let error = trace
+        .check_limit(debug::TraceLimit { max_trace_bytes: 1 })
+        .expect_err("the record is larger than one byte");
+    assert_eq!(error.code(), Some("X007"));
+    assert!(
+        error.to_string().contains("receiver"),
+        "a receive refusal must not claim the trace was not emitted: {error}"
+    );
+    assert!(matches!(
+        error,
+        debug::TraceError::ReceiverBound { limit: 1 }
+    ));
 }
 
 #[test]

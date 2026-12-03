@@ -2670,6 +2670,13 @@ fn local_fingerprint_one(
 /// patch at `patch:<source index>`. `None` when two nodes claim one
 /// identity, which makes the caller treat the document as fully affected.
 pub(crate) fn memo_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
+    memo_identities_with_roots(module, &[])
+}
+
+fn memo_identities_with_roots(
+    module: &Module,
+    extra_roots: &[(NodeId, String)],
+) -> Option<HashMap<NodeId, String>> {
     let keyed = module.value_paths();
     let mut identities: HashMap<NodeId, String> = HashMap::new();
     let mut claimed: HashMap<String, NodeId> = HashMap::new();
@@ -2685,6 +2692,9 @@ pub(crate) fn memo_identities(module: &Module) -> Option<HashMap<NodeId, String>
     }
     for (index, id) in module.patches.iter().enumerate() {
         stack.push((*id, format!("patch:{index}")));
+    }
+    for (id, base) in extra_roots {
+        stack.push((*id, base.clone()));
     }
     while let Some((id, base)) = stack.pop() {
         let identity = keyed.get(&id).cloned().unwrap_or(base);
@@ -2728,6 +2738,95 @@ pub(crate) fn memo_identities(module: &Module) -> Option<HashMap<NodeId, String>
         }
     }
     Some(identities)
+}
+
+/// Identities for a recorded trace (L-P51). This extends the L-P30 walk
+/// with roots the incremental store does not need: schema roots, and the
+/// roots of every uncovered component such as a bare/private include.
+/// Those roots get a stable structural identity in an `@` namespace that
+/// no value path can occupy - `@schema`/`@schema:<name>`, a
+/// content-pinned `@include:<sha256>`, or a value-free
+/// `@detached/<label>`. Value children are walked as usual; artifact
+/// internals that are not value children remain their own roots. An
+/// arena index is never used. `None` still means two different nodes
+/// claim one identity.
+pub(crate) fn trace_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
+    let base = memo_identities_with_roots(module, &[])?;
+    // A child of an uncovered node is reached by that parent's walk, so
+    // only uncovered component roots get an extra base.
+    let mut has_uncovered_parent: std::collections::HashSet<NodeId> =
+        std::collections::HashSet::new();
+    for (index, node) in module.arena.iter().enumerate() {
+        let parent = NodeId(index as u32);
+        if base.contains_key(&parent) {
+            continue;
+        }
+        let children: Vec<NodeId> = match node {
+            Node::Table { fields } => fields.values().copied().collect(),
+            Node::PatchDirective { op } => match op {
+                crate::ir::PatchOp::Set { value, .. } => vec![*value],
+                _ => Vec::new(),
+            },
+            _ => crate::secret::node_children(node),
+        };
+        for child in children {
+            if !base.contains_key(&child) {
+                has_uncovered_parent.insert(child);
+            }
+        }
+    }
+    let mut schemas: Vec<(&String, &NodeId)> = module.schemas.iter().collect();
+    schemas.sort_by(|a, b| a.0.cmp(b.0));
+    let mut roots: Vec<(String, NodeId)> = Vec::new();
+    for index in 0..module.arena.len() {
+        let id = NodeId(index as u32);
+        if base.contains_key(&id) || has_uncovered_parent.contains(&id) {
+            continue;
+        }
+        // `@` cannot appear in a value path, so an artifact root can
+        // never collide with a legal document key (e.g. `schema`).
+        let identity = if module.schema == Some(id) {
+            "@schema".to_string()
+        } else if let Some((name, _)) = schemas.iter().find(|(_, root)| **root == id) {
+            format!("@schema:{name}")
+        } else if let Some(pin) = module.node_files.get(&id).and_then(|file| {
+            module
+                .include_pins
+                .iter()
+                .rev()
+                .find(|pin| &pin.stamp == file)
+        }) {
+            // Content-pinned include roots stay stable while the included
+            // bytes do.
+            format!("@include:{}", pin.sha256)
+        } else {
+            // A schema/check/detached artifact: its value-free structural
+            // label, never an arena index or a literal default/value.
+            format!("@detached/{}", crate::ir::schema_node_label(module, id))
+        };
+        roots.push((identity, id));
+    }
+    // Duplicate structural roots (the same include file twice, or two
+    // equivalent detached artifacts) get a deterministic ordinal. Arena
+    // order is only a tiebreaker here, never an identity.
+    roots
+        .sort_by(|(a_key, a_id), (b_key, b_id)| a_key.cmp(b_key).then_with(|| a_id.0.cmp(&b_id.0)));
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut extra: Vec<(NodeId, String)> = Vec::with_capacity(roots.len());
+    for (identity, id) in roots {
+        let ordinal = seen.entry(identity.clone()).or_insert(0);
+        let resolved = if *ordinal == 0 {
+            identity
+        } else {
+            format!("{identity}#{ordinal}")
+        };
+        *ordinal += 1;
+        extra.push((id, resolved));
+    }
+    if extra.is_empty() {
+        return Some(base);
+    }
+    memo_identities_with_roots(module, &extra)
 }
 
 /// The nodes this call must evaluate, plus the current local fingerprints

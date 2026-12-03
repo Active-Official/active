@@ -47,8 +47,8 @@ before or after evaluation.
 |---|---|
 | `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
 | `read-secrets` | Any evaluation of a document that can read an environment value or construct a secret. The evaluator pre-scans the arena and refuses with E049 when absent |
-| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `why`, `inspect`, `explain`, `schema`, `debug`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify` |
-| `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `fetch --out`, `publish` (the registry write)) |
+| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `why`, `inspect`, `explain`, `schema`, `debug`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify`, `debug --trace-replay` and its queries |
+| `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `debug --trace` (and a source-backed trace query evaluates, so it also needs `evaluate`), `fetch --out`, `publish` (the registry write)) |
 | `sign` | `sign`, `keygen`, `publish` (the publication signature). Verification is public and needs no authority |
 
 The tool handshake names in `active_capabilities` (`check`, `eval`,
@@ -111,7 +111,9 @@ trace's canonical redacted JSON (the trace's own address), not the
 evaluated-document bound hash of §1. A clean v2 trace receipt carries
 `outcome = "clean"`, `result` equal to `envelope.result`, `mode`, the
 optional document profile selector, and the standard resolved `budget`
-object with the seven fields of §1.1. A receiver recomputes the address
+object with the seven fields of §1.1. A trace envelope grants only
+`inspect`: replay is a read, and a receiver holding only `inspect`
+accepts it. A receiver recomputes the address
 from `payload` and requires it to equal `envelope.result`, the receipt's
 `result`, and `--expect` when pinned; it also requires the envelope's
 `tainted` claim to equal the trace's recorded taint (any recorded step

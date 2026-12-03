@@ -212,7 +212,7 @@
         "file": "path to a .active source file, or a trace envelope with --trace-replay"
       },
       "output": {
-        "debug": "JSON {breakpoint, matched, total_steps, steps}, a replay report, a reduction report, or a trace report {trace, query, cursor, world}; values are redacted"
+        "debug": "JSON {breakpoint, matched, total_steps, steps}, a replay report, a reduction report, a trace write summary {trace, file}, or a trace query report {trace, query, cursor, world}; values are redacted"
       }
     },
     {

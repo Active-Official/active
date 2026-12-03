@@ -72,6 +72,20 @@ pub fn open_doc(
     version: i32,
     memo: Option<active_core::IncrementalMemo>,
 ) -> Doc {
+    open_doc_with_budget(uri, text, version, memo, active_core::Budget::strict())
+}
+
+/// [`open_doc`] with a caller-selected evaluation budget. The server
+/// always uses the strict preset; benchmarks use the canonical wall
+/// bound so CodSpeed instrumentation cannot trip the 100 ms clock and
+/// turn the measured document into a failed evaluation.
+pub fn open_doc_with_budget(
+    uri: Url,
+    text: String,
+    version: i32,
+    memo: Option<active_core::IncrementalMemo>,
+    budget: active_core::Budget,
+) -> Doc {
     let file_options = ParseOptions {
         enable_includes: true,
         ..Default::default()
@@ -100,7 +114,7 @@ pub fn open_doc(
     // evaluation fails closed on the strict preset. A trip surfaces
     // as the normal X00x diagnostic instead of a hung editor.
     let mut engine = Engine::hermetic();
-    engine.budget = active_core::Budget::strict();
+    engine.budget = budget;
     let (value, eval_diags, value_seeds) =
         match engine.evaluate_incremental_with_seeds(&module, &mut memo) {
             Ok((v, d, seeds)) => (Some(v), d, seeds),

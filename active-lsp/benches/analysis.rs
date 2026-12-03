@@ -23,12 +23,18 @@ fn document(tables: usize, keys: usize) -> String {
 fn bench(c: &mut Criterion) {
     let text = document(20, 50);
     let uri = Url::parse("file:///bench.active").expect("url");
+    // A benchmark must measure a successful evaluation. The server's
+    // strict preset keeps the 100 ms wall clock; CodSpeed instrumentation
+    // can exceed it, so the bench uses the canonical finite wall bound
+    // (same counts/sizes) instead of letting the sample become an X002
+    // diagnostic and `value = None`.
+    let budget = active_core::eval::canonical_budget(&active_core::Budget::strict());
 
     c.bench_function("lsp_open_doc_1k", |b| {
-        b.iter(|| analysis::open_doc(uri.clone(), text.clone(), 1, None));
+        b.iter(|| analysis::open_doc_with_budget(uri.clone(), text.clone(), 1, None, budget));
     });
 
-    let doc = analysis::open_doc(uri.clone(), text.clone(), 1, None);
+    let doc = analysis::open_doc_with_budget(uri.clone(), text.clone(), 1, None, budget);
     c.bench_function("lsp_document_symbols_1k", |b| {
         b.iter(|| analysis::document_symbols(&doc));
     });

@@ -27,7 +27,7 @@ redundant_homepage = "allow"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["preserve_order", "unbounded_depth"] }
 indexmap = { version = "2.2", features = ["serde"] }
 thiserror = "1.0"
 regex = "1.11"

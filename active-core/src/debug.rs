@@ -141,10 +141,25 @@ pub enum TraceError {
     Budget {
         limit: u64,
     },
+    /// A loaded trace exceeds the receiver's profile bound. This is a
+    /// receive refusal, not a record refusal: the trace exists.
+    ReceiverBound {
+        limit: u64,
+    },
     MissingSourceHash,
     /// The graph cannot assign a unique L-P30 identity to every recorded
     /// node. A trace is refused rather than keyed by an arena index.
     AmbiguousIdentity,
+    /// A recorded step has neither a keyed path nor a structural root
+    /// identity. A trace is refused rather than keyed by an arena index.
+    UnindexedStep {
+        node: u32,
+    },
+    /// A value is deeper than the trace reader accepts.
+    TooDeep {
+        depth: u64,
+        limit: u64,
+    },
     /// A canonical recording pass failed to evaluate.
     Evaluation(String),
     /// The two canonical passes disagreed; a trace must be reproducible
@@ -158,9 +173,11 @@ impl TraceError {
     /// budget diagnostic in the X0xx family.
     pub fn code(&self) -> Option<&'static str> {
         match self {
-            TraceError::Budget { .. } => Some("X007"),
+            TraceError::Budget { .. } | TraceError::ReceiverBound { .. } => Some("X007"),
             TraceError::MissingSourceHash
             | TraceError::AmbiguousIdentity
+            | TraceError::UnindexedStep { .. }
+            | TraceError::TooDeep { .. }
             | TraceError::Evaluation(_)
             | TraceError::Unstable
             | TraceError::Serialize(_) => None,
@@ -175,6 +192,10 @@ impl std::fmt::Display for TraceError {
                 f,
                 "X007: trace size budget (limit {limit}); the trace was not emitted"
             ),
+            TraceError::ReceiverBound { limit } => write!(
+                f,
+                "X007: trace size budget (limit {limit}); the trace exceeds this receiver's bound"
+            ),
             TraceError::MissingSourceHash => {
                 write!(
                     f,
@@ -185,6 +206,16 @@ impl std::fmt::Display for TraceError {
                 f,
                 "the document's nodes cannot be assigned unique L-P30 identities; \
                  a trace cannot be indexed"
+            ),
+            TraceError::UnindexedStep { node } => write!(
+                f,
+                "recorded step node {node} has no stable identity; \
+                 a trace cannot be indexed"
+            ),
+            TraceError::TooDeep { depth, limit } => write!(
+                f,
+                "recorded value depth {depth} exceeds the trace cap of {limit}; \
+                 the trace was not emitted"
             ),
             TraceError::Evaluation(message) => {
                 write!(f, "cannot record a trace: {message}")
@@ -300,7 +331,7 @@ impl Trace {
         }
         let bytes = self.steps_bytes()?;
         if bytes > limit.max_trace_bytes {
-            return Err(TraceError::Budget {
+            return Err(TraceError::ReceiverBound {
                 limit: limit.max_trace_bytes,
             });
         }
@@ -322,10 +353,42 @@ fn trace_source_address(module: &Module) -> Result<String, TraceError> {
     Ok(format!("sha256:{source_hex}"))
 }
 
+/// Deepest evaluated value a trace may carry. The trusted profile's
+/// `max_depth` is 2048; the reader accepts the extra envelope/step
+/// wrappers above that. A document evaluated under an explicit deeper
+/// `--max-depth` is refused at record time instead of writing a trace
+/// the reader would reject.
+pub const MAX_TRACE_VALUE_DEPTH: u64 = 2048;
+
+/// Nesting depth of a JSON value, iteratively (no recursion limit).
+fn json_depth(value: &serde_json::Value) -> u64 {
+    let mut deepest = 1u64;
+    let mut stack: Vec<(&serde_json::Value, u64)> = vec![(value, 1)];
+    while let Some((value, depth)) = stack.pop() {
+        deepest = deepest.max(depth);
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Record a trace from an already-completed full walk (L-P51 §3, §6).
 /// This function never evaluates and never renders a value: it wraps the
 /// steps it is given, computes the node identity per entry, and charges
-/// the serialised step array against `limit`.
+/// the serialised step array against `limit`. It builds the static
+/// secret profile; callers with runtime env/secret values should use
+/// [`record_trace_with_material`] (the canonical recorder does).
 pub fn record_trace(
     module: &Module,
     budget: &crate::Budget,
@@ -333,26 +396,73 @@ pub fn record_trace(
     steps: &[StepEvent],
     limit: TraceLimit,
 ) -> Result<Trace, TraceError> {
+    let material = crate::secret::SecretProfile::analyze(module);
+    record_trace_with_material(module, budget, profile, steps, limit, &material)
+}
+
+/// [`record_trace`] with the evaluator's full runtime secret profile.
+/// Every identity is redacted through it; a keyed node uses its already
+/// redacted step path, and an anonymous node's structural path is
+/// redacted segment by segment. Redaction collisions get a deterministic
+/// ordinal so identities stay unique.
+pub fn record_trace_with_material(
+    module: &Module,
+    budget: &crate::Budget,
+    profile: Option<&str>,
+    steps: &[StepEvent],
+    limit: TraceLimit,
+    material: &crate::secret::SecretProfile,
+) -> Result<Trace, TraceError> {
     // Fail before doing any serialisation work on an unusable module.
     let source_sha256 = trace_source_address(module)?;
-    let identities = crate::eval::memo_identities(module).ok_or(TraceError::AmbiguousIdentity)?;
+    let identities = crate::eval::trace_identities(module).ok_or(TraceError::AmbiguousIdentity)?;
     let mut recorded = Vec::with_capacity(steps.len());
+    for step in steps {
+        let depth = json_depth(&step.value);
+        if depth > MAX_TRACE_VALUE_DEPTH {
+            return Err(TraceError::TooDeep {
+                depth,
+                limit: MAX_TRACE_VALUE_DEPTH,
+            });
+        }
+        let raw_identity = step
+            .path
+            .clone()
+            .or_else(|| identities.get(&crate::ir::NodeId(step.node)).cloned())
+            .ok_or(TraceError::UnindexedStep { node: step.node })?;
+        // Redact substrings anywhere: a key can equal a runtime secret
+        // value, and a structural path can embed such a key.
+        let identity = material.redact_text(&raw_identity).unwrap_or(raw_identity);
+        recorded.push(TraceStep {
+            step: step.clone(),
+            identity,
+        });
+    }
+    // Redaction can collapse two identities (two keys containing the
+    // same secret); keep them unique deterministically in walk order.
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in &mut recorded {
+        let base = entry.identity.clone();
+        let mut candidate = base.clone();
+        let mut ordinal = 0usize;
+        while !used.insert(candidate.clone()) {
+            ordinal += 1;
+            candidate = format!("{base}#{ordinal}");
+        }
+        entry.identity = candidate;
+    }
     // Exact serialised array length: brackets plus each entry plus the
     // separating commas. Charging the encoded entry keeps the bound a
     // function of the bytes a reader would receive.
     let mut charged: u64 = 2;
-    for (index, step) in steps.iter().enumerate() {
-        let identity = identities
-            .get(&crate::ir::NodeId(step.node))
-            .cloned()
-            .or_else(|| step.path.clone())
-            .ok_or(TraceError::AmbiguousIdentity)?;
-        let entry = TraceStep {
-            step: step.clone(),
-            identity,
-        };
+    if !crate::Budget::is_unlimited(limit.max_trace_bytes) && charged > limit.max_trace_bytes {
+        return Err(TraceError::Budget {
+            limit: limit.max_trace_bytes,
+        });
+    }
+    for (index, entry) in recorded.iter().enumerate() {
         let encoded =
-            serde_json::to_vec(&entry).map_err(|error| TraceError::Serialize(error.to_string()))?;
+            serde_json::to_vec(entry).map_err(|error| TraceError::Serialize(error.to_string()))?;
         charged = charged.saturating_add(encoded.len() as u64);
         if index > 0 {
             charged = charged.saturating_add(1);
@@ -362,7 +472,6 @@ pub fn record_trace(
                 limit: limit.max_trace_bytes,
             });
         }
-        recorded.push(entry);
     }
     let mut env: Vec<String> = module
         .arena
@@ -406,18 +515,35 @@ pub fn record_trace_canonical(
     // effective limits.
     let mut canonical = engine.clone();
     canonical.budget = crate::eval::canonical_budget(&engine.budget);
+    // L-P12: a comprehension expands after parse. The walk sees the
+    // generated nodes, so the trace must index the expanded module; the
+    // source hash still names the authored bytes.
+    let expanded = crate::desugar::expand_if_needed(module, &canonical.budget, None)
+        .map_err(|error| TraceError::Evaluation(error.to_string()))?;
+    let module: &Module = expanded.as_ref();
     let (_, _, first, _) = canonical
         .evaluate_with_steps_and_seeds(module)
         .map_err(|error| TraceError::Evaluation(error.to_string()))?;
     let first_digest = steps_digest(&first);
     drop(first);
-    let (_, _, second, _) = canonical
+    let (_, _, second, second_seeds) = canonical
         .evaluate_with_steps_and_seeds(module)
         .map_err(|error| TraceError::Evaluation(error.to_string()))?;
     if first_digest != steps_digest(&second) {
         return Err(TraceError::Unstable);
     }
-    record_trace(module, &canonical.budget, profile, &second, limit)
+    // The runtime profile carries the env/secret values this walk saw;
+    // a key or schema text equal to one of them is redacted from every
+    // identity, not just from the step path.
+    let material = crate::secret::SecretProfile::for_engine(module, &canonical, &second_seeds);
+    record_trace_with_material(
+        module,
+        &canonical.budget,
+        profile,
+        &second,
+        limit,
+        &material,
+    )
 }
 
 /// Index of the step a trace selector names, through the shipped
@@ -2450,14 +2576,31 @@ fn byte_at(starts: &[usize], text: &str, line: u32, column: u32) -> Option<usize
     (seen == target).then_some(start + line_text.len())
 }
 
+/// Escape control characters in untrusted text surfaces (paths, kinds,
+/// identities) so a recorded payload cannot inject terminal escapes or
+/// forged lines. JSON output is already escaped by serde_json.
+fn escape_control(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// One rendered step body (values redacted), shared by the slice and
 /// recorded-trace renderers so both surfaces print the same fields.
 fn render_step_body(step: &StepEvent) -> String {
     format!(
         "node{} {}: {} = {}{}{}",
         step.node,
-        step.path.as_deref().unwrap_or("(internal)"),
-        step.kind,
+        escape_control(step.path.as_deref().unwrap_or("(internal)")),
+        escape_control(&step.kind),
         serde_json::to_string(&step.value).unwrap_or_else(|_| "null".into()),
         if step.codes.is_empty() {
             String::new()
@@ -2485,7 +2628,7 @@ pub fn render_trace_steps(steps: &[TraceStep]) -> String {
     for (index, entry) in steps.iter().enumerate() {
         out.push_str(&format!(
             "#{index} [{}] {}\n",
-            entry.identity,
+            escape_control(&entry.identity),
             render_step_body(&entry.step)
         ));
     }

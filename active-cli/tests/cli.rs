@@ -11190,6 +11190,84 @@ fn lp51_trace_write_query_and_replay_by_hash() {
     let full_report: serde_json::Value =
         serde_json::from_slice(&full.stdout).expect("full replay json");
     assert_eq!(full_report["steps"], envelope["payload"]["steps"]);
+
+    // A trace is a read-only artifact: it grants inspect, so a receiver
+    // holding only inspect can replay it.
+    let inspect_only = active()
+        .args(["debug", "--from"])
+        .arg(&trace)
+        .args(["--trace-replay", "--capability", "inspect"])
+        .output()
+        .expect("run active");
+    assert!(
+        inspect_only.status.success(),
+        "inspect-only replay: {}",
+        String::from_utf8_lossy(&inspect_only.stderr)
+    );
+}
+
+#[test]
+fn lp51_trace_covers_array_comprehensions() {
+    let dir = trace_dir("comprehension");
+    let doc = dir.join("doc.active");
+    let trace = dir.join("trace.json");
+    std::fs::write(&doc, "doubled = [x * 2 for x in [1, 2, 3]]\n").expect("doc");
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&written.stdout).expect("summary");
+    let hash = summary["trace"]["hash"].as_str().expect("hash");
+    let replayed = active()
+        .args(["debug", "--from"])
+        .arg(&trace)
+        .args(["--trace-replay", "--expect", hash])
+        .output()
+        .expect("run active");
+    assert!(
+        replayed.status.success(),
+        "comprehension replay: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+}
+
+#[test]
+fn lp51_source_query_needs_evaluate_authority() {
+    let dir = trace_dir("query-authority");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "port = 8080\n").expect("doc");
+    let refused = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--at", "node:0", "--capability", "inspect"])
+        .output()
+        .expect("run active");
+    assert!(!refused.status.success(), "a source query evaluates");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("E049"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let allowed = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--at", "node:0", "--capability", "evaluate"])
+        .output()
+        .expect("run active");
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
 }
 
 #[test]
@@ -11274,6 +11352,239 @@ fn lp51_trace_replay_refuses_an_edited_payload() {
         .output()
         .expect("run active");
     assert!(!pinned.status.success(), "a wrong pin must be refused");
+}
+
+#[test]
+fn lp51_trace_covers_schema_and_include_documents() {
+    let dir = trace_dir("artifacts");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (name, fixture) in [
+        ("schema", root.join("../tests/schemas/lib_extra.active")),
+        ("include", root.join("../tests/includes/main_basic.active")),
+    ] {
+        let trace = dir.join(format!("{name}.json"));
+        let written = active()
+            .args(["debug", "--from"])
+            .arg(&fixture)
+            .args(["--trace"])
+            .arg(&trace)
+            .args(["--format", "json"])
+            .output()
+            .expect("run active");
+        assert!(
+            written.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&written.stderr)
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace).expect("read")).expect("json");
+        let hash = envelope["result"].as_str().expect("hash").to_string();
+        let steps = envelope["payload"]["steps"].as_array().expect("steps");
+        assert!(steps.len() > 4, "{name}: {:?}", steps.len());
+        let identities: std::collections::HashSet<&str> = steps
+            .iter()
+            .filter_map(|step| step["identity"].as_str())
+            .collect();
+        assert_eq!(identities.len(), steps.len(), "{name} identities unique");
+
+        let replayed = active()
+            .args(["debug", "--from"])
+            .arg(&trace)
+            .args(["--trace-replay", "--expect", &hash])
+            .output()
+            .expect("run active");
+        assert!(
+            replayed.status.success(),
+            "{name} replay: {}",
+            String::from_utf8_lossy(&replayed.stderr)
+        );
+    }
+}
+
+#[test]
+fn lp51_trace_replays_a_value_deeper_than_the_json_default_limit() {
+    let dir = trace_dir("deep");
+    let doc = dir.join("deep.active");
+    // The parser caps one expression at 64 levels, so build a 60-deep
+    // array and wrap it in 100 table bindings: the evaluated value is
+    // 160 deep (below the 256 budget) but past serde_json's 128-level
+    // text default.
+    let depth = 160;
+    let mut source = format!("v0 = {}1{}\n", "[".repeat(60), "]".repeat(60));
+    for index in 1..=100 {
+        source.push_str(&format!("v{index} = {{ x = v{} }}\n", index - 1));
+    }
+    std::fs::write(&doc, source).expect("doc");
+    let trace = dir.join("deep.json");
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    // The summary is shallow; do not re-parse the deep envelope here.
+    let summary: serde_json::Value = serde_json::from_slice(&written.stdout).expect("summary json");
+    let hash = summary["trace"]["hash"].as_str().expect("hash").to_string();
+    let replayed = active()
+        .args(["debug", "--from"])
+        .arg(&trace)
+        .args(["--trace-replay", "--expect", &hash])
+        .output()
+        .expect("run active");
+    assert!(
+        replayed.status.success(),
+        "a {depth}-deep legal value must replay: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+}
+
+#[test]
+fn lp51_trace_write_needs_apply_authority() {
+    let dir = trace_dir("apply");
+    let doc = dir.join("doc.active");
+    let trace = dir.join("trace.json");
+    std::fs::write(&doc, "port = 8080\n").expect("doc");
+    let refused = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--capability", "evaluate", "--capability", "inspect"])
+        .output()
+        .expect("run active");
+    assert!(!refused.status.success(), "a write needs apply");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("E049"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(!trace.exists(), "no trace may be written without apply");
+    let allowed = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args([
+            "--capability",
+            "evaluate",
+            "--capability",
+            "inspect",
+            "--capability",
+            "apply",
+        ])
+        .output()
+        .expect("run active");
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(trace.exists(), "apply authority writes the trace");
+}
+
+#[test]
+fn lp51_trace_replay_rejects_v2_shape_defects() {
+    let dir = trace_dir("shape");
+    let doc = dir.join("doc.active");
+    let trace = dir.join("trace.json");
+    std::fs::write(&doc, "port = 8080\n").expect("doc");
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(written.status.success());
+    let original: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace).expect("read")).expect("json");
+
+    let mut cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+
+    // A malformed sender key id is E043 in the shipped gate.
+    let mut invalid_kid = original.clone();
+    invalid_kid["sender"] = serde_json::json!({
+        "id": "agent://peer",
+        "key": "bad#key",
+        "signature": "0".repeat(128),
+    });
+    invalid_kid["receipt"]["attenuation"]["by"] = serde_json::json!("agent://peer");
+    cases.push(("kid", invalid_kid, "valid key id"));
+
+    // With a sender, `by` must equal sender.id (not `local`).
+    let mut wrong_by = original.clone();
+    wrong_by["sender"] = serde_json::json!({ "id": "agent://peer" });
+    cases.push(("by", wrong_by, "must equal sender.id"));
+
+    // A malformed receipt profile is not the same as an absent one.
+    let mut malformed_profile = original.clone();
+    malformed_profile["receipt"]["profile"] = serde_json::json!(5);
+    cases.push((
+        "receipt-profile",
+        malformed_profile,
+        "profile must be a string",
+    ));
+
+    // The v2 profile and legacy capability are one closed set.
+    let mut disagree = original.clone();
+    disagree["profile"] = serde_json::json!("trusted");
+    disagree["capability"] = serde_json::json!("strict");
+    cases.push(("profile", disagree, "disagree"));
+
+    for (name, envelope, expected) in cases {
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&envelope).expect("json"),
+        )
+        .expect("write");
+        let out = active()
+            .args(["debug", "--from"])
+            .arg(&path)
+            .args(["--trace-replay"])
+            .output()
+            .expect("run active");
+        assert!(!out.status.success(), "{name} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected),
+            "{name}: expected `{expected}` in {stderr}"
+        );
+    }
+}
+
+#[test]
+fn lp51_trace_does_not_leak_a_secret_used_as_a_key() {
+    let dir = trace_dir("secret-key");
+    let doc = dir.join("doc.active");
+    let trace = dir.join("trace.json");
+    std::fs::write(&doc, "hunter2KEY = 1\ntoken = secret(\"hunter2KEY\")\n").expect("doc");
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let text = std::fs::read_to_string(&trace).expect("read");
+    assert!(
+        !text.contains("hunter2KEY"),
+        "a trace leaked a secret used as a key"
+    );
 }
 
 #[test]

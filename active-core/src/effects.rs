@@ -169,6 +169,31 @@ fn bounded(text: &str) -> String {
     text[..cut].to_string()
 }
 
+/// Redact an authored effect label (env name, include/profile label,
+/// source file) like L-P21's blame suffix. Effects never carry a value,
+/// and a label that contains one is material too.
+fn redact_label(profile: Option<&SecretProfile>, text: &str) -> String {
+    match profile {
+        Some(profile) => profile
+            .redact_authored_text(text)
+            .unwrap_or_else(|| text.to_string()),
+        None => text.to_string(),
+    }
+}
+
+/// A merge source with its label and file redacted for the effect view.
+fn redact_source(
+    profile: Option<&SecretProfile>,
+    source: &crate::unify::MergeSource,
+) -> crate::unify::MergeSource {
+    let mut source = source.clone();
+    source.label = redact_label(profile, &source.label);
+    if let Some(file) = source.file.as_deref() {
+        source.file = Some(redact_label(profile, file));
+    }
+    source
+}
+
 /// What a lookup knows about one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectsView {
@@ -343,9 +368,10 @@ fn node_effects(
         match node {
             Node::Env { name, .. } => {
                 record.set.insert(EffectSet::READS_ENV);
-                record
-                    .env
-                    .insert(bounded(&crate::eval::canonical_env_name(name)));
+                record.env.insert(bounded(&redact_label(
+                    profile,
+                    &crate::eval::canonical_env_name(name),
+                )));
             }
             Node::Secret { .. } => {
                 record.set.insert(EffectSet::CONTAINS_SECRET);
@@ -438,7 +464,9 @@ fn loser_effects(
             };
             let mut record = node_effects(module, node, memo, visiting, profile);
             record.set.insert(EffectSet::CAME_FROM_PROFILE);
-            record.profiles.insert(bounded(name));
+            record
+                .profiles
+                .insert(bounded(&redact_label(profile, name)));
             EffectsView::Known(record)
         }
         MergePriority::Default | MergePriority::Local => {
@@ -506,7 +534,9 @@ pub fn effect_map(
                                             profile,
                                         );
                                         record.set.insert(EffectSet::CAME_FROM_PROFILE);
-                                        record.profiles.insert(bounded(name));
+                                        record
+                                            .profiles
+                                            .insert(bounded(&redact_label(profile, name)));
                                     }
                                     None => {
                                         map.unknown.insert(path.clone());
@@ -540,9 +570,10 @@ pub fn effect_map(
         // from the include named by the parser.
         if let Some(source) = module.include_sources.get(path) {
             record.set.insert(EffectSet::CAME_FROM_INCLUDE);
-            record
-                .includes
-                .insert(bounded(include_label(&source.label)));
+            record.includes.insert(bounded(&redact_label(
+                profile,
+                include_label(&source.label),
+            )));
         }
         // L-P21's deepest-record rule names the winner for merged paths.
         if let Some(merges) = merges {
@@ -553,13 +584,17 @@ pub fn effect_map(
                     match source.priority {
                         MergePriority::Include => {
                             record.set.insert(EffectSet::CAME_FROM_INCLUDE);
-                            record
-                                .includes
-                                .insert(bounded(include_label(&source.label)));
+                            record.includes.insert(bounded(&redact_label(
+                                profile,
+                                include_label(&source.label),
+                            )));
                         }
                         MergePriority::Profile => {
                             record.set.insert(EffectSet::CAME_FROM_PROFILE);
-                            record.profiles.insert(bounded(profile_name(&source.label)));
+                            record.profiles.insert(bounded(&redact_label(
+                                profile,
+                                profile_name(&source.label),
+                            )));
                         }
                         _ => {}
                     }
@@ -571,7 +606,9 @@ pub fn effect_map(
         if let Some(layer) = layers.get(path) {
             if let Some(name) = layer.strip_prefix("profile:") {
                 record.set.insert(EffectSet::CAME_FROM_PROFILE);
-                record.profiles.insert(bounded(name));
+                record
+                    .profiles
+                    .insert(bounded(&redact_label(profile, name)));
             }
         }
         map.insert(path, record);
@@ -604,7 +641,7 @@ pub fn effect_map(
                         loser_effects(module, path, source, &mut memo, &mut visiting, profile)
                     };
                     losers.push(LoserEffects {
-                        source: source.clone(),
+                        source: redact_source(profile, source),
                         effects,
                     });
                 }
@@ -635,7 +672,7 @@ pub fn effect_map(
             .entry(path.clone())
             .or_default()
             .push(LoserEffects {
-                source: source.clone(),
+                source: redact_source(profile, source),
                 effects: EffectsView::Unknown,
             });
     }
@@ -788,6 +825,24 @@ mod tests {
             }
             EffectsView::Unknown => panic!("covered"),
         }
+    }
+
+    #[test]
+    fn effect_labels_are_redacted() {
+        // A profile name equal to a secret must not appear in the
+        // winner's profile label or in the loser's source label.
+        let module = parse(
+            "token = secret(\"hunter2-label\")\n\
+             active_profile = \"hunter2-label\"\n\
+             profile \"hunter2-label\" { token = \"plain\" }\n",
+        );
+        let (_engine, _value, layers, merges) = evaluate(&module);
+        let profile = SecretProfile::analyze(&module);
+        let map = effect_map(&module, &layers, Some(&merges), Some(&profile));
+        let winner = map.json_for("token").to_string();
+        assert!(!winner.contains("hunter2-label"), "{winner}");
+        let losers = map.losers_json("token").to_string();
+        assert!(!losers.contains("hunter2-label"), "{losers}");
     }
 
     #[test]

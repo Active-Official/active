@@ -206,13 +206,13 @@
     },
     {
       "name": "debug",
-      "entry": "active debug --from <file> [--break SELECTOR] [--replay [--expect HASH]] [--minimize CODE] [--max-attempts N] [--format json|text]",
-      "description": "Deterministic step trace with breakpoints (taint, path:<prefix>, code:<CODE>, node:<n>, budget:<percent>, budget:nodes:<n>), replay hash/code/step comparison, and minimal-case reduction. The reduction report carries the reduced source, the environment variable names it reads, and the effective budget.",
+      "entry": "active debug --from <file> [--break SELECTOR] [--replay [--expect HASH]] [--minimize CODE] [--max-attempts N] [--trace FILE] [--at SELECTOR] [--back N | --forward N] [--format json|text]; or active debug --from <trace.json> --trace-replay [--expect HASH] [--at SELECTOR] [--back N | --forward N]",
+      "description": "Deterministic step trace with breakpoints (taint, path:<prefix>, code:<CODE>, node:<n>, budget:<percent>, budget:nodes:<n>), replay hash/code/step comparison, minimal-case reduction, and recorded traces (L-P51). A trace is a content-addressed L-T06 envelope v2 of the full redacted walk with the L-P30 node identity per entry; `world(i)` is the recorded prefix, and the fixed queries are `--at` (including `taint:<path>`), `--back`, and `--forward`. A trace is refused with X007 past `max_trace_bytes`, which follows the budget profile and has no command flag. The reduction report carries the reduced source, the environment variable names it reads, and the effective budget.",
       "input": {
-        "file": "path to a .active source file"
+        "file": "path to a .active source file, or a trace envelope with --trace-replay"
       },
       "output": {
-        "debug": "JSON {breakpoint, matched, total_steps, steps}, a replay report, or a reduction report; values are redacted"
+        "debug": "JSON {breakpoint, matched, total_steps, steps}, a replay report, a reduction report, or a trace report {trace, query, cursor, world}; values are redacted"
       }
     },
     {

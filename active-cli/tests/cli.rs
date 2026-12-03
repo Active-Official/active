@@ -11068,3 +11068,231 @@ fn lp40_inspect_path_is_cone_scoped() {
     assert_eq!(json["path"], "keep");
     assert_eq!(json["value"], 1);
 }
+
+// ------------------------------------------------------------------
+// L-P51: recorded traces (DEBUG.006). A trace is an L-T06 envelope;
+// queries read the record and replay verifies its address.
+// ------------------------------------------------------------------
+
+fn trace_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join(format!("lp51-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("trace dir");
+    dir
+}
+
+#[test]
+fn lp51_trace_write_query_and_replay_by_hash() {
+    let dir = trace_dir("roundtrip");
+    let doc = dir.join("doc.active");
+    let trace = dir.join("trace.json");
+    let source = "token = secret(\"hunter2-trace\")\ncopy = token\nport = 8080\n";
+    std::fs::write(&doc, source).expect("write doc");
+
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&written.stdout).expect("trace summary json");
+    let hash = summary["trace"]["hash"].as_str().expect("hash").to_string();
+    assert!(hash.starts_with("sha256:"), "{hash}");
+    assert_eq!(
+        summary["trace"]["source_sha256"].as_str().map(str::len),
+        Some(71)
+    );
+    assert!(summary["trace"]["total_steps"].as_u64().unwrap_or(0) > 0);
+
+    // Recording is deterministic: a second run produces the same address.
+    let second_trace = dir.join("trace-again.json");
+    let again = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&second_trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(again.status.success());
+    let again_summary: serde_json::Value =
+        serde_json::from_slice(&again.stdout).expect("second trace summary");
+    assert_eq!(again_summary["trace"]["hash"], hash);
+
+    let envelope_text = std::fs::read_to_string(&trace).expect("read trace");
+    assert!(!envelope_text.contains("hunter2"), "trace leaked a secret");
+    let envelope: serde_json::Value = serde_json::from_str(&envelope_text).expect("envelope");
+    assert_eq!(envelope["version"], "2.0.0");
+    assert_eq!(envelope["result"], hash);
+    assert_eq!(envelope["receipt"]["outcome"], "clean");
+    assert_eq!(envelope["receipt"]["result"], hash);
+
+    let queried = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--at", "taint:copy", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        queried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&queried.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&queried.stdout).expect("query json");
+    assert_eq!(report["trace"]["hash"], hash);
+    let cursor = report["cursor"].as_u64().expect("cursor") as usize;
+    let world = report["world"].as_array().expect("world");
+    assert_eq!(world.len(), cursor + 1);
+    assert_eq!(world[cursor]["path"], "copy");
+    assert_eq!(world[cursor]["identity"], "copy");
+    assert_eq!(world[cursor]["tainted"], true);
+
+    let replayed = active()
+        .args(["debug", "--from"])
+        .arg(&trace)
+        .args(["--trace-replay", "--expect", &hash, "--at", "taint:copy"])
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        replayed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    let replay: serde_json::Value = serde_json::from_slice(&replayed.stdout).expect("replay json");
+    assert_eq!(replay["trace"]["hash"], hash);
+    assert_eq!(replay["cursor"].as_u64(), Some(cursor as u64));
+    assert_eq!(replay["world"].as_array().map(Vec::len), Some(world.len()));
+
+    // A bare replay prints the whole record: the steps must equal the
+    // written payload exactly (hash, codes, and steps).
+    let full = active()
+        .args(["debug", "--from"])
+        .arg(&trace)
+        .args(["--trace-replay", "--expect", &hash, "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full_report: serde_json::Value =
+        serde_json::from_slice(&full.stdout).expect("full replay json");
+    assert_eq!(full_report["steps"], envelope["payload"]["steps"]);
+}
+
+#[test]
+fn lp51_trace_replay_refuses_an_edited_payload() {
+    let dir = trace_dir("tamper");
+    let doc = dir.join("doc.active");
+    let trace = dir.join("trace.json");
+    std::fs::write(&doc, "token = secret(\"hunter2-trace\")\ncopy = token\n").expect("doc");
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(written.status.success());
+    let original: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace).expect("read")).expect("json");
+    let hash = original["result"].as_str().expect("hash").to_string();
+
+    // An unknown payload member changes the received document without
+    // changing the deserialised trace; the canonical-form check must
+    // refuse it so two documents cannot share one address.
+    let mut extra = original.clone();
+    extra["payload"]["unexpected"] = serde_json::json!(true);
+    let extra_path = dir.join("extra.json");
+    std::fs::write(
+        &extra_path,
+        serde_json::to_string_pretty(&extra).expect("json"),
+    )
+    .expect("write extra");
+    let extra_out = active()
+        .args(["debug", "--from"])
+        .arg(&extra_path)
+        .args(["--trace-replay", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        !extra_out.status.success(),
+        "an unknown payload member must be refused"
+    );
+    let extra_err = String::from_utf8_lossy(&extra_out.stderr);
+    assert!(extra_err.contains("canonical recorded form"), "{extra_err}");
+
+    let mut edited = original.clone();
+    edited["payload"]["steps"][0]["value"] = serde_json::json!("edited");
+    let tampered = dir.join("tampered.json");
+    std::fs::write(
+        &tampered,
+        serde_json::to_string_pretty(&edited).expect("json"),
+    )
+    .expect("write tampered");
+    let refused = active()
+        .args(["debug", "--from"])
+        .arg(&tampered)
+        .args(["--trace-replay", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(!refused.status.success(), "an edited trace must be refused");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("does not match the payload hash") || stderr.contains("does not match"),
+        "{stderr}"
+    );
+
+    // The original address is also a pin: an edited payload cannot pass
+    // it even if the envelope's own result field were rewritten.
+    let mut rewritten = edited.clone();
+    let forged = format!("sha256:{}", "0".repeat(64));
+    rewritten["result"] = serde_json::json!(forged);
+    let rewritten_path = dir.join("rewritten.json");
+    std::fs::write(
+        &rewritten_path,
+        serde_json::to_string_pretty(&rewritten).expect("json"),
+    )
+    .expect("write");
+    let pinned = active()
+        .args(["debug", "--from"])
+        .arg(&rewritten_path)
+        .args(["--trace-replay", "--expect", &hash, "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(!pinned.status.success(), "a wrong pin must be refused");
+}
+
+#[test]
+fn lp51_trace_size_has_no_command_flag() {
+    let dir = trace_dir("noflag");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "port = 8080\n").expect("doc");
+    let out = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--max-trace-bytes", "1"])
+        .output()
+        .expect("run active");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "the trace bound is a safety invariant, not a flag: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unexpected argument"), "{stderr}");
+}

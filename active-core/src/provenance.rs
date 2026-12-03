@@ -831,6 +831,15 @@ pub fn collect_provenance_with_salts(
 /// an environment read, so an unredacted tree would hash the raw bytes.
 /// Retained blob payloads are stripped first, so `--materialise-blobs`
 /// cannot change a document's identity.
+/// Canonical content address of an arbitrary JSON value (recursively
+/// sorted keys), using the same canonical writer as [`content_hash`].
+/// Recorded traces (L-P51) are JSON, not IR values, and are addressed
+/// with this function.
+pub fn content_hash_json(value: &serde_json::Value) -> String {
+    let canonical = crate::envelope::canonical_json(value);
+    format!("sha256:{}", sha256_hex(canonical.as_bytes()))
+}
+
 pub fn content_hash(value: &crate::ir::Value) -> String {
     // `serde_json` runs with `preserve_order`, so `to_string` alone follows
     // insertion order. Sort recursively (the same canonical writer the

@@ -104,15 +104,24 @@ active debug --from <file> [--break SELECTOR] [--replay [--expect HASH]]
              [--minimize CODE] [--max-attempts N] [--format json|text]
              [--profile NAME] [--resilient] [--allow-parent-escapes]
              [--budget-profile P | --max-nodes N --max-depth N ...]
+             [--trace FILE] [--at SELECTOR] [--back N | --forward N]
+active debug --from <trace.json> --trace-replay [--expect HASH]
+             [--at SELECTOR] [--back N | --forward N] [--format json|text]
 ```
 
 Default action prints the step trace. JSON output wraps
 `{breakpoint, matched, total_steps, steps}`; text output is one line per
 step, then the breakpoint verdict.
 
-Flag combinations are constrained: `--expect` requires `--replay`;
-`--break` conflicts with `--replay` and `--minimize`; `--replay`
-conflicts with `--minimize`; `--max-attempts` requires `--minimize`.
+Flag combinations are constrained: `--expect` requires `--replay` or
+`--trace-replay`; `--break` conflicts with `--replay`, `--minimize`,
+and the trace queries; `--replay` conflicts with `--minimize`;
+`--max-attempts` requires `--minimize`; `--back` and `--forward`
+conflict with each other; `--trace` conflicts with `--replay`,
+`--minimize`, and `--break`; `--trace-replay` reads `--from` as the
+trace file and refuses the input-evaluation flags (`--profile`,
+`--resilient`, `--allow-parent-escapes`, `--trust-keys`) instead of
+ignoring them.
 An invalid combination is a usage error (exit 2 for clap conflicts,
 exit 1 for the runtime-checked `--trust-keys`/`--minimize` pair),
 never a silently ignored flag. `--minimize` honors the budget,
@@ -210,3 +219,123 @@ redacting every string literal in the document except the canonical
 Regression tests pin the locator, let/env-backed, interpolation,
 tainted-blob, newline, table-ref, reduction-stranding, and
 malformed-punctuation cases.
+
+## 7. Trace (DEBUG.006): record, address, cursor, queries
+
+A trace is a recorded, content-addressed evaluation session: the full
+ordered walk plus the identity inputs that make it reproducible. It
+holds the shipped `StepEvent` array; it introduces no new observation,
+no second evaluator, and no new value rendering. A debugging session
+is served by reading the record: "the state of the world when this
+value became tainted" is a query over recorded steps, never a re-run.
+
+### 7.1 Format
+
+```
+Trace {
+  trace_version: 1,
+  source_sha256: "sha256:<64 lowercase hex>",
+  env: [NAME, ...],             // names only, sorted and deduplicated
+  profile: string | null,       // the effective --profile selector
+  mode: "config" | "data",
+  budget: { max_nodes, max_depth, max_array_len, max_keys,
+            max_wall_ms, max_value_size, max_total_value_size },
+  steps: [ { ...StepEvent fields..., identity: string } ]
+}
+```
+
+Every entry is the shipped `StepEvent` (node, path, kind, tainted,
+redacted value, codes) plus the L-P30 node identity computed at record
+time from the live module (label map and graph): a keyed node's dotted
+path, an anonymous node's rooted structural path (a keyed ancestor plus
+`/<key>` or `/#<slot>`). A document whose nodes cannot be assigned
+unique identities - two different nodes claiming one canonical path -
+is refused for trace recording; an entry is never keyed by an arena
+index, which is not stable across parses. If the graph map is
+incomplete for a keyed entry, its recorded path is its identity. `env`
+holds environment **names**, never host values. Values are redacted
+exactly as in §1, and the step array is a full walk: recording never
+uses the incremental memo and never records a delta. Recording runs
+the same two materialised passes as replay (§3) under the finite
+canonical wall budget (LANG-C-008), and the recorded `budget` states
+the limits those passes actually used.
+
+### 7.2 Address and carriage
+
+The trace serialises into the L-T06 tool-result envelope v2
+(spec/tool-result-envelope.md §1.1c): the trace object is the payload,
+and `result` is `sha256:<64 hex>` over the trace's canonical redacted
+JSON (recursively sorted keys). The receipt is a clean v2 receipt with
+`result`, `mode`, the optional document profile selector, and the
+standard seven-field resolved budget. Two identical runs produce the
+same address; a loaded trace is verified by recomputing it. `--expect
+sha256:...` pins the address on both `--replay` (the evaluated
+document) and `--trace-replay` (the trace). A payload whose recomputed
+address differs from the envelope's `result` (or from the receipt's
+`result`, or from `--expect`) is refused, and so is a `tainted` claim
+that disagrees with the recorded steps. The receiver also requires the
+received payload to be exactly the canonical recorded form: an unknown
+or normalised member would otherwise let two different JSON documents
+share one address. A trace envelope's v2 shape is checked explicitly
+(version, receipt outcome/result/mode/profile/budget, the
+capabilities/attenuation link when capabilities are present, and the
+sender's shape when present), because a trace replay never runs the
+document evaluation gate.
+
+### 7.3 Cursor and world
+
+A trace is a total order, and a cursor is an index into it. The world
+at cursor `i` is:
+
+```
+world(i) = { steps[j] : j <= i }
+```
+
+Steps are in topological order, so `world(i)` is exactly the set of
+nodes whose values were known when step `i` ran. Stepping back moves
+the cursor; it undoes nothing, because the trace is immutable.
+`world(i)` is a pure read of the record: byte-identical on repeated
+reads, on any machine, once the trace is loaded. No query evaluates
+the document.
+
+### 7.4 Fixed query set
+
+The surface is closed. `--at <selector>` resolves the first step the
+selector matches through the §2 matcher and prints `world(i)`:
+
+| Query | Answer |
+|---|---|
+| `--at <selector>` | the matched step (through the shipped matcher) and `world(i)` |
+| `--at taint:<path>` | the first step at which `<path>` became tainted (`tainted: true` with a path starting with the prefix) and `world(i)` |
+| `--at code:<CODE>` | the step that emitted `<CODE>` and `world(i)` |
+| `--back N` | move the cursor back `N` steps from the matched step, or from the end of the walk when there is no `--at` |
+| `--forward N` | move the cursor forward `N` steps from the matched step, or from the start of the walk when there is no `--at` |
+
+A selector that matches nothing exits 1. JSON output wraps
+`{trace, query, cursor, world}`; text output prints the world's steps
+with their recorded identities and the cursor position. Every answer
+is recorded steps, so there is no path from a query to secret
+material.
+
+### 7.5 Trace-size bound
+
+The trace is evaluated data and is charged. `max_trace_bytes` bounds
+the cumulative serialised step array (spec/budgets.md §2c): 64,000,000
+bytes in the strict profile, 256,000,000 in interactive, 1,000,000,000
+in trusted. The recorder charges each entry as it is appended. Past
+the bound the command refuses with **X007** and emits no trace - no
+partial record, with or without a marker. A partial trace would break
+the §7.1 whole-walk rule and answer queries wrongly while looking
+complete. The bound is a safety invariant, not a flag: raising it
+requires selecting a budget profile, never a `--max-trace-bytes`
+override. A receiver caps the envelope file it will read at four times
+the bound plus 2 MiB (pretty-printed JSON and the receipt add bounded
+overhead); a larger file is refused before it is read.
+
+### 7.6 What a trace is not
+
+A trace is not a second evaluation: it wraps the steps it is given.
+It is not a delta: it records the whole walk. It is not mutable: a
+cursor moves over the record. It is not a live debug-adapter protocol:
+it is a recorded, shareable artifact. Redaction is inherited from §1
+and §6 and is unchanged by recording.

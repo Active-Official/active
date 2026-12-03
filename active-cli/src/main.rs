@@ -731,9 +731,31 @@ enum Commands {
         /// codes, and step traces (plus a wall-bounded preflight)
         #[arg(long, conflicts_with = "minimize")]
         replay: bool,
-        /// Expected content hash for --replay (sha256:...)
-        #[arg(long, requires = "replay")]
+        /// Expected content hash for --replay, or the expected trace
+        /// address for --trace-replay (sha256:...)
+        #[arg(long)]
         expect: Option<String>,
+        /// Write a recorded trace as an L-T06 envelope v2 (JSON)
+        #[arg(long, conflicts_with_all = ["replay", "minimize", "break_at"])]
+        trace: Option<PathBuf>,
+        /// Read a recorded trace envelope from --from instead of a
+        /// document; verify its address and answer queries from the
+        /// record (no re-evaluation)
+        #[arg(long = "trace-replay", conflicts_with_all = ["replay", "minimize", "break_at", "trace"])]
+        trace_replay: bool,
+        /// Trace query: a shipped selector (`taint`, `path:<prefix>`,
+        /// `code:<CODE>`, `node:<n>`, `budget:<percent>`,
+        /// `budget:nodes:<n>`) or `taint:<path>` for a path's taint moment
+        #[arg(long, conflicts_with_all = ["replay", "minimize", "break_at"])]
+        at: Option<String>,
+        /// Move the trace cursor back N steps (from the matched step, or
+        /// the end of the walk)
+        #[arg(long, value_name = "N", conflicts_with_all = ["replay", "minimize", "break_at", "forward"])]
+        back: Option<usize>,
+        /// Move the trace cursor forward N steps (from the matched step,
+        /// or the start of the walk)
+        #[arg(long, value_name = "N", conflicts_with_all = ["replay", "minimize", "break_at"])]
+        forward: Option<usize>,
         /// Reduce the document while the given diagnostic code survives
         #[arg(long)]
         minimize: Option<String>,
@@ -3243,6 +3265,403 @@ fn write_envelope_v2(path: &std::path::Path, body: EnvelopeV2<'_>) -> anyhow::Re
     // write can leave half a receipt after a crash; publish it through
     // the same atomic path the plan receipts use.
     atomic_write(path, text.as_bytes())
+}
+
+/// Trace-size profile for the debug trace surface (L-P51 §6.3): the
+/// bound is a safety invariant, so a budget profile raises it and no
+/// per-command flag can. `strict` is the shipped default.
+fn trace_limit(profile: Option<BudgetProfile>) -> active_core::debug::TraceLimit {
+    match profile {
+        Some(BudgetProfile::Interactive) => active_core::debug::TraceLimit::interactive(),
+        Some(BudgetProfile::Trusted) => active_core::debug::TraceLimit::trusted(),
+        _ => active_core::debug::TraceLimit::strict(),
+    }
+}
+
+/// Largest envelope file the receiver will read for a trace. The trace
+/// itself is charged in compact bytes at record time; pretty-printed
+/// JSON and the receipt add bounded overhead, so the file cap is a
+/// multiple of the invariant rather than a second, silent limit.
+fn trace_file_cap(limit: active_core::debug::TraceLimit) -> u64 {
+    if limit.max_trace_bytes == active_core::eval::UNLIMITED {
+        u64::MAX
+    } else {
+        limit
+            .max_trace_bytes
+            .saturating_mul(4)
+            .saturating_add(2 * 1024 * 1024)
+    }
+}
+
+/// The trace summary shared by the write, replay, and query surfaces.
+fn trace_summary(trace: &active_core::debug::Trace, hash: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hash": hash,
+        "source_sha256": trace.source_sha256,
+        "env": trace.env,
+        "profile": trace.profile,
+        "mode": trace.mode,
+        "budget": trace.budget,
+        "total_steps": trace.steps.len(),
+        "tainted": trace.tainted(),
+    })
+}
+
+/// Load and verify a trace envelope (L-P51 §3.2). The address is
+/// recomputed from the payload and must agree with the envelope's
+/// `result`, the receipt, and the optional `--expect` pin. Nothing is
+/// re-evaluated.
+fn load_trace_envelope(
+    path: &std::path::Path,
+    limit: active_core::debug::TraceLimit,
+    expected: Option<&str>,
+) -> anyhow::Result<(active_core::debug::Trace, String)> {
+    let metadata =
+        std::fs::metadata(path).map_err(|e| anyhow::anyhow!("cannot read trace envelope: {e}"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("trace envelope is not a regular file");
+    }
+    let cap = trace_file_cap(limit);
+    if metadata.len() > cap {
+        anyhow::bail!(
+            "trace envelope is {} bytes; the {} byte trace bound is a safety invariant",
+            metadata.len(),
+            limit.max_trace_bytes
+        );
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("cannot read trace envelope: {e}"))?;
+    let envelope: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("trace envelope is not valid JSON: {e}"))?;
+    let version = envelope
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("trace envelope has no version"))?;
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        || parts[0] != "2"
+    {
+        anyhow::bail!("trace envelope version {version} is not supported (want 2.x.y)");
+    }
+    let payload = envelope
+        .get("payload")
+        .ok_or_else(|| anyhow::anyhow!("trace envelope has no payload"))?;
+    let (trace, hash) = active_core::debug::verify_trace_payload(payload, expected)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The receiver's bound applies even when the producer recorded under
+    // a larger profile.
+    trace
+        .check_limit(limit)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let claimed = envelope
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("trace envelope has no result"))?;
+    if claimed != hash {
+        anyhow::bail!("trace envelope result {claimed} does not match the payload hash {hash}");
+    }
+    let receipt = envelope
+        .get("receipt")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("trace envelope has no receipt"))?;
+    if receipt.get("outcome").and_then(serde_json::Value::as_str) != Some("clean") {
+        anyhow::bail!("trace envelope receipt is not clean");
+    }
+    match receipt.get("result").and_then(serde_json::Value::as_str) {
+        Some(result) if result == hash => {}
+        Some(result) => {
+            anyhow::bail!("trace receipt result {result} does not match the payload hash {hash}")
+        }
+        None => anyhow::bail!("trace receipt has no result"),
+    }
+    // The receipt's evaluation identity must agree with the recorded
+    // trace; a clean v2 receipt requires mode and the seven-field
+    // resolved budget.
+    if receipt.get("mode").and_then(serde_json::Value::as_str) != Some(trace.mode.as_str()) {
+        anyhow::bail!("trace receipt mode disagrees with the recorded trace");
+    }
+    if receipt.get("profile").and_then(serde_json::Value::as_str) != trace.profile.as_deref() {
+        anyhow::bail!("trace receipt profile disagrees with the recorded trace");
+    }
+    let receipt_budget = receipt
+        .get("budget")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("trace receipt has no budget"))?;
+    for (key, value) in [
+        ("nodes", trace.budget.max_nodes),
+        ("depth", trace.budget.max_depth),
+        ("array_len", trace.budget.max_array_len),
+        ("keys", trace.budget.max_keys),
+        ("wall_ms", trace.budget.max_wall_ms),
+        ("value_size", trace.budget.max_value_size),
+        ("total_size", trace.budget.max_total_value_size),
+    ] {
+        if receipt_budget.get(key).and_then(serde_json::Value::as_u64) != Some(value) {
+            anyhow::bail!("trace receipt budget `{key}` disagrees with the recorded budget");
+        }
+    }
+    // L-T06 sender shape. A trace replay has no trust file, so a
+    // signature is an assertion (spec/tool-result-envelope.md §1.2); its
+    // shape is still checked.
+    let sender_id = match envelope.get("sender") {
+        None => None,
+        Some(sender) => {
+            let sender = sender
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("trace envelope sender must be a table"))?;
+            if sender
+                .keys()
+                .any(|key| !matches!(key.as_str(), "id" | "key" | "signature"))
+            {
+                anyhow::bail!("trace envelope sender accepts exactly id, key, signature");
+            }
+            let id = sender
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "trace envelope sender.id must be a non-empty control-free string"
+                    )
+                })?;
+            match (sender.get("key"), sender.get("signature")) {
+                (None, None) => {}
+                (Some(key), Some(signature)) => {
+                    key.as_str()
+                        .filter(|key| !key.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("trace envelope sender.key is invalid"))?;
+                    let signature = signature.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("trace envelope sender.signature must be a string")
+                    })?;
+                    if signature.len() != 128 || !signature.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        anyhow::bail!("trace envelope sender.signature must be 128 hex characters");
+                    }
+                }
+                _ => anyhow::bail!(
+                    "trace envelope sender.key and sender.signature are given together"
+                ),
+            }
+            Some(id)
+        }
+    };
+    // L-T06 v2 shape: capabilities, when present, are a closed set the
+    // receiver holds, and a clean envelope carries its attenuation link.
+    // A trace replay never evaluates, but an envelope it accepts must
+    // still be well formed.
+    if let Some(capabilities) = envelope.get("capabilities") {
+        let items = capabilities
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("trace envelope capabilities must be an array"))?;
+        let names: Vec<&str> = items.iter().filter_map(serde_json::Value::as_str).collect();
+        if names.len() != items.len() {
+            anyhow::bail!("trace envelope capabilities must be strings");
+        }
+        let granted = active_core::CapabilitySet::parse_list(names).map_err(|_| {
+            anyhow::anyhow!("trace envelope capabilities contain an unknown or duplicate name")
+        })?;
+        if !granted.is_subset(held_authority()) {
+            anyhow::bail!("trace envelope grants capabilities this receiver does not hold");
+        }
+        let attenuation = receipt
+            .get("attenuation")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "a clean v2 trace envelope with capabilities requires its attenuation record"
+                )
+            })?;
+        if attenuation
+            .keys()
+            .any(|key| !matches!(key.as_str(), "from" | "to" | "by"))
+        {
+            anyhow::bail!("trace envelope attenuation accepts exactly from, to, by");
+        }
+        let attenuation_set = |key: &str| -> anyhow::Result<active_core::CapabilitySet> {
+            let items = attenuation
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("trace envelope attenuation `{key}` must be an array")
+                })?;
+            let names: Vec<&str> = items.iter().filter_map(serde_json::Value::as_str).collect();
+            if names.len() != items.len() {
+                anyhow::bail!("trace envelope attenuation `{key}` must be strings");
+            }
+            active_core::CapabilitySet::parse_list(names).map_err(|_| {
+                anyhow::anyhow!(
+                    "trace envelope attenuation `{key}` has an unknown or duplicate name"
+                )
+            })
+        };
+        let from = attenuation_set("from")?;
+        let to = attenuation_set("to")?;
+        if to != granted {
+            anyhow::bail!("trace envelope attenuation `to` disagrees with capabilities");
+        }
+        if !to.is_subset(from) {
+            anyhow::bail!("trace envelope attenuation widens the grant");
+        }
+        let by = attenuation
+            .get("by")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("trace envelope attenuation `by` must be a string"))?;
+        let sender = sender_id.unwrap_or("local");
+        if by != sender && by != "local" {
+            anyhow::bail!("trace envelope attenuation `by` names neither the sender nor `local`");
+        }
+    } else if receipt.contains_key("attenuation") {
+        anyhow::bail!("trace envelope attenuation requires capabilities");
+    }
+    let tainted = envelope
+        .get("tainted")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| anyhow::anyhow!("trace envelope has no tainted claim"))?;
+    if tainted != trace.tainted() {
+        anyhow::bail!("trace envelope tainted claim disagrees with the recorded steps");
+    }
+    Ok((trace, hash))
+}
+
+/// Answer one fixed trace query from the record (L-P51 §5.1). The
+/// cursor is a read position; `world(i)` is the prefix of the recorded
+/// walk through it.
+fn trace_query_report(
+    trace: &active_core::debug::Trace,
+    hash: &str,
+    at: Option<&str>,
+    back: Option<usize>,
+    forward: Option<usize>,
+) -> anyhow::Result<serde_json::Value> {
+    let cursor = active_core::debug::trace_cursor(trace, at, back, forward, trace.budget.max_nodes)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "trace query{} matched no recorded step",
+                at.map(|selector| format!(" ({selector})"))
+                    .unwrap_or_default()
+            )
+        })?;
+    let world = trace.world(cursor);
+    Ok(serde_json::json!({
+        "trace": trace_summary(trace, hash),
+        "query": { "at": at, "back": back, "forward": forward },
+        "cursor": cursor,
+        "world": world,
+    }))
+}
+
+/// Print a trace query in the selected format.
+fn emit_trace_query(
+    trace: &active_core::debug::Trace,
+    hash: &str,
+    at: Option<&str>,
+    back: Option<usize>,
+    forward: Option<usize>,
+    format: &str,
+    trace_file: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let report = trace_query_report(trace, hash, at, back, forward)?;
+    if format == "text" {
+        if let Some(path) = trace_file {
+            outln!("trace {hash} -> {}", path.display());
+        }
+        let cursor = report["cursor"].as_u64().unwrap_or(0) as usize;
+        let world = trace.world(cursor);
+        out!("{}", active_core::debug::render_trace_steps(world));
+        outln!(
+            "cursor #{cursor} of {} (world: {} steps)",
+            trace.steps.len(),
+            world.len()
+        );
+    } else {
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| anyhow::anyhow!("{e}"))?
+        );
+    }
+    Ok(())
+}
+
+/// Print a whole recorded trace (verification output for a replay with
+/// no query, or the summary after writing one).
+fn emit_trace_full(
+    trace: &active_core::debug::Trace,
+    hash: &str,
+    format: &str,
+    trace_file: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    if format == "text" {
+        out!("{}", active_core::debug::render_trace_steps(&trace.steps));
+        match trace_file {
+            Some(path) => outln!(
+                "trace {hash} ({} steps, tainted={}) -> {}",
+                trace.steps.len(),
+                trace.tainted(),
+                path.display()
+            ),
+            None => outln!(
+                "trace {hash} ({} steps, tainted={})",
+                trace.steps.len(),
+                trace.tainted()
+            ),
+        }
+    } else {
+        let report = serde_json::json!({
+            "trace": trace_summary(trace, hash),
+            "file": trace_file.map(|path| path.display().to_string()),
+            "steps": trace.steps,
+        });
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| anyhow::anyhow!("{e}"))?
+        );
+    }
+    Ok(())
+}
+
+/// Render the L-T06 envelope v2 that carries a trace. The receipt is a
+/// clean v2 receipt with the standard seven-field resolved budget; the
+/// payload is the recorded trace and `result` binds it.
+fn trace_envelope_text(
+    module: &active_core::Module,
+    trace: &active_core::debug::Trace,
+    hash: &str,
+    budget_label: &str,
+) -> anyhow::Result<String> {
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("outcome".into(), serde_json::json!("clean"));
+    receipt.insert("result".into(), serde_json::json!(hash));
+    receipt.insert("mode".into(), serde_json::json!(trace.mode));
+    if let Some(profile) = trace.profile.as_deref() {
+        receipt.insert("profile".into(), serde_json::json!(profile));
+    }
+    // The trace's recorded budget is the effective one (the canonical
+    // passes may have replaced a tighter or unbounded wall clock). The
+    // receipt must state the same limits, or a receiver's consistency
+    // check would refuse its own writer.
+    receipt.insert(
+        "budget".into(),
+        serde_json::json!({
+            "nodes": trace.budget.max_nodes,
+            "depth": trace.budget.max_depth,
+            "array_len": trace.budget.max_array_len,
+            "keys": trace.budget.max_keys,
+            "wall_ms": trace.budget.max_wall_ms,
+            "value_size": trace.budget.max_value_size,
+            "total_size": trace.budget.max_total_value_size,
+        }),
+    );
+    render_envelope_v2(EnvelopeV2 {
+        budget_profile: budget_label,
+        granted: producer_granted(module),
+        tainted: trace.tainted(),
+        payload: serde_json::to_value(trace).map_err(|e| anyhow::anyhow!("{e}"))?,
+        result: Some(hash),
+        receipt: serde_json::Value::Object(receipt),
+        sender: None,
+    })
 }
 
 /// Secret-redacted audit document (PROPOSAL §5.1, CHECKLIST AUD.001):
@@ -7030,6 +7449,11 @@ fn main() -> anyhow::Result<()> {
             break_at,
             replay,
             expect,
+            trace: trace_path,
+            trace_replay,
+            at,
+            back,
+            forward,
             minimize,
             max_attempts,
             format,
@@ -7045,9 +7469,55 @@ fn main() -> anyhow::Result<()> {
                     "--trust-keys is not supported with --minimize (signed-include reduction)"
                 );
             }
+            if expect.is_some() && !replay && !trace_replay {
+                anyhow::bail!("--expect requires --replay or --trace-replay");
+            }
             let trust = load_trust(&trust_keys)?;
             if format != "json" && format != "text" {
                 anyhow::bail!("unknown debug format `{format}` (want json|text)");
+            }
+            if trace_replay {
+                // A replay reads the record; input-evaluation flags have
+                // nothing to act on and are refused rather than ignored.
+                if profile.is_some()
+                    || resilient
+                    || allow_parent_escapes
+                    || trust_keys.is_some()
+                    || budget.has_explicit()
+                {
+                    anyhow::bail!(
+                        "--profile/--resilient/--allow-parent-escapes/--trust-keys/--max-* do not apply to --trace-replay"
+                    );
+                }
+                let limit = trace_limit(budget.budget_profile);
+                let (recorded, hash) = load_trace_envelope(&from, limit, expect.as_deref())?;
+                let query = at.is_some() || back.is_some() || forward.is_some();
+                if query {
+                    emit_trace_query(
+                        &recorded,
+                        &hash,
+                        at.as_deref(),
+                        back,
+                        forward,
+                        &format,
+                        Some(&from),
+                    )?;
+                } else {
+                    emit_trace_full(&recorded, &hash, &format, Some(&from))?;
+                }
+                return Ok(());
+            }
+            if let Some(path) = trace_path.as_deref() {
+                // Refuse an output that resolves to the input document:
+                // the trace write happens after the walk and would
+                // otherwise replace the source it just recorded.
+                let source = std::fs::canonicalize(&from).ok();
+                let target = std::fs::canonicalize(path)
+                    .ok()
+                    .or_else(|| std::path::absolute(path).ok());
+                if source.is_some() && source == target {
+                    anyhow::bail!("--trace must not overwrite the input document");
+                }
             }
             // Reduction works on raw source: a document with parse
             // errors is exactly the case it exists for, so handle it
@@ -7128,10 +7598,51 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            // L-P51: record + address + cursor + fixed queries over the
+            // canonical full walk. Recording runs the same two
+            // materialised step passes as replay and verifies they
+            // agree; a query only reads the record.
+            let query = at.is_some() || back.is_some() || forward.is_some();
+            let recording = trace_path.is_some() || query;
             let mut step_engine = sandboxed_engine(Engine::new());
             set_profile_override(&mut step_engine, profile.clone());
             step_engine.resilient = resilient;
             step_engine.budget = budget.resolve()?;
+            if recording {
+                // Canonical recorded form: two materialised step passes
+                // (like replay), then the record. The trace wraps the
+                // verified steps; a query never evaluates.
+                step_engine.materialise_blobs = true;
+                step_engine.taint_probe = true;
+                let limit = trace_limit(budget.budget_profile);
+                let recorded = active_core::debug::record_trace_canonical(
+                    &module,
+                    &step_engine,
+                    profile.as_deref(),
+                    limit,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let hash = recorded.hash().map_err(|e| anyhow::anyhow!("{e}"))?;
+                if let Some(path) = trace_path.as_deref() {
+                    let label = budget_profile_label(None, budget.budget_profile);
+                    let text = trace_envelope_text(&module, &recorded, &hash, label)?;
+                    atomic_write(path, text.as_bytes())?;
+                }
+                if query {
+                    emit_trace_query(
+                        &recorded,
+                        &hash,
+                        at.as_deref(),
+                        back,
+                        forward,
+                        &format,
+                        trace_path.as_deref(),
+                    )?;
+                } else {
+                    emit_trace_full(&recorded, &hash, &format, trace_path.as_deref())?;
+                }
+                return Ok(());
+            }
             let (_, _, steps) = step_engine
                 .evaluate_with_steps(&module)
                 .map_err(|e| anyhow::anyhow!("cannot evaluate for stepping: {e}"))?;

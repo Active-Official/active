@@ -10,6 +10,27 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P51: recorded, content-addressed debug traces
+
+`active debug --trace <file>` records a full evaluation walk into an
+L-T06 envelope v2: the shipped secret-safe steps plus the evaluation
+identity inputs (source address, environment names, profile, mode, and
+the resolved budget), each entry carrying the L-P30 node identity. The
+trace is addressed by `sha256:` over its canonical redacted JSON, so a
+session is shareable by hash; `--trace-replay --expect sha256:...`
+loads a trace, verifies the address (payload, `result`, receipt, and
+pin), and answers from the record without re-evaluating. `world(i)` is
+the prefix of the recorded steps through cursor `i`; the fixed query
+set is `--at <selector>` (including `taint:<path>`), `--at code:<CODE>`,
+`--back N`, and `--forward N`, all through the shipped breakpoint
+matcher. The recorded step array is charged against a new
+`max_trace_bytes` bound (strict 64,000,000; interactive 256,000,000;
+trusted 1,000,000,000); past it the command refuses with **X007** and
+emits no trace. The bound is a safety invariant resolved from the
+budget profile and has no command flag. Normative: `spec/debug.md §7`,
+`spec/budgets.md §2c`, `spec/tool-result-envelope.md §1.1c`; no
+workspace version bump.
+
 ### L-P31: content-addressed registry and transparency log
 
 A config version's shipped `content_hash` is now an address someone else

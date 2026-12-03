@@ -69,6 +69,10 @@ active debug --from svc.active                       # step trace (JSON)
 active debug --from svc.active --break taint --format text
 active debug --from svc.active --replay --expect sha256:…
 active debug --from svc.active --minimize T003
+active debug --from svc.active --trace session.json  # recorded trace
+active debug --from svc.active --at taint:token      # taint moment
+active debug --from svc.active --at taint:token --back 3
+active debug --from session.json --trace-replay --expect sha256:...
 ```
 
 Steps are secret-safe by construction (locator subtrees redacted).
@@ -78,6 +82,19 @@ Breakpoints: `taint`, `path:<prefix>`, `code:<CODE>`, `node:<n>`,
 codes, and traces. Reduction deletes lines while the target code
 survives and exports the reproduction inputs: the reduced source, the
 environment variable names it reads, and the effective budget.
+
+`--trace FILE` records the full walk into an L-T06 envelope v2: the
+trace is addressed by `sha256:` over its canonical redacted JSON, so a
+session can be shared by hash. `--trace-replay` reads that envelope
+from `--from`, verifies the address (and `--expect` when given), and
+answers from the record; it never re-evaluates. `world(i)` is the
+prefix of the recorded steps through cursor `i`; `--at SELECTOR`
+resolves a moment through the breakpoint matcher (`taint:<path>` scopes
+the taint query to a path), and `--back N` / `--forward N` move the
+cursor. A trace that would exceed `max_trace_bytes` is refused with
+**X007** and no trace is written; the bound follows the budget profile
+and has no command flag. Spec: `spec/debug.md §7`,
+`spec/budgets.md §2c`.
 
 The debugger also has a language-server bridge (spec/lsp.md):
 `active/debug/steps` takes `{textDocument: {uri}, breakpoint?}` and

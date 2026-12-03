@@ -203,6 +203,8 @@ class RegistryTest(unittest.TestCase):
             "reference",
             "c_abi",
             "registry",
+            "debug",
+            "debug-cli",
             "wasm",
             "go",
             "python",

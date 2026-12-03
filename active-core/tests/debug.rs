@@ -1580,3 +1580,302 @@ fn minimize_redacts_a_short_secret_in_a_comment() {
     let reduced = report["reduced"].as_str().expect("reduced text");
     assert!(!reduced.contains("# ab"), "{reduced}");
 }
+
+// L-P51: recorded traces (DEBUG.006). The trace wraps the shipped
+// steps; queries read the record and never re-evaluate.
+
+fn record(src: &str) -> (active_core::Module, active_core::debug::Trace) {
+    let module = module(src);
+    let engine = Engine::new();
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("steps");
+    let trace = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    )
+    .expect("record trace");
+    (module, trace)
+}
+
+#[test]
+fn trace_records_identities_and_the_taint_moment() {
+    let (_, trace) = record("token = secret(\"hunter2-trace\")\ncopy = token\nport = 8080\n");
+    assert!(!trace.steps.is_empty());
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.is_empty() || entry.step.path.as_deref() == Some("")),
+        "every non-root entry must carry an identity: {:?}",
+        trace.steps
+    );
+    assert!(trace.source_sha256.starts_with("sha256:"));
+    assert_eq!(trace.source_sha256.len(), "sha256:".len() + 64);
+    assert_eq!(trace.mode, "config");
+    // The path-scoped taint query names the moment the path became
+    // tainted, and the tainted flag agrees with the redacted value.
+    let index = debug::trace_selector_index(&trace, "taint:copy", trace.budget.max_nodes)
+        .expect("copy becomes tainted");
+    let entry = &trace.steps[index];
+    assert_eq!(entry.step.path.as_deref(), Some("copy"));
+    assert!(entry.step.tainted);
+    assert_eq!(entry.step.value, serde_json::json!("***SECRET***"));
+    assert_eq!(entry.identity, "copy");
+    let world = trace.world(index);
+    assert_eq!(
+        world.len(),
+        index + 1,
+        "world is the prefix through the step"
+    );
+    assert!(world.iter().any(|entry| entry.identity == "copy"));
+    assert!(
+        !serde_json::to_string(&trace)
+            .expect("json")
+            .contains("hunter2"),
+        "a trace never carries secret material"
+    );
+}
+
+#[test]
+fn trace_world_is_exact_and_repeatable() {
+    let (_, trace) = record("a = 1\nb = a\nc = [b, 2]\nd = { c = c }\n");
+    for index in 0..trace.steps.len() {
+        let world = trace.world(index);
+        assert_eq!(world.len(), index + 1);
+        if index > 0 {
+            assert_eq!(&world[..index], trace.world(index - 1));
+        }
+        // Repeated reads are byte-identical: world(i) is a read of the
+        // record, never a reconstruction.
+        assert_eq!(
+            serde_json::to_vec(world).expect("json"),
+            serde_json::to_vec(trace.world(index)).expect("json")
+        );
+    }
+}
+
+#[test]
+fn trace_records_exactly_the_steps_it_is_given() {
+    // A structural guard against re-evaluation: if recording re-ran the
+    // evaluator, an injected step could not survive. (Negative control:
+    // let record_trace re-evaluate and this test fails.)
+    let module = module("a = 1\nb = a\n");
+    let engine = Engine::new();
+    let (_, _, mut steps) = engine.evaluate_with_steps(&module).expect("steps");
+    steps[0].kind = "injected".to_string();
+    let trace = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    )
+    .expect("record");
+    assert_eq!(trace.steps[0].step.kind, "injected");
+}
+
+#[test]
+fn trace_hash_is_stable_and_a_tampered_payload_is_refused() {
+    let src = "token = secret(\"hunter2-trace\")\ncopy = token\n";
+    let (_, first) = record(src);
+    let (_, second) = record(src);
+    let hash = first.hash().expect("hash");
+    assert_eq!(hash, second.hash().expect("hash"));
+    let payload = serde_json::to_value(&first).expect("payload");
+    let (loaded, loaded_hash) = debug::verify_trace_payload(&payload, Some(&hash)).expect("verify");
+    assert_eq!(loaded, first);
+    assert_eq!(loaded_hash, hash);
+
+    let mut with_extra = payload.clone();
+    with_extra["unexpected"] = serde_json::json!(true);
+    assert!(
+        debug::verify_trace_payload(&with_extra, Some(&hash)).is_err(),
+        "the address must cover the received payload exactly (unknown fields cannot hide)"
+    );
+
+    let mut edited = payload.clone();
+    edited["steps"][0]["kind"] = serde_json::json!("edited");
+    // The edited payload has its own address; it must not verify against
+    // the original address it claims.
+    let (edited_trace, edited_hash) =
+        debug::verify_trace_payload(&edited, None).expect("self-address");
+    assert_ne!(edited_hash, hash);
+    assert_ne!(edited_trace, first);
+    assert!(
+        debug::verify_trace_payload(&edited, Some(&hash)).is_err(),
+        "an edited payload must not verify against the original address"
+    );
+    assert!(
+        debug::verify_trace_payload(
+            &payload,
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_err(),
+        "a wrong pin must be refused"
+    );
+}
+
+#[test]
+fn trace_refuses_ambiguous_node_identities() {
+    // A flat key whose text equals a nested path (a host-built or future
+    // parsed module) gives two different nodes one canonical identity.
+    // The trace must refuse rather than key an entry by an unstable
+    // arena index.
+    let mut module = module("x = { y = 1 }\n");
+    let root = module.root.expect("root");
+    let literal = active_core::ir::NodeId(module.arena.len() as u32);
+    module
+        .arena
+        .push(active_core::ir::Node::Literal(active_core::Value::Int(2)));
+    let active_core::ir::Node::Table { fields } = module.get_mut(root).expect("root") else {
+        panic!("root must be a table");
+    };
+    fields.insert("x.y".to_string(), literal);
+    let engine = Engine::new();
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("steps");
+    let result = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    );
+    assert!(
+        matches!(result, Err(debug::TraceError::AmbiguousIdentity)),
+        "ambiguous identities must be refused: {result:?}"
+    );
+}
+
+#[test]
+fn trace_size_budget_fails_closed_with_x007() {
+    let module = module("token = secret(\"hunter2-trace\")\ncopy = token\n");
+    let engine = Engine::new();
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("steps");
+    let error = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit { max_trace_bytes: 8 },
+    )
+    .expect_err("an 8-byte bound cannot hold a trace");
+    assert_eq!(error.code(), Some("X007"));
+    assert!(matches!(error, debug::TraceError::Budget { limit: 8 }));
+    assert!(error.to_string().starts_with("X007"));
+}
+
+#[test]
+fn canonical_trace_passes_use_the_canonical_wall_bound() {
+    // Recording mirrors replay: a caller's tight or unbounded clock is
+    // replaced by the finite canonical wall bound, and the trace records
+    // the limits the passes actually ran under.
+    let module = module("a = 1\nb = a\n");
+    let mut engine = Engine::new();
+    engine.budget.max_wall_ms = 1;
+    let trace = debug::record_trace_canonical(&module, &engine, None, debug::TraceLimit::default())
+        .expect("record");
+    assert_eq!(
+        trace.budget.max_wall_ms,
+        active_core::eval::CANONICAL_WALL_MS
+    );
+}
+
+#[test]
+fn trace_records_environment_names_not_values() {
+    use std::collections::HashMap;
+    let mut env = HashMap::new();
+    env.insert("SUPER_PASS".to_string(), "ENVSECRET-xyz789".to_string());
+    let module = parse("p = env.SUPER_PASS\nk = secret(p)\n", "trace-env").expect("parse");
+    let engine = Engine::hermetic().with_env(env);
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("steps");
+    let trace = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    )
+    .expect("record");
+    assert_eq!(trace.env, vec!["SUPER_PASS".to_string()]);
+    let rendered = serde_json::to_string(&trace).expect("json");
+    assert!(!rendered.contains("ENVSECRET"), "{rendered}");
+}
+
+#[test]
+fn trace_query_reads_the_record_after_the_module_is_gone() {
+    // `trace_cursor` and `Trace::world` have no Engine or Module input:
+    // a query structurally cannot re-evaluate.
+    let trace = {
+        let module = module("token = secret(\"hunter2-trace\")\ncopy = token\n");
+        let engine = Engine::new();
+        let (_, _, steps) = engine.evaluate_with_steps(&module).expect("steps");
+        debug::record_trace(
+            &module,
+            &engine.budget,
+            None,
+            &steps,
+            debug::TraceLimit::default(),
+        )
+        .expect("record")
+    };
+    let cursor = debug::trace_cursor(
+        &trace,
+        Some("taint:copy"),
+        None,
+        None,
+        trace.budget.max_nodes,
+    )
+    .expect("cursor");
+    assert_eq!(
+        trace
+            .world(cursor)
+            .last()
+            .expect("step")
+            .step
+            .path
+            .as_deref(),
+        Some("copy")
+    );
+    let back = debug::trace_cursor(&trace, None, Some(2), None, trace.budget.max_nodes)
+        .expect("back cursor");
+    assert_eq!(back, trace.steps.len() - 3);
+    let forward = debug::trace_cursor(&trace, None, None, Some(1), trace.budget.max_nodes)
+        .expect("forward cursor");
+    assert_eq!(forward, 1);
+}
+
+#[test]
+fn trace_cost_artifact_stays_within_the_default_bound() {
+    // The acceptance artifact for design §6.4: a 10k-node document's
+    // recorded trace sits well inside the shipped bound. The document is
+    // a single array so the walk is wide, not deep.
+    let values: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
+    let source = format!("xs = [{}]\n", values.join(", "));
+    let module = module(&source);
+    let mut engine = Engine::new();
+    engine.budget = active_core::Budget::interactive();
+    let (_, _, steps) = engine.evaluate_with_steps(&module).expect("steps");
+    let trace = debug::record_trace(
+        &module,
+        &engine.budget,
+        None,
+        &steps,
+        debug::TraceLimit::default(),
+    )
+    .expect("record 10k trace");
+    let compact = serde_json::to_vec(&trace.steps).expect("json").len() as u64;
+    let limit = debug::TraceLimit::default().max_trace_bytes;
+    eprintln!(
+        "trace cost artifact: {} steps, {} compact bytes (limit {})",
+        trace.steps.len(),
+        compact,
+        limit
+    );
+    assert!(trace.steps.len() >= 10_000);
+    assert!(
+        compact < limit,
+        "a 10k-node trace must fit the shipped bound: {compact} >= {limit}"
+    );
+}

@@ -103,6 +103,21 @@ material (a producer redacts; a sender-side secret the receiver never saw
 cannot be detected). Tools that log an envelope must treat every receipt
 string as untrusted data, never as verified provenance.
 
+### 1.1c Trace payloads (v2, L-P51)
+
+A recorded debug trace (`spec/debug.md §7`) is one more v2 payload
+kind. The payload is the trace object; `result` is the SHA-256 of the
+trace's canonical redacted JSON (the trace's own address), not the
+evaluated-document bound hash of §1. A clean v2 trace receipt carries
+`outcome = "clean"`, `result` equal to `envelope.result`, `mode`, the
+optional document profile selector, and the standard resolved `budget`
+object with the seven fields of §1.1. A receiver recomputes the address
+from `payload` and requires it to equal `envelope.result`, the receipt's
+`result`, and `--expect` when pinned; it also requires the envelope's
+`tainted` claim to equal the trace's recorded taint (any recorded step
+marks the trace tainted). The envelope and receipt shapes are unchanged;
+only the payload kind and the trace-specific address rule are new.
+
 ### 1.2 Sender identity (v2)
 
 `sender` names who produced the envelope:

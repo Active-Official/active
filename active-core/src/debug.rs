@@ -36,31 +36,41 @@ pub fn breakpoint_index_with_budget(
     selector: &str,
     max_nodes: u64,
 ) -> Option<usize> {
+    breakpoint_index_iter(steps.iter(), selector, max_nodes)
+}
+
+/// The one breakpoint matcher, over any iterator of recorded steps. The
+/// slice and recorded-trace surfaces share it, so a selector can never
+/// mean two different things (L-P51).
+fn breakpoint_index_iter<'a>(
+    mut steps: impl Iterator<Item = &'a StepEvent>,
+    selector: &str,
+    max_nodes: u64,
+) -> Option<usize> {
     if selector == "taint" {
-        return steps.iter().position(|step| step.tainted);
+        return steps.position(|step| step.tainted);
     }
     if let Some(prefix) = selector.strip_prefix("path:") {
-        return steps
-            .iter()
-            .position(|step| step.path.as_deref().is_some_and(|p| p.starts_with(prefix)));
+        return steps.position(|step| step.path.as_deref().is_some_and(|p| p.starts_with(prefix)));
     }
     if let Some(code) = selector.strip_prefix("code:") {
-        return steps
-            .iter()
-            .position(|step| step.codes.iter().any(|c| c == code));
+        return steps.position(|step| step.codes.iter().any(|c| c == code));
     }
     if let Some(index) = selector
         .strip_prefix("node:")
         .and_then(|n| n.parse::<usize>().ok())
     {
-        return (index < steps.len()).then_some(index);
+        return steps.nth(index).map(|_| index);
     }
     // `budget:nodes:<n>` first: `budget:` is a prefix of it.
     if let Some(n) = selector
         .strip_prefix("budget:nodes:")
         .and_then(|n| n.parse::<usize>().ok())
     {
-        return (n > 0 && n <= steps.len()).then(|| n - 1);
+        if n == 0 {
+            return None;
+        }
+        return steps.nth(n - 1).map(|_| n - 1);
     }
     if let Some(percent) = selector.strip_prefix("budget:") {
         let percent = percent.parse::<u64>().ok()?;
@@ -71,11 +81,471 @@ pub fn breakpoint_index_with_budget(
         }
         let limit = max_nodes.saturating_mul(percent) / 100;
         return steps
-            .iter()
             .enumerate()
             .position(|(index, _)| (index as u64) + 1 >= limit);
     }
     None
+}
+
+/// The trace-size bound (L-P51 DEBUG.006). This is a safety invariant,
+/// not a command flag: a caller raises it by selecting a budget profile
+/// (`TraceLimit::interactive`/`trusted`), never by overriding the limit
+/// on the trace command. Past the bound the trace command refuses and
+/// emits nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceLimit {
+    pub max_trace_bytes: u64,
+}
+
+impl Default for TraceLimit {
+    /// Strict profile: ample headroom over the 10k-node performance
+    /// target (a rendered step is roughly tens to a few hundred bytes).
+    fn default() -> Self {
+        Self {
+            max_trace_bytes: 64_000_000,
+        }
+    }
+}
+
+impl TraceLimit {
+    pub fn strict() -> Self {
+        Self::default()
+    }
+
+    pub fn interactive() -> Self {
+        Self {
+            max_trace_bytes: 256_000_000,
+        }
+    }
+
+    pub fn trusted() -> Self {
+        Self {
+            max_trace_bytes: 1_000_000_000,
+        }
+    }
+
+    /// Explicit unlimited sentinel for embedders that own the process
+    /// (the CLI never exposes it as a flag).
+    pub fn unlimited() -> Self {
+        Self {
+            max_trace_bytes: crate::eval::UNLIMITED,
+        }
+    }
+}
+
+/// A trace recording refused to produce a record. The budget variant is
+/// the fail-closed `max_trace_bytes` trip (**X007**); no partial trace is
+/// ever returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceError {
+    Budget {
+        limit: u64,
+    },
+    MissingSourceHash,
+    /// The graph cannot assign a unique L-P30 identity to every recorded
+    /// node. A trace is refused rather than keyed by an arena index.
+    AmbiguousIdentity,
+    /// A canonical recording pass failed to evaluate.
+    Evaluation(String),
+    /// The two canonical passes disagreed; a trace must be reproducible
+    /// before it is emitted.
+    Unstable,
+    Serialize(String),
+}
+
+impl TraceError {
+    /// Stable diagnostic code when one applies. A trace-size trip is a
+    /// budget diagnostic in the X0xx family.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            TraceError::Budget { .. } => Some("X007"),
+            TraceError::MissingSourceHash
+            | TraceError::AmbiguousIdentity
+            | TraceError::Evaluation(_)
+            | TraceError::Unstable
+            | TraceError::Serialize(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TraceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TraceError::Budget { limit } => write!(
+                f,
+                "X007: trace size budget (limit {limit}); the trace was not emitted"
+            ),
+            TraceError::MissingSourceHash => {
+                write!(
+                    f,
+                    "the module carries no source SHA-256; a trace cannot be bound"
+                )
+            }
+            TraceError::AmbiguousIdentity => write!(
+                f,
+                "the document's nodes cannot be assigned unique L-P30 identities; \
+                 a trace cannot be indexed"
+            ),
+            TraceError::Evaluation(message) => {
+                write!(f, "cannot record a trace: {message}")
+            }
+            TraceError::Unstable => write!(
+                f,
+                "two canonical trace passes disagreed; the trace was not emitted"
+            ),
+            TraceError::Serialize(message) => write!(f, "cannot serialise the trace: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for TraceError {}
+
+/// The resolved evaluation limits recorded with a trace, so a session
+/// can be reproduced under the same profile. Field names match the
+/// budget surface (`Budget`), never host values.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraceBudget {
+    pub max_nodes: u64,
+    pub max_depth: u64,
+    pub max_array_len: u64,
+    pub max_keys: u64,
+    pub max_wall_ms: u64,
+    pub max_value_size: u64,
+    pub max_total_value_size: u64,
+}
+
+impl From<&crate::Budget> for TraceBudget {
+    fn from(budget: &crate::Budget) -> Self {
+        Self {
+            max_nodes: budget.max_nodes,
+            max_depth: budget.max_depth,
+            max_array_len: budget.max_array_len,
+            max_keys: budget.max_keys,
+            max_wall_ms: budget.max_wall_ms,
+            max_value_size: budget.max_value_size,
+            max_total_value_size: budget.max_total_value_size,
+        }
+    }
+}
+
+/// One recorded step: the shipped, already-redacted `StepEvent` plus the
+/// L-P30 node identity computed at record time (L-P51 §3.3). Anonymous
+/// nodes get their rooted structural path. A document whose nodes cannot
+/// be assigned unique identities is refused; an entry is never keyed by
+/// an arena index.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TraceStep {
+    #[serde(flatten)]
+    pub step: StepEvent,
+    pub identity: String,
+}
+
+/// A recorded evaluation (L-P51 §3): the identity inputs plus the full
+/// ordered walk. The trace holds only redacted steps and environment
+/// *names*; it is immutable once recorded.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Trace {
+    pub trace_version: u32,
+    pub source_sha256: String,
+    pub env: Vec<String>,
+    pub profile: Option<String>,
+    pub mode: String,
+    pub budget: TraceBudget,
+    pub steps: Vec<TraceStep>,
+}
+
+/// Trace record version. Bumped only when the recorded shape changes.
+pub const TRACE_VERSION: u32 = 1;
+
+impl Trace {
+    /// Content address of the canonical redacted trace: the same
+    /// sorted-key canonical JSON writer the shipped hashes use. Two
+    /// identical runs produce the same address.
+    pub fn hash(&self) -> Result<String, TraceError> {
+        let payload =
+            serde_json::to_value(self).map_err(|e| TraceError::Serialize(e.to_string()))?;
+        Ok(crate::provenance::content_hash_json(&payload))
+    }
+
+    /// The world at a cursor (L-P51 §4.1): the nodes resolved up to and
+    /// including that step, in topological order. Pure read; nothing is
+    /// re-evaluated and nothing is rewritten.
+    pub fn world(&self, cursor: usize) -> &[TraceStep] {
+        if self.steps.is_empty() {
+            return &[];
+        }
+        &self.steps[..=cursor.min(self.steps.len() - 1)]
+    }
+
+    /// True when any recorded step carries redacted material. The
+    /// envelope's `tainted` claim must agree with this value.
+    pub fn tainted(&self) -> bool {
+        self.steps.iter().any(|entry| entry.step.tainted)
+    }
+
+    /// Compact serialised size of the step array: the quantity
+    /// `max_trace_bytes` bounds.
+    pub fn steps_bytes(&self) -> Result<u64, TraceError> {
+        serde_json::to_vec(&self.steps)
+            .map(|bytes| bytes.len() as u64)
+            .map_err(|error| TraceError::Serialize(error.to_string()))
+    }
+
+    /// Enforce the trace-size invariant on a loaded record. A producer
+    /// may hand a receiver a trace recorded under a larger profile; the
+    /// receiver's bound still applies.
+    pub fn check_limit(&self, limit: TraceLimit) -> Result<(), TraceError> {
+        if crate::Budget::is_unlimited(limit.max_trace_bytes) {
+            return Ok(());
+        }
+        let bytes = self.steps_bytes()?;
+        if bytes > limit.max_trace_bytes {
+            return Err(TraceError::Budget {
+                limit: limit.max_trace_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The trace's source address: the parser's raw digest in the shipped
+/// `sha256:` spelling. A module without one cannot be bound.
+fn trace_source_address(module: &Module) -> Result<String, TraceError> {
+    let source_hex = module.source_sha256.as_str();
+    if source_hex.len() != 64
+        || !source_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(TraceError::MissingSourceHash);
+    }
+    Ok(format!("sha256:{source_hex}"))
+}
+
+/// Record a trace from an already-completed full walk (L-P51 §3, §6).
+/// This function never evaluates and never renders a value: it wraps the
+/// steps it is given, computes the node identity per entry, and charges
+/// the serialised step array against `limit`.
+pub fn record_trace(
+    module: &Module,
+    budget: &crate::Budget,
+    profile: Option<&str>,
+    steps: &[StepEvent],
+    limit: TraceLimit,
+) -> Result<Trace, TraceError> {
+    // Fail before doing any serialisation work on an unusable module.
+    let source_sha256 = trace_source_address(module)?;
+    let identities = crate::eval::memo_identities(module).ok_or(TraceError::AmbiguousIdentity)?;
+    let mut recorded = Vec::with_capacity(steps.len());
+    // Exact serialised array length: brackets plus each entry plus the
+    // separating commas. Charging the encoded entry keeps the bound a
+    // function of the bytes a reader would receive.
+    let mut charged: u64 = 2;
+    for (index, step) in steps.iter().enumerate() {
+        let identity = identities
+            .get(&crate::ir::NodeId(step.node))
+            .cloned()
+            .or_else(|| step.path.clone())
+            .ok_or(TraceError::AmbiguousIdentity)?;
+        let entry = TraceStep {
+            step: step.clone(),
+            identity,
+        };
+        let encoded =
+            serde_json::to_vec(&entry).map_err(|error| TraceError::Serialize(error.to_string()))?;
+        charged = charged.saturating_add(encoded.len() as u64);
+        if index > 0 {
+            charged = charged.saturating_add(1);
+        }
+        if !crate::Budget::is_unlimited(limit.max_trace_bytes) && charged > limit.max_trace_bytes {
+            return Err(TraceError::Budget {
+                limit: limit.max_trace_bytes,
+            });
+        }
+        recorded.push(entry);
+    }
+    let mut env: Vec<String> = module
+        .arena
+        .iter()
+        .filter_map(|node| match node {
+            crate::ir::Node::Env { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    env.sort();
+    env.dedup();
+    Ok(Trace {
+        trace_version: TRACE_VERSION,
+        source_sha256,
+        env,
+        profile: profile.map(str::to_string),
+        mode: match module.mode {
+            crate::ir::Mode::Config => "config",
+            crate::ir::Mode::Data => "data",
+        }
+        .to_string(),
+        budget: TraceBudget::from(&budget.resolve()),
+        steps: recorded,
+    })
+}
+
+/// Record a trace from the canonical pass pair (L-P51 §3.4). This
+/// mirrors `replay`: two materialised step passes, a digest comparison,
+/// and only then the record. The engine must already be configured for
+/// the run (profile, limits, materialised payloads, taint probe); the
+/// query surfaces never call this.
+pub fn record_trace_canonical(
+    module: &Module,
+    engine: &Engine,
+    profile: Option<&str>,
+    limit: TraceLimit,
+) -> Result<Trace, TraceError> {
+    // Exactly replay's rule (LANG-C-008): a canonical pass never runs
+    // under a caller's tighter clock or an unbounded one; it runs under
+    // the finite canonical wall budget, and the trace records those
+    // effective limits.
+    let mut canonical = engine.clone();
+    canonical.budget = crate::eval::canonical_budget(&engine.budget);
+    let (_, _, first, _) = canonical
+        .evaluate_with_steps_and_seeds(module)
+        .map_err(|error| TraceError::Evaluation(error.to_string()))?;
+    let first_digest = steps_digest(&first);
+    drop(first);
+    let (_, _, second, _) = canonical
+        .evaluate_with_steps_and_seeds(module)
+        .map_err(|error| TraceError::Evaluation(error.to_string()))?;
+    if first_digest != steps_digest(&second) {
+        return Err(TraceError::Unstable);
+    }
+    record_trace(module, &canonical.budget, profile, &second, limit)
+}
+
+/// Index of the step a trace selector names, through the shipped
+/// breakpoint matcher. `taint:<path>` is the path-scoped taint query
+/// (L-P51 §5.1); every other selector is the shipped vocabulary.
+pub fn trace_selector_index(trace: &Trace, selector: &str, max_nodes: u64) -> Option<usize> {
+    if let Some(prefix) = selector.strip_prefix("taint:") {
+        return trace.steps.iter().position(|entry| {
+            entry.step.tainted
+                && entry
+                    .step
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(prefix))
+        });
+    }
+    breakpoint_index_iter(
+        trace.steps.iter().map(|entry| &entry.step),
+        selector,
+        max_nodes,
+    )
+}
+
+/// Resolve the cursor for the fixed query set (L-P51 §5.1). Starting
+/// positions are the matched step when `--at` is given, the end of the
+/// walk for `--back`, and the start for `--forward`; `--at` composes
+/// with a relative move.
+pub fn trace_cursor(
+    trace: &Trace,
+    at: Option<&str>,
+    back: Option<usize>,
+    forward: Option<usize>,
+    max_nodes: u64,
+) -> Option<usize> {
+    if trace.steps.is_empty() {
+        return None;
+    }
+    if let Some(selector) = at {
+        let mut index = trace_selector_index(trace, selector, max_nodes)?;
+        if let Some(n) = back {
+            index = index.saturating_sub(n);
+        }
+        if let Some(n) = forward {
+            index = index.saturating_add(n).min(trace.steps.len() - 1);
+        }
+        return Some(index);
+    }
+    if let Some(n) = back {
+        return Some((trace.steps.len() - 1).saturating_sub(n));
+    }
+    if let Some(n) = forward {
+        return Some(n.min(trace.steps.len() - 1));
+    }
+    Some(trace.steps.len() - 1)
+}
+
+/// Load and verify a trace payload (L-P51 §3.2). The recomputed hash
+/// must equal the envelope's `result` and, when given, the `--expect`
+/// pin. A malformed or edited payload is refused; nothing is re-run.
+pub fn verify_trace_payload(
+    payload: &JsonValue,
+    expected: Option<&str>,
+) -> Result<(Trace, String), String> {
+    let trace: Trace = serde_json::from_value(payload.clone())
+        .map_err(|error| format!("trace payload is not a recorded trace: {error}"))?;
+    if trace.trace_version != TRACE_VERSION {
+        return Err(format!(
+            "trace version {} is not supported (want {TRACE_VERSION})",
+            trace.trace_version
+        ));
+    }
+    let source_hex = trace
+        .source_sha256
+        .strip_prefix("sha256:")
+        .ok_or_else(|| "trace source_sha256 is not a `sha256:` address".to_string())?;
+    if source_hex.len() != 64
+        || !source_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("trace source_sha256 is not 64 lowercase hex digits".to_string());
+    }
+    if trace.mode != "config" && trace.mode != "data" {
+        return Err(format!(
+            "trace mode `{}` is not `config` or `data`",
+            trace.mode
+        ));
+    }
+    for (name, value) in [
+        ("max_nodes", trace.budget.max_nodes),
+        ("max_depth", trace.budget.max_depth),
+        ("max_array_len", trace.budget.max_array_len),
+        ("max_keys", trace.budget.max_keys),
+        ("max_wall_ms", trace.budget.max_wall_ms),
+        ("max_value_size", trace.budget.max_value_size),
+        ("max_total_value_size", trace.budget.max_total_value_size),
+    ] {
+        if value == 0 {
+            return Err(format!(
+                "trace budget `{name}` is zero (want a resolved limit)"
+            ));
+        }
+    }
+    if trace.steps.is_empty() {
+        return Err("trace has no recorded steps".to_string());
+    }
+    // The address must cover the received payload exactly. Deserialising
+    // first would otherwise ignore unknown members, letting two different
+    // JSON documents share one address (a tamper-detection gap).
+    let normalised = serde_json::to_value(&trace)
+        .map_err(|error| format!("trace payload cannot be normalised: {error}"))?;
+    if crate::envelope::canonical_json(&normalised) != crate::envelope::canonical_json(payload) {
+        return Err(
+            "trace payload is not in canonical recorded form (unknown or normalised fields)"
+                .to_string(),
+        );
+    }
+    let hash = trace
+        .hash()
+        .map_err(|error| format!("cannot address the trace: {error}"))?;
+    if let Some(expected) = expected {
+        if expected != hash {
+            return Err(format!(
+                "trace hash {hash} does not match the expected pin {expected}"
+            ));
+        }
+    }
+    Ok((trace, hash))
 }
 
 /// Deterministic replay: compare the redacted content hash, the
@@ -1980,22 +2450,43 @@ fn byte_at(starts: &[usize], text: &str, line: u32, column: u32) -> Option<usize
     (seen == target).then_some(start + line_text.len())
 }
 
+/// One rendered step body (values redacted), shared by the slice and
+/// recorded-trace renderers so both surfaces print the same fields.
+fn render_step_body(step: &StepEvent) -> String {
+    format!(
+        "node{} {}: {} = {}{}{}",
+        step.node,
+        step.path.as_deref().unwrap_or("(internal)"),
+        step.kind,
+        serde_json::to_string(&step.value).unwrap_or_else(|_| "null".into()),
+        if step.codes.is_empty() {
+            String::new()
+        } else {
+            format!(" codes={:?}", step.codes)
+        },
+        if step.tainted { " tainted" } else { "" },
+    )
+}
+
 /// Human rendering of a step trace (values redacted).
 pub fn render_steps(steps: &[StepEvent]) -> String {
     let mut out = String::new();
     for (index, step) in steps.iter().enumerate() {
+        out.push_str(&format!("#{index} {}\n", render_step_body(step)));
+    }
+    out
+}
+
+/// Human rendering of a recorded trace: the same line as [`render_steps`]
+/// with the recorded node identity, so anonymous entries are addressable
+/// in text too.
+pub fn render_trace_steps(steps: &[TraceStep]) -> String {
+    let mut out = String::new();
+    for (index, entry) in steps.iter().enumerate() {
         out.push_str(&format!(
-            "#{index} node{} {}: {} = {}{}{}\n",
-            step.node,
-            step.path.as_deref().unwrap_or("(internal)"),
-            step.kind,
-            serde_json::to_string(&step.value).unwrap_or_else(|_| "null".into()),
-            if step.codes.is_empty() {
-                String::new()
-            } else {
-                format!(" codes={:?}", step.codes)
-            },
-            if step.tainted { " tainted" } else { "" },
+            "#{index} [{}] {}\n",
+            entry.identity,
+            render_step_body(&entry.step)
         ));
     }
     out

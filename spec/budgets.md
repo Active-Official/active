@@ -235,6 +235,31 @@ conditional post-patch result-depth walk (iterative, only when
 patches ran) closes the remaining gap. Profile merges replace
 key-wise and cannot deepen, so they need no re-check.
 
+## 2c. The trace-size bound (X007)
+
+`active debug --trace` (and a trace query, which records the same full
+walk in memory) produces evaluated data, so it is charged. The
+cumulative serialised `steps` array is bounded by `max_trace_bytes`:
+the recorder charges each entry as it is appended and refuses past the
+bound. This is a **debug-surface safety invariant**, not an eighth core
+`Budget` field and not a command flag. Its profile values are:
+
+| Profile | `max_trace_bytes` |
+|---|---|
+| strict (shipped default) | 64,000,000 |
+| interactive / agent | 256,000,000 |
+| trusted | 1,000,000,000 |
+
+A caller raises the bound by selecting a budget profile
+(`--budget-profile`), never by a `--max-trace-bytes` override; an
+untrusted document therefore cannot ask for an unbounded trace. Past
+the bound the command reports **X007** and emits no trace: no partial
+record, with or without a marker. A partial trace would break the
+whole-walk completeness rule (`spec/debug.md §7.1`) and a query over it
+would answer wrongly while looking complete. Explicit per-field
+`--max-*` limits do not change the trace bound; only a named profile
+does.
+
 ## 3. Why wall-clock is special
 
 Counts are deterministic: same input always trips (or clears) the

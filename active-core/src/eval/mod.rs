@@ -2669,7 +2669,7 @@ fn local_fingerprint_one(
 /// ancestor's identity; a profile body is rooted at `profile:<name>` and a
 /// patch at `patch:<source index>`. `None` when two nodes claim one
 /// identity, which makes the caller treat the document as fully affected.
-fn memo_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
+pub(crate) fn memo_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
     let keyed = module.value_paths();
     let mut identities: HashMap<NodeId, String> = HashMap::new();
     let mut claimed: HashMap<String, NodeId> = HashMap::new();
@@ -2887,7 +2887,7 @@ fn redact_walk_diagnostics(
 /// the diagnostic codes emitted while the node was evaluated. Values
 /// render through the canonical redactor, so secret material never
 /// enters a step.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StepEvent {
     pub node: u32,
     pub path: Option<String>,

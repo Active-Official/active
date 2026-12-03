@@ -8,6 +8,8 @@ Paths run today:
   reference  Rust reference via `cargo test -p active-core --test conformance`
   c_abi      C ABI surface via `cargo test -p active-ffi`
 registry   L-P31 registry protocol via `cargo test -p active-cli --test registry`
+  debug      L-P51 recorded traces via `cargo test -p active-core --test debug trace_`
+  debug-cli  L-P51 trace envelope + queries via `cargo test -p active-cli --test cli lp51_`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -94,6 +96,23 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         # tamper refusal, policy refusal).
         "registry",
         ["cargo", "test", "-p", "active-cli", "--test", "registry"],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
+        # L-P51: recorded traces are reference-implementation tooling.
+        # Tier-2: no other embedding implements a debugger, but the
+        # reference vectors (record, address, cursor, X007) still run.
+        "debug",
+        ["cargo", "test", "-p", "active-core", "--test", "debug", "trace_"],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
+        # L-P51: the real CLI envelope round trip, tamper refusal, and
+        # the no-flag bound.
+        "debug-cli",
+        ["cargo", "test", "-p", "active-cli", "--test", "cli", "lp51_"],
         ROOT,
         r"^test result: ok\.",
     ),

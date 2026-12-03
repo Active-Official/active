@@ -432,3 +432,14 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
               (Fuzz smoke path-filtered for this change)
     official  CI 46934991374 success   Conformance 46934991359 success
               CodSpeed 46934991394 success  Miri 46934991360 success
+
+  8696f2a2  (L-P51 review round 3; final head)
+    origin    CI 47182923105 success   Conformance 47182922932 success
+              CodSpeed 47182922864 success  Miri 47182922771 success
+              Fuzz smoke 47182922975 success
+    official  CI 47182932472 success   Conformance 47182932367 success
+              CodSpeed 47182932375 success  Miri 47182932200 success
+              Fuzz smoke 47182932265 success
+    Note: the first CI attempt at this head failed only because the macOS
+    arm64 hosted runner was not acquired (capacity); the failed jobs were
+    rerun once and passed. Every executed check was green on the first run.

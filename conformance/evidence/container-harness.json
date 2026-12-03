@@ -18,6 +18,18 @@
       "tally": "test result: ok.",
       "secret_clean": true
     },
+    "debug": {
+      "status": "pass",
+      "exit": 0,
+      "tally": "test result: ok.",
+      "secret_clean": true
+    },
+    "debug-cli": {
+      "status": "pass",
+      "exit": 0,
+      "tally": "test result: ok.",
+      "secret_clean": true
+    },
     "wasm": {
       "status": "pass",
       "exit": 0,

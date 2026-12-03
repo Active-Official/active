@@ -287,5 +287,7 @@
     }
   },
   "ok": true,
-  "partial_eval_cone_agreement": true
+  "partial_eval_cone_agreement": true,
+  "head": "8696f2a29650974c2919c618b483b8e2c06c90f9",
+  "ran_at": "2026-12-03T19:27:08+00:00"
 }

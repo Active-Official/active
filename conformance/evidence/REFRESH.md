@@ -186,3 +186,102 @@ unchanged at 29 paths:
 - gates.log: 4,400 tests, every exit 0 (`646B2A8DD6048D28...`).
 - binding proof: 11/11 (`F044F0A5A03FD8C4...`).
 - differential: 91/91 + 300/300.
+
+## Evidence refresh 2026-12-03 (L-P51 recorded traces)
+
+`17916903` (tree `4d0c77b2`) adds recorded, content-addressed debug
+traces (L-P51) and two conformance Tier-2 paths (`debug`,
+`debug-cli`), so the harness matrix is now 31 paths. The full battery
+was re-run at this head:
+
+- host harness: 31 paths, 14 pass / 17 toolchain-absent skips,
+  `ok: true`, no leak, parity empty; `debug` and `debug-cli` pass
+  (`harness.json` SHA-256 `0D21BC54CBA736B8...`).
+- container harness (image `active-all-toolchains:phase2`): 31/31
+  pass, 0 skipped, 0 failed, 91 cases / 12 pinned, parity empty, no
+  leak; `container-harness.json` `FF2A79EF1361F12B...`,
+  `container-harness.log` `D26C633F5D60D006...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,413 tests
+  (`542D766D8C9EE9F5...`).
+- binding proof: Python 11/11 (`4754FA616EFD62FE...`).
+- harness-tests: 25/25 test_run, 20/20 differential vectors, 15/15
+  self-check, 8/8 capability, 5/5 interchange short-circuit
+  (`24DBB69230E8A47B...`).
+- agent-kit evaluation: head `17916903`, `ok: true`
+  (`7D19DB3A52FE34BD...`).
+- differential: 91/91 corpus + 300/300 Monte Carlo, zero divergences
+  (inside the harness parity gate).
+
+Review record: Kimi 3.1 (NVIDIA) reported two real findings before its
+gateway failed - the deserialise-then-hash integrity gap and the
+arena-index identity fallback - both fixed and pinned by tests. Mistral
+Large 4 found the canonical-wall inconsistency in recording, also fixed
+and pinned. Repeated gateway 503/429/403 responses and power outages
+kept the final independent verdict from completing; CI on both remotes
+is the independent gate for this head.
+
+## Evidence refresh 2026-12-03 (L-P51 review fixes, 7315cd3)
+
+`7315cd3` (tree `2f83ca17`) is the review-fix follow-up to the
+recorded-trace feature: identities are redacted through the runtime
+secret profile, comprehensions are expanded before indexing, trace
+envelopes grant only `inspect`, artifact roots live in an `@`
+namespace, text rendering escapes control characters, source queries
+require `evaluate`, values deeper than 2048 are refused at record
+time, and the LSP benchmark uses the canonical wall bound (the official
+CodSpeed panic). The harness matrix is unchanged at 31 paths.
+
+- host harness: 14 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty; `debug` and `debug-cli` pass
+  (`harness.json` SHA-256 `0D21BC54CBA736B8...`).
+- container harness (image `active-all-toolchains:phase2`): 31/31
+  pass, 0 skipped, 0 failed, 91 cases / 12 pinned, parity empty, no
+  leak; `container-harness.json` `FF2A79EF1361F12B...`,
+  `container-harness.log` `4248355242050558...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,429 tests
+  (`C0C5BE53B80B3D8C...`).
+- binding proof: Python 11/11 (`631F6FA43186CC85...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`182F92F569E91E6E...`).
+- agent-kit evaluation: head `7315cd3`, `ok: true`
+  (`B55C45DD19B58CC1...`).
+
+Review record: Kimi 3.1 and Mistral Large 4 returned partial rounds
+before gateway failures/outages; the token-harbor DeepSeek model
+completed two rounds. Round 1 found seven issues (schema/include
+identities, deep reader, apply authority, v2 shape, docs, empty bound);
+round 2 found the identity redaction leak, over-grant, comprehension
+gap, artifact collisions, terminal injection, query authority, and
+depth asymmetry. All are fixed and pinned by the tests above. A third
+verification round is running; CI on both remotes is the independent
+gate for this head.
+
+## Evidence refresh 2026-12-03 (L-P51 review round 3, 8696f2a2)
+
+`8696f2a2` (tree `bd6182d5`) closes the third review round: identity
+redaction is segment-by-segment (short secret keys), detached roots
+carry a value-free type label, the trace budget is charged as entries
+are appended, `--trace` requires the `inspect` grant it advertises,
+the depth cap uses evaluator depth (JSON depth 2049 is legal), text
+rendering escapes bidi/format controls, the envelope has a closed
+top-level shape, and comprehension expansion uses the canonical
+deadline. The harness matrix is unchanged at 31 paths.
+
+- host harness: 14 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty; `debug` and `debug-cli` pass
+  (`harness.json` SHA-256 `0D21BC54CBA736B8...`).
+- container harness (image `active-all-toolchains:phase2`): 31/31
+  pass, 0 skipped, 0 failed, 91 cases / 12 pinned, parity empty, no
+  leak; `container-harness.json` `FF2A79EF1361F12B...`,
+  `container-harness.log` `4FCCAF1CC2564884...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,431 tests
+  (`3D2E4322646C71ED...`).
+- binding proof: Python 11/11 (`17EF31BDEA4E7498...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`5D98D2DA39A3A27E...`).
+- agent-kit evaluation: head `8696f2a2`, `ok: true`
+  (`FE8788E429CB2C65...`).
+
+CI on this head is the independent gate. The previous head's CI failure
+was infrastructure only (the macOS rustfmt job was never acquired by a
+hosted runner and was cancelled; every executed gate passed).

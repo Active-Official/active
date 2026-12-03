@@ -10,6 +10,8 @@ Paths run today:
 registry   L-P31 registry protocol via `cargo test -p active-cli --test registry`
   debug      L-P51 recorded traces via `cargo test -p active-core --test debug trace_`
   debug-cli  L-P51 trace envelope + queries via `cargo test -p active-cli --test cli lp51_`
+  effects    L-P45 effect map + losers via `cargo test -p active-core --lib effects::`
+  effects-cli L-P45 inspect/why/receipt surfaces via `cargo test -p active-cli --test cli effects_`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -113,6 +115,22 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         # the no-flag bound.
         "debug-cli",
         ["cargo", "test", "-p", "active-cli", "--test", "cli", "lp51_"],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
+        # L-P45: the effect set, winner/loser rules, truncation, and the
+        # no-drop boundary. Tier-2: reference-implementation tooling.
+        "effects",
+        ["cargo", "test", "-p", "active-core", "--lib", "effects::"],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
+        # L-P45: the inspect effects object, why winners/losers, and the
+        # v2 receipt union.
+        "effects-cli",
+        ["cargo", "test", "-p", "active-cli", "--test", "cli", "effects_"],
         ROOT,
         r"^test result: ok\.",
     ),

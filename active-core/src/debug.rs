@@ -377,7 +377,9 @@ fn redact_identity(material: &crate::secret::SecretProfile, identity: &str) -> S
         }
     }
     out.push_str(&material.redact_path(&segment));
-    out
+    // A secret can span a separator (`a.b`, `s/#0`); the whole-string
+    // pass catches it after the exact segment pass.
+    material.redact_text(&out).unwrap_or(out)
 }
 
 /// Nesting depth of a JSON value, iteratively (no recursion limit).
@@ -440,7 +442,11 @@ pub fn record_trace_with_material(
     let identities = crate::eval::trace_identities(module).ok_or(TraceError::AmbiguousIdentity)?;
     // Build identities first (cheap strings, no step clones), redacted
     // segment by segment so a short secret key is still matched exactly.
-    let mut identities_out: Vec<String> = Vec::with_capacity(steps.len());
+    // Bound the eager reservation: an over-bound trace must not reserve
+    // capacity for every step before the first charge (a 10M-node walk
+    // would otherwise allocate gigabytes). The vectors grow as needed.
+    let reserve = steps.len().min(1024);
+    let mut identities_out: Vec<String> = Vec::with_capacity(reserve);
     for step in steps {
         let depth = json_depth(&step.value).saturating_sub(1);
         if depth > MAX_TRACE_VALUE_DEPTH {
@@ -472,7 +478,7 @@ pub fn record_trace_with_material(
     // Charge as each entry is appended: the bound is a safety limit, so
     // an over-bound trace must not build every cloned step first. Exact
     // serialised array length: brackets plus each entry plus commas.
-    let mut recorded = Vec::with_capacity(steps.len());
+    let mut recorded = Vec::with_capacity(reserve);
     let mut charged: u64 = 2;
     if !crate::Budget::is_unlimited(limit.max_trace_bytes) && charged > limit.max_trace_bytes {
         return Err(TraceError::Budget {
@@ -2612,12 +2618,17 @@ fn escape_control(text: &str) -> String {
         let unsafe_display = ch.is_control()
             || matches!(
                 ch,
-                '\u{061C}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
                     | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2028}'..='\u{202E}'
                     | '\u{2060}'..='\u{2064}'
                     | '\u{2066}'..='\u{206F}'
                     | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{E0001}'
+                    | '\u{E0020}'..='\u{E007F}'
             );
         if unsafe_display {
             out.push_str(&format!("\\u{{{:x}}}", ch as u32));
@@ -2636,7 +2647,7 @@ fn render_step_body(step: &StepEvent) -> String {
         step.node,
         escape_control(step.path.as_deref().unwrap_or("(internal)")),
         escape_control(&step.kind),
-        serde_json::to_string(&step.value).unwrap_or_else(|_| "null".into()),
+        escape_control(&serde_json::to_string(&step.value).unwrap_or_else(|_| "null".into())),
         if step.codes.is_empty() {
             String::new()
         } else {

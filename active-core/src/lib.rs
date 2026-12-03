@@ -12,6 +12,7 @@ pub mod debug;
 pub mod desugar;
 pub mod diag;
 pub mod diff;
+pub mod effects;
 pub mod envelope;
 pub mod eval;
 pub mod fmt;

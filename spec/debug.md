@@ -259,9 +259,10 @@ are rooted in an `@` namespace no value path can occupy:
 `@schema`/`@schema:<name>`, a content-pinned `@include:<sha256>` when
 the root carries an include stamp, or a value-free `@detached/<label>`;
 duplicate roots get a deterministic ordinal. Every identity is redacted
-through the evaluator's runtime secret profile segment by segment, so a
-key equal to a secret value is matched exactly even when the secret is
-shorter than the substring floor. Detached labels keep only the schema
+through the evaluator's runtime secret profile as a whole and segment
+by segment, so a key equal to a secret value is matched exactly even
+when the secret is shorter than the substring floor, and a secret that
+spans a separator (`a.b`, `s/#0`) is still caught. Detached labels keep only the schema
 type kind, never a constraint argument or literal, and a redaction
 collision gets a deterministic ordinal. An identity never embeds a
 schema default, a literal value, or an arena index. `env` holds environment
@@ -349,9 +350,11 @@ requires selecting a budget profile, never a `--max-trace-bytes`
 override. A loaded trace is checked against the receiver's profile
 bound too; over it the receiver refuses with X007 and reports that the
 trace **exceeds this receiver's bound** (the producer did emit it). A
-receiver caps the envelope file it will read at four times the bound
-plus 2 MiB (pretty-printed JSON and the receipt add bounded overhead);
-a larger file is refused before it is read. A recorded value whose
+writer serialises the trace envelope **compactly**: pretty indentation
+grows with value nesting and could make a legal trace exceed the
+receiver's cap. A receiver caps the file it will read at four times the
+bound plus 2 MiB (the compact envelope and receipt add bounded
+overhead); a larger file is refused before it is read. A recorded value whose
 evaluator depth passes 2048 (the trusted profile's `max_depth`) is
 refused at record time; the JSON depth is that plus one, and the
 reader accepts up to 3072 levels for the envelope and step wrappers, so

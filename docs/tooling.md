@@ -62,6 +62,19 @@ Containers keep their shape; only material leaves are replaced, and
 known secret substrings are redacted anywhere they appear. Schema:
 `docs/schemas/inspect-value.json`.
 
+Every path report also carries an `effects` object (L-P45,
+`spec/effects.md`): the closed set `reads-env`, `contains-secret`,
+`came-from-include`, `came-from-profile`, with bounded labels (env
+names, include labels, profile names) and never a value. A covered path
+with no effects has an empty `set`; a path the recorder did not cover
+reports the string `"unknown"`, never an empty claim. If the record says
+`contains-secret`, the report's value must already be redacted; a raw
+material value refused at that boundary is **E053**.
+`active why` carries the same effects for the winner plus a `losers`
+array: a profile/base loser shows its resolved effects, an include
+loser shows `"unknown"` with its label/file/line, and the merged value
+is never tainted by a loser.
+
 ## Debugger
 
 ```sh

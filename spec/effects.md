@@ -1,0 +1,158 @@
+# Effects (L-P45): env, secrets, include, and profile provenance
+
+Status: normative for every effect-carrying surface. This spec defines
+the closed effect set, its propagation, the no-drop invariant, and the
+contracts of the surfaces that carry effects. `spec/budgets.md` bounds
+the map; `spec/tool-result-envelope.md` carries the receipt field;
+`spec/debug.md` is unrelated.
+
+## 1. The closed set
+
+An effect is provenance, not bytes. Exactly four effects exist; a fifth
+is a design change, not an implementation detail.
+
+| Effect | Meaning | Detail carried |
+|---|---|---|
+| `reads-env` | The value was read from the environment, or derived from a value that was | the environment variable name, a label |
+| `contains-secret` | The value is a secret, derived from a secret, or a profile-selected plain path that redaction turns into a marker | none; the path names the location, never the value |
+| `came-from-include` | The value was introduced by an include | the include label |
+| `came-from-profile` | The value was introduced by a profile overlay | the profile name |
+
+The set is a fixed four-bit mask (`EffectSet`). The identifying details
+are bounded labels (the same `MergeSource` labels L-P21 uses). A value,
+a secret, or an env value never appears in a detail.
+
+## 2. Propagation
+
+### 2.1 Derivation is union
+
+A value derived from other values carries the union of its inputs'
+effects: interpolation, arithmetic, function application, table and
+array construction, and every other read of an input. A value derived
+from an env-reading value carries `reads-env`; a value derived from a
+secret carries `contains-secret`. Details union and deduplicate.
+
+### 2.2 Merges: the winner decides, the losers are retained
+
+For a merged value, L-P21's rule is the only rule:
+
+- The value's effects are the **winner's** effects, through the
+  deepest-relevant-record rule (exact proof only; the deepest record
+  decides alone; a table record never proves a dotted child; an
+  array-container record covers its elements). The winner's source
+  gives `came-from-include`/`came-from-profile`; the winner value's
+  own closure gives `reads-env`/`contains-secret`.
+- The **losers' effects are retained for `why`** and never taint the
+  winner. A profile or base loser is resolved post-hoc from the module
+  graph and shows its effects; an include loser is `"unknown"` with its
+  source attribution (label, file, line) because the included module's
+  graph is not retained.
+- **Agreement** shares the set (`agreed` records it).
+- **Truncation** reports `"unknown"` for the affected paths, never an
+  empty or partial claim.
+- **Patches** drop the old record; the patched value's own closure is
+  the record, and a stale merge loser at a patched path is `"unknown"`.
+
+### 2.3 The secret rule
+
+A profile-selected plain path that redaction turns into a marker
+carries `contains-secret`; the redaction is the proof. A copy of a
+runtime secret embedded in a plain string carries `contains-secret`
+(the same sweep `redact_value` performs). A `Secret` value carries it
+by construction. A content-addressed value whose payload or media type
+is material carries it.
+
+### 2.4 Reentrancy
+
+Recorder frames isolate reentrancy exactly as L-P21's recorder does. A
+host evaluation callback that evaluates another document cannot
+contaminate this document's effects.
+
+## 3. The no-drop invariant and the membrane
+
+A value carrying `contains-secret` crosses a **serialisation or
+materialisation boundary** only as a redacted value. The effect record
+makes the check possible without a profile at hand: the boundary checks
+the record.
+
+- **Precedence:** on a disagreement between the effect record and the
+  membrane state, the effect wins and the operation **refuses**
+  (fail closed). The operation never proceeds on one side's say-so.
+- **L-P36 stays the membrane:** no generic serializer accepts an
+  unredacted evaluated tree; no materialised payload exporter accepts
+  one; a redacted tree is byte-identical through `Serialize` and
+  `value_to_json`. L-P45 adds the record-based check; it does not create
+  a second door.
+- **No silent drop:** a surface that carries effects states so; a path
+  the recorder did not cover is `"unknown"`, never an empty claim. A
+  serialiser asked for effects it cannot represent refuses.
+
+## 4. Surfaces
+
+### 4.1 `inspect --path`
+
+The inspect report carries an `effects` object:
+
+```json
+{
+  "effects": {
+    "set": ["reads-env", "contains-secret"],
+    "reads-env": ["PORT"],
+    "contains-secret": [],
+    "came-from-include": [],
+    "came-from-profile": []
+  }
+}
+```
+
+A covered path with no effects carries an empty `set` (a positive
+claim). A path the recorder did not cover carries the string
+`"unknown"`. The report's `value` is redacted; if the record says
+`contains-secret` and the value is not redacted, the command refuses
+with **E053** and exits nonzero.
+
+### 4.2 `why`
+
+`why` carries the winner's `effects` and a `losers` array. Each loser
+object is the L-P21 source (`kind`, `file`, `line`, `label`) plus its
+`effects`: an object for a profile/base loser, the string `"unknown"`
+for an include loser (or any unresolvable loser). The merged value is
+never tainted by a loser.
+
+### 4.3 The receipt
+
+The L-T06 v2 receipt carries the result's effect set under `effects`
+(`spec/tool-result-envelope.md` §1.1c). A missing recorder is the
+string `"unknown"`, never an empty claim.
+
+### 4.4 The hashed canonical form
+
+The content hash excludes effects by design: the address is the same
+for the same canonical bytes regardless of profile or include, so
+provenance cannot move the address. A consumer that checks only the
+hash gets identity, not provenance; the receipt must travel with it.
+This exclusion is a contract, not an omission.
+
+## 5. Budget
+
+The effect map reuses L-P21's `MergeProvenance` cap. It is a fixed
+four-bit mask plus bounded labels per path; no new unbounded structure
+is introduced. At the cap the map reports truncation, and truncation
+means `"unknown"` for every uncovered path, never a partial set
+presented as complete.
+
+## 6. Diagnostic
+
+**E053** is the effect-boundary refusal: a value carrying
+`contains-secret` was about to cross a boundary unredacted, or a
+required effect record was unknown at a boundary that cannot represent
+it. Messages name the path and the rule, never a value. `--resilient`
+never relaxes an effect refusal. The code is allocated at
+implementation and never reused.
+
+## 7. Out of scope
+
+No `Value` type change, no evaluation-time effect channel, no merge
+semantics change, no new wire format, no sandbox change, no change to
+the hashed canonical form's bytes. The sandbox (L-P28) consumes this
+record; it is not part of this spec's implementation.

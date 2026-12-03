@@ -10,6 +10,22 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P45: env/secret/include/profile effects
+
+Evaluation now records a closed four-effect set per value path -
+`reads-env`, `contains-secret`, `came-from-include`,
+`came-from-profile` - as a companion `EffectMap` beside the layer and
+merge provenance maps; the `Value` type and the hashed canonical form
+are unchanged. Derivation unions effects; a merged value carries the
+winner's effects, with profile/base losers resolved post-hoc and
+include losers retained as `"unknown"` with their source attribution
+for `why`. Truncation and unresolvable winners are `"unknown"`, never
+empty. `inspect --path` gains an `effects` object and the v2 receipt
+carries the result's effect set; the inspect boundary refuses an
+unredacted `contains-secret` value with **E053**. Normative:
+`spec/effects.md`; docs: `docs/tooling.md` Inspector,
+`docs/diagnostics.md` E053. No workspace version bump.
+
 ### L-P51: recorded, content-addressed debug traces
 
 `active debug --trace <file>` records a full evaluation walk into an
@@ -30,7 +46,9 @@ emits no trace. The bound is a safety invariant resolved from the
 budget profile and has no command flag. Schema, bare-include, and
 comprehension-generated artifacts are indexed by redacted, value-free
 structural roots in an `@` namespace; identities are redacted through
-the runtime secret profile. The reader accepts values up to the trusted
+the runtime secret profile as a whole and segment by segment, and trace
+envelopes are written compactly so a deep legal trace always fits its
+receiver. The reader accepts values up to the trusted
 depth (a deeper value is refused at record time), and `--trace` needs
 `evaluate`, `inspect`, and `apply` while a trace envelope grants its
 receiver only `inspect`.

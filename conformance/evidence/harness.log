@@ -30,6 +30,19 @@
       "tally": "test result: ok.",
       "secret_clean": true
     },
+    "effects": {
+      "status": "fail",
+      "exit": 101,
+      "tally": null,
+      "secret_clean": true,
+      "output_tail": "\nrunning 9 tests\ntest effects::tests::a_truncated_provenance_map_makes_effects_unknown ... ok\ntest effects::tests::a_secret_value_is_refused_at_a_raw_boundary_and_passes_redacted ... ok\ntest effects::tests::an_env_read_carries_reads_env_and_its_name ... ok\ntest effects::tests::a_secret_derivation_carries_contains_secret ... ok\ntest effects::tests::an_absent_recorder_is_unknown_and_a_complete_one_is_empty ... ok\ntest effects::tests::a_plain_copy_of_a_secret_literal_carries_contains_secret ... ok\ntest effects::tests::a_losing_base_secret_is_visible ... ok\ntest effects::tests::a_losing_env_does_not_taint_the_winner ... FAILED\ntest effects::tests::a_profile_winner_carries_came_from_profile ... ok\n\nfailures:\n\n---- effects::tests::a_losing_env_does_not_taint_the_winner stdout ----\n\nthread 'effects::tests::a_losing_env_does_not_taint_the_winner' (11356) panicked at active-core\\src\\effects.rs:765:17:\nthe env-reading loser must not taint the plain winner\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    effects::tests::a_losing_env_does_not_taint_the_winner\n\ntest result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 185 filtered out; finished in 0.01s\n\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s\n     Running unittests src\\lib.rs (target\\debug\\build\\active-core/77b105d9d43a58e1\\out\\active_core-77b105d9d43a58e1.exe)\nerror: test failed, to rerun pass `-p active-core --lib`\n"
+    },
+    "effects-cli": {
+      "status": "pass",
+      "exit": 0,
+      "tally": "test result: ok.",
+      "secret_clean": true
+    },
     "wasm": {
       "status": "pass",
       "exit": 0,
@@ -188,6 +201,8 @@
     }
   },
   "secret_leak": false,
-  "ok": true,
-  "parity": []
+  "ok": false,
+  "parity": [
+    "path effects not passing: fail"
+  ]
 }

@@ -2740,16 +2740,6 @@ fn memo_identities_with_roots(
     Some(identities)
 }
 
-/// Identities for a recorded trace (L-P51). This extends the L-P30 walk
-/// with roots the incremental store does not need: schema roots, and the
-/// roots of every uncovered component such as a bare/private include.
-/// Those roots get a stable structural identity in an `@` namespace that
-/// no value path can occupy - `@schema`/`@schema:<name>`, a
-/// content-pinned `@include:<sha256>`, or a value-free
-/// `@detached/<label>`. Value children are walked as usual; artifact
-/// internals that are not value children remain their own roots. An
-/// arena index is never used. `None` still means two different nodes
-/// claim one identity.
 /// A value-free label for an artifact root. `schema_node_label` keeps
 /// constraint arguments (`String(min_len = 7)`), which can embed a
 /// default/pattern literal; a trace identity may not. Only the type
@@ -2768,6 +2758,16 @@ fn value_free_label(module: &Module, id: NodeId) -> String {
     }
 }
 
+/// Identities for a recorded trace (L-P51). This extends the L-P30 walk
+/// with roots the incremental store does not need: schema roots, and the
+/// roots of every uncovered component such as a bare/private include.
+/// Those roots get a stable structural identity in an `@` namespace that
+/// no value path can occupy - `@schema`/`@schema:<name>`, a
+/// content-pinned `@include:<sha256>`, or a value-free
+/// `@detached/<label>`. Value children are walked as usual; artifact
+/// internals that are not value children remain their own roots. An
+/// arena index is never used. `None` still means two different nodes
+/// claim one identity.
 pub(crate) fn trace_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
     let base = memo_identities_with_roots(module, &[])?;
     // A child of an uncovered node is reached by that parent's walk, so

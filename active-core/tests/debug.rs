@@ -1821,6 +1821,46 @@ fn trace_identities_redact_a_runtime_secret_used_as_a_key() {
 }
 
 #[test]
+fn trace_identity_redacts_a_secret_spanning_a_separator() {
+    let (_, trace) = record("a = { b = 1 }\ns = secret(\"a.b\")\n");
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.contains("a.b")),
+        "identity leaked a separator-spanning secret: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_identity_redacts_a_runtime_secret_spanning_a_slot() {
+    use std::collections::HashMap;
+    let mut env = HashMap::new();
+    env.insert("P".to_string(), "s/#0".to_string());
+    let module = parse("s = [secret(env.P)]\n", "trace-spanning").expect("parse");
+    let engine = Engine::hermetic().with_env(env);
+    let trace = debug::record_trace_canonical(&module, &engine, None, debug::TraceLimit::default())
+        .expect("record");
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.contains("s/#0")),
+        "identity leaked a runtime secret spanning a slot: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn trace_identity_redacts_a_short_secret_key() {
     // Substring redaction has a four-byte floor; a whole key segment
     // equal to a two-byte secret is still matched exactly.
@@ -1888,7 +1928,7 @@ fn trace_refuses_a_value_deeper_than_the_reader_cap() {
             let engine = Engine::new();
             let (_, _, mut steps) = engine.evaluate_with_steps(&module).expect("steps");
             let mut value = serde_json::json!(1);
-            for _ in 0..(debug::MAX_TRACE_VALUE_DEPTH + 2) {
+            for _ in 0..(debug::MAX_TRACE_VALUE_DEPTH + 1) {
                 value = serde_json::json!([value]);
             }
             steps[0].value = value;
@@ -1932,9 +1972,9 @@ fn trace_refuses_a_value_deeper_than_the_reader_cap() {
 fn text_rendering_escapes_control_characters() {
     let step = active_core::eval::StepEvent {
         node: 0,
-        path: Some("port\u{1b}[2J\n#0 [forged]\u{202e}".to_string()),
+        path: Some("port\u{1b}[2J\n#0 [forged]\u{202e}\u{2028}".to_string()),
         kind: "string\u{7}".to_string(),
-        value: serde_json::json!("x"),
+        value: serde_json::json!("a\u{202e}b"),
         tainted: false,
         codes: Vec::new(),
     };
@@ -1942,6 +1982,7 @@ fn text_rendering_escapes_control_characters() {
     assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
     assert!(!rendered.contains('\u{7}'), "{rendered:?}");
     assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+    assert!(!rendered.contains('\u{2028}'), "{rendered:?}");
     assert!(!rendered.lines().any(|line| line.starts_with("#0 [forged]")));
     let trace_step = debug::TraceStep {
         step,

@@ -205,6 +205,8 @@ class RegistryTest(unittest.TestCase):
             "registry",
             "debug",
             "debug-cli",
+            "effects",
+            "effects-cli",
             "wasm",
             "go",
             "python",

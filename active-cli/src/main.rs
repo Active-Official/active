@@ -2000,7 +2000,13 @@ fn run_inspect(
                 .map_err(|e| {
                     anyhow::anyhow!("cannot evaluate for inspection: {}: {e}", e.code())
                 })?;
-            let report = active_core::convert::inspect_path_with_layers_and_merges(
+            // L-P45: derive the effect record from the same evaluation's
+            // graph and provenance, then attach it to the report.
+            let material =
+                active_core::secret::SecretProfile::for_engine(&module, &evaluation_engine, &seeds);
+            let effects =
+                active_core::effects::effect_map(&module, &layers, Some(&merges), Some(&material));
+            let mut report = active_core::convert::inspect_path_with_layers_and_merges(
                 &module,
                 &value,
                 path,
@@ -2011,6 +2017,25 @@ fn run_inspect(
                 Some(&merges),
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // The inspect report is a serialisation boundary. If the
+            // effect record says `contains-secret`, the value must
+            // already be redacted; a raw material value refuses (E053)
+            // rather than being emitted.
+            if let active_core::effects::EffectsView::Known(record) = effects.view(path) {
+                if record
+                    .set
+                    .contains(active_core::effects::EffectSet::CONTAINS_SECRET)
+                {
+                    let rendered = serde_json::to_string(&report["value"]).unwrap_or_default();
+                    let redacted = material.redact_text(&rendered).is_none();
+                    active_core::effects::check_secret_boundary(
+                        &active_core::effects::EffectsView::Known(record),
+                        redacted,
+                    )
+                    .map_err(|message| anyhow::anyhow!("E053: {message}"))?;
+                }
+            }
+            active_core::effects::attach(&mut report, Some(&effects), path);
             match format {
                 "json" => outln!(
                     "{}",
@@ -3212,6 +3237,13 @@ struct EnvelopeV2<'a> {
 /// outcomes share the shape; a failed attempt carries `payload = null`
 /// and a receipt with its failure class.
 fn render_envelope_v2(body: EnvelopeV2<'_>) -> anyhow::Result<String> {
+    render_envelope_v2_mode(body, true)
+}
+
+/// Render an envelope v2, optionally compact. Recorded traces use the
+/// compact form: pretty indentation grows with value nesting, so a legal
+/// deep trace could otherwise exceed the receiver's file cap.
+fn render_envelope_v2_mode(body: EnvelopeV2<'_>, pretty: bool) -> anyhow::Result<String> {
     let EnvelopeV2 {
         budget_profile,
         granted,
@@ -3255,8 +3287,13 @@ fn render_envelope_v2(body: EnvelopeV2<'_>) -> anyhow::Result<String> {
     if let Some(sender) = sender {
         envelope.insert("sender".into(), serde_json::json!({ "id": sender }));
     }
-    serde_json::to_string_pretty(&serde_json::Value::Object(envelope))
-        .map_err(|e| anyhow::anyhow!("cannot render envelope: {e}"))
+    let value = serde_json::Value::Object(envelope);
+    if pretty {
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string(&value)
+    }
+    .map_err(|e| anyhow::anyhow!("cannot render envelope: {e}"))
 }
 
 fn write_envelope_v2(path: &std::path::Path, body: EnvelopeV2<'_>) -> anyhow::Result<()> {
@@ -3398,9 +3435,6 @@ fn load_trace_envelope(
         "receipt",
         "result",
         "sender",
-        "budget",
-        "diagnostics",
-        "schema_version",
     ];
     let object = envelope
         .as_object()
@@ -3469,6 +3503,20 @@ fn load_trace_envelope(
         .get("receipt")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| anyhow::anyhow!("trace envelope has no receipt"))?;
+    const RECEIPT_KEYS: &[&str] = &[
+        "outcome",
+        "result",
+        "mode",
+        "profile",
+        "budget",
+        "attenuation",
+    ];
+    if let Some(key) = receipt
+        .keys()
+        .find(|key| !RECEIPT_KEYS.contains(&key.as_str()))
+    {
+        anyhow::bail!("trace receipt has an unknown member `{key}`");
+    }
     if receipt.get("outcome").and_then(serde_json::Value::as_str) != Some("clean") {
         anyhow::bail!("trace envelope receipt is not clean");
     }
@@ -3814,19 +3862,22 @@ fn trace_envelope_text(
             "total_size": trace.budget.max_total_value_size,
         }),
     );
-    render_envelope_v2(EnvelopeV2 {
-        budget_profile: budget_label,
-        // A trace is a read-only, shareable artifact: it grants the
-        // receiver `inspect`, never the producer's evaluate/apply/sign
-        // authority. A receiver with only inspect can replay it.
-        granted: active_core::CapabilitySet::parse_list(["inspect"])
-            .expect("inspect is a capability"),
-        tainted: trace.tainted(),
-        payload: serde_json::to_value(trace).map_err(|e| anyhow::anyhow!("{e}"))?,
-        result: Some(hash),
-        receipt: serde_json::Value::Object(receipt),
-        sender: None,
-    })
+    render_envelope_v2_mode(
+        EnvelopeV2 {
+            budget_profile: budget_label,
+            // A trace is a read-only, shareable artifact: it grants the
+            // receiver `inspect`, never the producer's evaluate/apply/sign
+            // authority. A receiver with only inspect can replay it.
+            granted: active_core::CapabilitySet::parse_list(["inspect"])
+                .expect("inspect is a capability"),
+            tainted: trace.tainted(),
+            payload: serde_json::to_value(trace).map_err(|e| anyhow::anyhow!("{e}"))?,
+            result: Some(hash),
+            receipt: serde_json::Value::Object(receipt),
+            sender: None,
+        },
+        false,
+    )
 }
 
 /// Secret-redacted audit document (PROPOSAL §5.1, CHECKLIST AUD.001):
@@ -4567,6 +4618,13 @@ fn outcome_receipt(
             }
         }
     }
+    // L-P45: every v2 receipt names its effects. This builder has no
+    // effect map (gate/serve receipts do not record one), so it says
+    // `unknown` rather than silently dropping the member.
+    receipt.insert(
+        "effects".into(),
+        serde_json::Value::String("unknown".to_string()),
+    );
     serde_json::Value::Object(receipt)
 }
 
@@ -6589,11 +6647,37 @@ fn main() -> anyhow::Result<()> {
                 }
                 _ => active_core::Demand::All,
             };
-            let (value, diags, seeds) = match engine.evaluate_with_seeds_demanded(&module, &demand)
-            {
+            // L-P45: an envelope carries the result's effect set, so only
+            // that run records layers/merges; a plain eval pays nothing.
+            let layered_run = envelope.is_some();
+            let evaluated = if layered_run {
+                engine
+                    .evaluate_with_layers_merges_and_seeds_demanded(&module, &demand)
+                    .map(|outcome| {
+                        // (value, diagnostics, layers, merges, seeds)
+                        (
+                            outcome.0,
+                            outcome.1,
+                            outcome.4,
+                            Some(outcome.2),
+                            Some(outcome.3),
+                        )
+                    })
+            } else {
+                engine
+                    .evaluate_with_seeds_demanded(&module, &demand)
+                    .map(|outcome| (outcome.value, outcome.diagnostics, outcome.seeds, None, None))
+            };
+            let (value, diags, seeds, layers, merges) = match evaluated {
                 Ok(outcome) => {
                     dump_trail(trace);
-                    (outcome.value, outcome.diagnostics, outcome.seeds)
+                    (
+                        outcome.0,
+                        outcome.1,
+                        outcome.2,
+                        outcome.3,
+                        outcome.4,
+                    )
                 }
                 Err(e) => {
                     dump_trail(trace);
@@ -6889,6 +6973,27 @@ fn main() -> anyhow::Result<()> {
                         receipt.insert("closed_tables".into(), member);
                     }
                 }
+                // L-P45: the receipt is the provenance record; carry the
+                // result's effect set (unknown when the run could not
+                // record one, never absent).
+                receipt.insert(
+                    "effects".into(),
+                    match (layers.as_ref(), merges.as_ref()) {
+                        (Some(layers), Some(merges)) => {
+                            let material = active_core::secret::SecretProfile::for_engine(
+                                &module, &engine, &seeds,
+                            );
+                            active_core::effects::effect_map(
+                                &module,
+                                layers,
+                                Some(merges),
+                                Some(&material),
+                            )
+                            .union_json()
+                        }
+                        _ => serde_json::Value::String("unknown".to_string()),
+                    },
+                );
                 write_envelope_v2(
                     envelope_path,
                     EnvelopeV2 {
@@ -7307,13 +7412,126 @@ fn main() -> anyhow::Result<()> {
             let id = active_core::graph::resolve_key(&module, &key)
                 .ok_or_else(|| anyhow::anyhow!("unknown key '{key}' in {filename}"))?;
             let paths = active_core::graph::why_paths(&module, id);
+            // L-P45: `why` names the effect sources. A failed evaluation
+            // leaves the effects unknown, never empty.
+            let effects = (|| -> Option<active_core::effects::EffectMap> {
+                let mut evaluation_engine = sandboxed_engine(Engine::new());
+                evaluation_engine.budget.max_wall_ms = 60_000;
+                let (_, _, layers, merges, seeds) = evaluation_engine
+                    .evaluate_with_layers_merges_and_seeds(&module)
+                    .ok()?;
+                let material = active_core::secret::SecretProfile::for_engine(
+                    &module,
+                    &evaluation_engine,
+                    &seeds,
+                );
+                Some(active_core::effects::effect_map(
+                    &module,
+                    &layers,
+                    Some(&merges),
+                    Some(&material),
+                ))
+            })();
+            let effects_json = effects
+                .as_ref()
+                .map(|map| map.json_for(&key))
+                .unwrap_or_else(|| serde_json::Value::String("unknown".to_string()));
+            let losers_json = effects
+                .as_ref()
+                .map(|map| map.losers_json(&key))
+                .unwrap_or_else(|| serde_json::Value::String("unknown".to_string()));
             match format.as_str() {
                 "text" => {
                     for path in paths {
                         outln!("{path}");
                     }
+                    match &effects_json {
+                        serde_json::Value::Object(map) => {
+                            let set = map
+                                .get("set")
+                                .and_then(|value| value.as_array())
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(|value| value.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            outln!("effects: {set}");
+                            for name in [
+                                "reads-env",
+                                "came-from-include",
+                                "came-from-profile",
+                            ] {
+                                if let Some(items) =
+                                    map.get(name).and_then(|value| value.as_array())
+                                {
+                                    for item in items.iter().filter_map(|value| value.as_str()) {
+                                        outln!("{name}: {item}");
+                                    }
+                                }
+                            }
+                        }
+                        _ => outln!("effects: unknown"),
+                    }
+                    match &losers_json {
+                        serde_json::Value::Array(losers) => {
+                            for loser in losers {
+                                let kind =
+                                    loser.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+                                let label =
+                                    loser.get("label").and_then(|v| v.as_str()).unwrap_or("?");
+                                let file = loser.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                                let line = loser.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                                match loser.get("effects") {
+                                    Some(serde_json::Value::Object(map)) => {
+                                        let set = map
+                                            .get("set")
+                                            .and_then(|v| v.as_array())
+                                            .map(|items| {
+                                                items
+                                                    .iter()
+                                                    .filter_map(|v| v.as_str())
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            })
+                                            .unwrap_or_default();
+                                        outln!(
+                                            "loser ({kind}): {label} ({file}:{line}) effects: {set}"
+                                        );
+                                        for name in
+                                            ["reads-env", "came-from-include", "came-from-profile"]
+                                        {
+                                            if let Some(items) =
+                                                map.get(name).and_then(|v| v.as_array())
+                                            {
+                                                for item in
+                                                    items.iter().filter_map(|v| v.as_str())
+                                                {
+                                                    outln!("  loser {name}: {item}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => outln!(
+                                        "loser ({kind}): {label} ({file}:{line}) effects: unknown"
+                                    ),
+                                }
+                            }
+                        }
+                        _ => outln!("losers: unknown"),
+                    }
                 }
-                "json" => outln!("{}", serde_json::json!({"key": key, "paths": paths})),
+                "json" => outln!(
+                    "{}",
+                    serde_json::json!({
+                        "key": key,
+                        "paths": paths,
+                        "effects": effects_json,
+                        "losers": losers_json,
+                    })
+                ),
                 other => anyhow::bail!("unsupported format: {}", other),
             }
         }
@@ -7818,6 +8036,13 @@ fn main() -> anyhow::Result<()> {
                 if let Some(path) = trace_path.as_deref() {
                     let label = budget_profile_label(None, budget.budget_profile);
                     let text = trace_envelope_text(&recorded, &hash, label)?;
+                    if text.len() as u64 > trace_file_cap(limit) {
+                        anyhow::bail!(
+                            "canonical trace envelope is {} bytes; the {} byte trace bound is a safety invariant",
+                            text.len(),
+                            limit.max_trace_bytes
+                        );
+                    }
                     atomic_write(path, text.as_bytes())?;
                 }
                 if query {

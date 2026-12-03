@@ -11566,6 +11566,10 @@ fn lp51_trace_replay_rejects_v2_shape_defects() {
     unknown["unexpected"] = serde_json::json!(true);
     cases.push(("unknown", unknown, "unknown top-level member"));
 
+    let mut unknown_receipt = original.clone();
+    unknown_receipt["receipt"]["unexpected"] = serde_json::json!(true);
+    cases.push(("receipt", unknown_receipt, "unknown member"));
+
     for (name, envelope, expected) in cases {
         let path = dir.join(format!("{name}.json"));
         std::fs::write(
@@ -11611,6 +11615,229 @@ fn lp51_trace_does_not_leak_a_secret_used_as_a_key() {
     assert!(
         !text.contains("hunter2KEY"),
         "a trace leaked a secret used as a key"
+    );
+}
+
+#[test]
+fn effects_why_shows_include_loser_effects_as_unknown() {
+    let dir = trace_dir("why-include");
+    let lib_a = dir.join("lib_a.active");
+    let lib_b = dir.join("lib_b.active");
+    let main = dir.join("main.active");
+    // Two include sources conflict; the first wins with a plain value,
+    // and the second's secret is the include loser (unknown effects).
+    std::fs::write(&lib_a, "token = \"plain\"\n").expect("lib a");
+    std::fs::write(&lib_b, "token = secret(\"include-secret\")\n").expect("lib b");
+    std::fs::write(
+        &main,
+        "include \"lib_a.active\"\ninclude \"lib_b.active\"\n",
+    )
+    .expect("main");
+    let out = active()
+        .args(["why", "token"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let losers = report["losers"].as_array().expect("losers array");
+    let include = losers
+        .iter()
+        .find(|loser| loser["kind"] == "include")
+        .expect("an include loser");
+    assert_eq!(include["effects"], "unknown");
+    assert!(
+        include["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lib_b.active"),
+        "{include}"
+    );
+    assert_eq!(include["line"], 1);
+    // The plain first include wins; the second's secret is not in the
+    // winner's effects.
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(
+        !set.iter().any(|name| name == "contains-secret"),
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_why_shows_a_base_loser_env_effects() {
+    let dir = trace_dir("why-base");
+    let main = dir.join("main.active");
+    std::fs::write(
+        &main,
+        "port = env.PORT\nactive_profile = \"prod\"\nprofile \"prod\" { port = 8080 }\n",
+    )
+    .expect("main");
+    let out = active()
+        .args(["why", "port"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .env("PORT", "9")
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let losers = report["losers"].as_array().expect("losers array");
+    let base = losers
+        .iter()
+        .find(|loser| loser["kind"] == "local" || loser["kind"] == "default")
+        .expect("a base loser");
+    let set = base["effects"]["set"].as_array().expect("loser set");
+    assert!(
+        set.iter().any(|name| name == "reads-env"),
+        "the env-reading loser is visible: {base}"
+    );
+    assert_eq!(base["effects"]["reads-env"], serde_json::json!(["PORT"]));
+    let winner = report["effects"]["set"].as_array().expect("winner set");
+    assert!(
+        !winner.iter().any(|name| name == "reads-env"),
+        "the winner is not tainted: {report}"
+    );
+}
+
+#[test]
+fn effects_inspect_carries_env_and_secret_records() {
+    let dir = trace_dir("effects-inspect");
+    let env_doc = dir.join("env.active");
+    std::fs::write(&env_doc, "port = env.PORT\ncopy = port\n").expect("env doc");
+    let out = active()
+        .args(["inspect", "--from"])
+        .arg(&env_doc)
+        .args(["--path", "copy", "--format", "json"])
+        .env("PORT", "8080")
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    let set = report["effects"]["set"].as_array().expect("set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert_eq!(report["effects"]["reads-env"], serde_json::json!(["PORT"]));
+
+    let secret_doc = dir.join("secret.active");
+    std::fs::write(&secret_doc, "token = secret(\"hunter2\")\ncopy = token\n").expect("doc");
+    let out = active()
+        .args(["inspect", "--from"])
+        .arg(&secret_doc)
+        .args(["--path", "copy", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    let set = report["effects"]["set"].as_array().expect("set");
+    assert!(set.iter().any(|name| name == "contains-secret"), "{report}");
+    assert_eq!(report["value"], "***SECRET***");
+}
+
+#[test]
+fn effects_envelope_receipt_carries_the_union() {
+    let dir = trace_dir("effects-receipt");
+    let doc = dir.join("data.active");
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(
+        &doc,
+        "active_mode = \"data\"\ntoken = secret(\"hunter2\")\ncopy = token\n",
+    )
+    .expect("doc");
+    let out = active()
+        .args(["eval", "--envelope"])
+        .arg(&envelope_path)
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("read"))
+            .expect("envelope json");
+    let set = envelope["receipt"]["effects"]["set"]
+        .as_array()
+        .expect("receipt effects set");
+    assert!(
+        set.iter().any(|name| name == "contains-secret"),
+        "{envelope}"
+    );
+    let payload = serde_json::to_string(&envelope["payload"]).expect("payload");
+    assert!(
+        !payload.contains("hunter2"),
+        "raw secret in payload: {payload}"
+    );
+}
+
+#[test]
+fn lp51_trace_replays_a_deep_multi_entry_walk() {
+    // Three 200-deep chains: compact output is well under the receiver
+    // cap, while pretty indentation grows with every nesting level. The
+    // writer must stay compact (no pretty newlines).
+    let dir = trace_dir("deep-multi");
+    let doc = dir.join("deep.active");
+    let mut source = String::new();
+    for chain in 0..3 {
+        source.push_str(&format!("c{chain}_0 = [1]\n"));
+        for level in 1..=200 {
+            source.push_str(&format!("c{chain}_{level} = [c{chain}_{}]\n", level - 1));
+        }
+    }
+    std::fs::write(&doc, source).expect("doc");
+    let trace = dir.join("deep.json");
+    let written = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&written.stdout).expect("summary");
+    let hash = summary["trace"]["hash"].as_str().expect("hash");
+    let size = std::fs::metadata(&trace).expect("metadata").len();
+    assert!(
+        size < 258_097_152,
+        "compact envelope {size} exceeds the receiver cap"
+    );
+    let text = std::fs::read_to_string(&trace).expect("read");
+    assert!(
+        !text.contains('\n'),
+        "the trace envelope must be compact, not pretty-printed"
+    );
+    let replayed = active()
+        .args(["debug", "--from"])
+        .arg(&trace)
+        .args(["--trace-replay", "--expect", hash])
+        .output()
+        .expect("run active");
+    assert!(
+        replayed.status.success(),
+        "deep multi-entry replay: {}",
+        String::from_utf8_lossy(&replayed.stderr)
     );
 }
 

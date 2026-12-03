@@ -2750,6 +2750,24 @@ fn memo_identities_with_roots(
 /// internals that are not value children remain their own roots. An
 /// arena index is never used. `None` still means two different nodes
 /// claim one identity.
+/// A value-free label for an artifact root. `schema_node_label` keeps
+/// constraint arguments (`String(min_len = 7)`), which can embed a
+/// default/pattern literal; a trace identity may not. Only the type
+/// kind is kept.
+fn value_free_label(module: &Module, id: NodeId) -> String {
+    match module.get(id) {
+        Some(Node::SchemaTable { .. }) => "Table".to_string(),
+        Some(Node::SchemaArray { .. }) => "Array".to_string(),
+        Some(Node::SchemaField { field }) => field
+            .type_label(module)
+            .split(['(', '<', '{'])
+            .next()
+            .unwrap_or("schema")
+            .to_string(),
+        _ => "schema".to_string(),
+    }
+}
+
 pub(crate) fn trace_identities(module: &Module) -> Option<HashMap<NodeId, String>> {
     let base = memo_identities_with_roots(module, &[])?;
     // A child of an uncovered node is reached by that parent's walk, so
@@ -2800,9 +2818,9 @@ pub(crate) fn trace_identities(module: &Module) -> Option<HashMap<NodeId, String
             // bytes do.
             format!("@include:{}", pin.sha256)
         } else {
-            // A schema/check/detached artifact: its value-free structural
-            // label, never an arena index or a literal default/value.
-            format!("@detached/{}", crate::ir::schema_node_label(module, id))
+            // A schema/check/detached artifact: a value-free type label,
+            // never an arena index, constraint argument, or literal.
+            format!("@detached/{}", value_free_label(module, id))
         };
         roots.push((identity, id));
     }

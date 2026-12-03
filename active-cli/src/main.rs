@@ -3385,6 +3385,32 @@ fn load_trace_envelope(
     if values.next().is_some() {
         anyhow::bail!("trace envelope has trailing data");
     }
+    // L-T06 v2 has a closed top-level shape. An unknown member would
+    // otherwise let a hostile file carry arbitrary payload weight past
+    // the allowlisted checks.
+    const ALLOWED_KEYS: &[&str] = &[
+        "version",
+        "profile",
+        "capability",
+        "capabilities",
+        "tainted",
+        "payload",
+        "receipt",
+        "result",
+        "sender",
+        "budget",
+        "diagnostics",
+        "schema_version",
+    ];
+    let object = envelope
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("trace envelope must be a JSON object"))?;
+    if let Some(key) = object
+        .keys()
+        .find(|key| !ALLOWED_KEYS.contains(&key.as_str()))
+    {
+        anyhow::bail!("trace envelope has an unknown top-level member `{key}`");
+    }
     let version = envelope
         .get("version")
         .and_then(serde_json::Value::as_str)
@@ -7673,6 +7699,16 @@ fn main() -> anyhow::Result<()> {
                     .or_else(|| std::path::absolute(path).ok());
                 if source.is_some() && source == target {
                     anyhow::bail!("--trace must not overwrite the input document");
+                }
+                // The envelope grants `inspect`; the producer must hold
+                // it or the attenuation record is unsatisfiable. Refuse
+                // before the two canonical evaluations.
+                let inspect = active_core::CapabilitySet::parse_list(["inspect"])
+                    .expect("inspect is a capability");
+                if !inspect.is_subset(held_authority()) {
+                    anyhow::bail!(
+                        "E049: capability 'inspect' is not granted for --trace (the envelope grants inspect)"
+                    );
                 }
             }
             // Reduction works on raw source: a document with parse

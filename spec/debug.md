@@ -259,10 +259,12 @@ are rooted in an `@` namespace no value path can occupy:
 `@schema`/`@schema:<name>`, a content-pinned `@include:<sha256>` when
 the root carries an include stamp, or a value-free `@detached/<label>`;
 duplicate roots get a deterministic ordinal. Every identity is redacted
-through the evaluator's runtime secret profile, so a key or schema text
-equal to a secret value cannot appear; a redaction collision gets a
-deterministic ordinal. An identity never embeds a schema default, a
-literal value, or an arena index. `env` holds environment
+through the evaluator's runtime secret profile segment by segment, so a
+key equal to a secret value is matched exactly even when the secret is
+shorter than the substring floor. Detached labels keep only the schema
+type kind, never a constraint argument or literal, and a redaction
+collision gets a deterministic ordinal. An identity never embeds a
+schema default, a literal value, or an arena index. `env` holds environment
 **names**, never host values. Values are redacted
 exactly as in §1, and the step array is a full walk: recording never
 uses the incremental memo and never records a delta. Recording runs
@@ -282,7 +284,8 @@ standard seven-field resolved budget. The envelope grants its receiver
 is a read-only artifact, and a `--trace-replay` receiver therefore
 needs only `inspect`. A source-backed query (`--at`/`--back`/`--forward`
 without `--trace-replay`) evaluates the document and needs `evaluate`;
-`--trace` also writes and needs `apply`. Two identical runs produce the
+`--trace` evaluates, grants inspect, and writes, so the producer needs
+`evaluate`, `inspect`, and `apply`. Two identical runs produce the
 same address; a loaded trace is verified by recomputing it. `--expect
 sha256:...` pins the address on both `--replay` (the evaluated
 document) and `--trace-replay` (the trace). A payload whose recomputed
@@ -348,10 +351,11 @@ bound too; over it the receiver refuses with X007 and reports that the
 trace **exceeds this receiver's bound** (the producer did emit it). A
 receiver caps the envelope file it will read at four times the bound
 plus 2 MiB (pretty-printed JSON and the receipt add bounded overhead);
-a larger file is refused before it is read. A recorded value deeper
-than 2048 (the trusted profile's `max_depth`) is refused at record
-time, and the reader accepts up to 3072 JSON levels for the envelope
-and step wrappers; a legal trace therefore always fits its own reader.
+a larger file is refused before it is read. A recorded value whose
+evaluator depth passes 2048 (the trusted profile's `max_depth`) is
+refused at record time; the JSON depth is that plus one, and the
+reader accepts up to 3072 levels for the envelope and step wrappers, so
+a legal trace always fits its own reader.
 
 ### 7.6 What a trace is not
 

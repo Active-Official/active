@@ -31,9 +31,9 @@ budget profile and has no command flag. Schema, bare-include, and
 comprehension-generated artifacts are indexed by redacted, value-free
 structural roots in an `@` namespace; identities are redacted through
 the runtime secret profile. The reader accepts values up to the trusted
-depth (a deeper value is refused at record time), and `--trace` is an
-`apply` write while a trace envelope grants its receiver only
-`inspect`.
+depth (a deeper value is refused at record time), and `--trace` needs
+`evaluate`, `inspect`, and `apply` while a trace envelope grants its
+receiver only `inspect`.
 Normative: `spec/debug.md §7`,
 `spec/budgets.md §2c`, `spec/tool-result-envelope.md §1.1c`; no
 workspace version bump.

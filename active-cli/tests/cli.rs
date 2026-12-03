@@ -11196,7 +11196,13 @@ fn lp51_trace_write_query_and_replay_by_hash() {
     let inspect_only = active()
         .args(["debug", "--from"])
         .arg(&trace)
-        .args(["--trace-replay", "--capability", "inspect"])
+        .args([
+            "--trace-replay",
+            "--at",
+            "node:0",
+            "--capability",
+            "inspect",
+        ])
         .output()
         .expect("run active");
     assert!(
@@ -11466,6 +11472,22 @@ fn lp51_trace_write_needs_apply_authority() {
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(!trace.exists(), "no trace may be written without apply");
+    // The envelope grants inspect, so the producer must hold it too.
+    let no_inspect = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args(["--capability", "evaluate", "--capability", "apply"])
+        .output()
+        .expect("run active");
+    assert!(!no_inspect.status.success(), "the grant needs inspect");
+    assert!(
+        String::from_utf8_lossy(&no_inspect.stderr).contains("E049"),
+        "{}",
+        String::from_utf8_lossy(&no_inspect.stderr)
+    );
+    assert!(!trace.exists());
     let allowed = active()
         .args(["debug", "--from"])
         .arg(&doc)
@@ -11538,6 +11560,11 @@ fn lp51_trace_replay_rejects_v2_shape_defects() {
     disagree["profile"] = serde_json::json!("trusted");
     disagree["capability"] = serde_json::json!("strict");
     cases.push(("profile", disagree, "disagree"));
+
+    // The envelope has a closed top-level shape.
+    let mut unknown = original.clone();
+    unknown["unexpected"] = serde_json::json!(true);
+    cases.push(("unknown", unknown, "unknown top-level member"));
 
     for (name, envelope, expected) in cases {
         let path = dir.join(format!("{name}.json"));

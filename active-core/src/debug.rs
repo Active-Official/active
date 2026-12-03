@@ -360,6 +360,26 @@ fn trace_source_address(module: &Module) -> Result<String, TraceError> {
 /// the reader would reject.
 pub const MAX_TRACE_VALUE_DEPTH: u64 = 2048;
 
+/// Redact an identity segment by segment. A short material key is
+/// matched exactly as a whole segment even though it is not a substring
+/// of the longer path; `.` separates value path keys, and `/`/`#`
+/// separate structural slots.
+fn redact_identity(material: &crate::secret::SecretProfile, identity: &str) -> String {
+    let mut out = String::with_capacity(identity.len());
+    let mut segment = String::new();
+    for ch in identity.chars() {
+        if matches!(ch, '.' | '/' | '#') {
+            out.push_str(&material.redact_path(&segment));
+            out.push(ch);
+            segment.clear();
+        } else {
+            segment.push(ch);
+        }
+    }
+    out.push_str(&material.redact_path(&segment));
+    out
+}
+
 /// Nesting depth of a JSON value, iteratively (no recursion limit).
 fn json_depth(value: &serde_json::Value) -> u64 {
     let mut deepest = 1u64;
@@ -388,7 +408,9 @@ fn json_depth(value: &serde_json::Value) -> u64 {
 /// steps it is given, computes the node identity per entry, and charges
 /// the serialised step array against `limit`. It builds the static
 /// secret profile; callers with runtime env/secret values should use
-/// [`record_trace_with_material`] (the canonical recorder does).
+/// [`record_trace_with_material`] (the canonical recorder does). A
+/// comprehension document must already be expanded (the canonical
+/// recorder does that); this function indexes the module it is given.
 pub fn record_trace(
     module: &Module,
     budget: &crate::Budget,
@@ -416,9 +438,11 @@ pub fn record_trace_with_material(
     // Fail before doing any serialisation work on an unusable module.
     let source_sha256 = trace_source_address(module)?;
     let identities = crate::eval::trace_identities(module).ok_or(TraceError::AmbiguousIdentity)?;
-    let mut recorded = Vec::with_capacity(steps.len());
+    // Build identities first (cheap strings, no step clones), redacted
+    // segment by segment so a short secret key is still matched exactly.
+    let mut identities_out: Vec<String> = Vec::with_capacity(steps.len());
     for step in steps {
-        let depth = json_depth(&step.value);
+        let depth = json_depth(&step.value).saturating_sub(1);
         if depth > MAX_TRACE_VALUE_DEPTH {
             return Err(TraceError::TooDeep {
                 depth,
@@ -430,39 +454,38 @@ pub fn record_trace_with_material(
             .clone()
             .or_else(|| identities.get(&crate::ir::NodeId(step.node)).cloned())
             .ok_or(TraceError::UnindexedStep { node: step.node })?;
-        // Redact substrings anywhere: a key can equal a runtime secret
-        // value, and a structural path can embed such a key.
-        let identity = material.redact_text(&raw_identity).unwrap_or(raw_identity);
-        recorded.push(TraceStep {
-            step: step.clone(),
-            identity,
-        });
+        identities_out.push(redact_identity(material, &raw_identity));
     }
     // Redaction can collapse two identities (two keys containing the
     // same secret); keep them unique deterministically in walk order.
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for entry in &mut recorded {
-        let base = entry.identity.clone();
+    for identity in &mut identities_out {
+        let base = identity.clone();
         let mut candidate = base.clone();
         let mut ordinal = 0usize;
         while !used.insert(candidate.clone()) {
             ordinal += 1;
             candidate = format!("{base}#{ordinal}");
         }
-        entry.identity = candidate;
+        *identity = candidate;
     }
-    // Exact serialised array length: brackets plus each entry plus the
-    // separating commas. Charging the encoded entry keeps the bound a
-    // function of the bytes a reader would receive.
+    // Charge as each entry is appended: the bound is a safety limit, so
+    // an over-bound trace must not build every cloned step first. Exact
+    // serialised array length: brackets plus each entry plus commas.
+    let mut recorded = Vec::with_capacity(steps.len());
     let mut charged: u64 = 2;
     if !crate::Budget::is_unlimited(limit.max_trace_bytes) && charged > limit.max_trace_bytes {
         return Err(TraceError::Budget {
             limit: limit.max_trace_bytes,
         });
     }
-    for (index, entry) in recorded.iter().enumerate() {
+    for (index, step) in steps.iter().enumerate() {
+        let entry = TraceStep {
+            step: step.clone(),
+            identity: identities_out[index].clone(),
+        };
         let encoded =
-            serde_json::to_vec(entry).map_err(|error| TraceError::Serialize(error.to_string()))?;
+            serde_json::to_vec(&entry).map_err(|error| TraceError::Serialize(error.to_string()))?;
         charged = charged.saturating_add(encoded.len() as u64);
         if index > 0 {
             charged = charged.saturating_add(1);
@@ -472,6 +495,7 @@ pub fn record_trace_with_material(
                 limit: limit.max_trace_bytes,
             });
         }
+        recorded.push(entry);
     }
     let mut env: Vec<String> = module
         .arena
@@ -518,7 +542,9 @@ pub fn record_trace_canonical(
     // L-P12: a comprehension expands after parse. The walk sees the
     // generated nodes, so the trace must index the expanded module; the
     // source hash still names the authored bytes.
-    let expanded = crate::desugar::expand_if_needed(module, &canonical.budget, None)
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(canonical.budget.max_wall_ms);
+    let expanded = crate::desugar::expand_if_needed(module, &canonical.budget, Some(deadline))
         .map_err(|error| TraceError::Evaluation(error.to_string()))?;
     let module: &Module = expanded.as_ref();
     let (_, _, first, _) = canonical
@@ -2582,10 +2608,19 @@ fn byte_at(starts: &[usize], text: &str, line: u32, column: u32) -> Option<usize
 fn escape_control(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch.is_control() {
-            for escaped in ch.escape_default() {
-                out.push(escaped);
-            }
+        // Cc plus the Cf/bidi controls that can spoof a terminal line.
+        let unsafe_display = ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206F}'
+                    | '\u{FEFF}'
+            );
+        if unsafe_display {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
         } else {
             out.push(ch);
         }

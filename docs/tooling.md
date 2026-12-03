@@ -93,11 +93,11 @@ resolves a moment through the breakpoint matcher (`taint:<path>` scopes
 the taint query to a path), and `--back N` / `--forward N` move the
 cursor. A trace that would exceed `max_trace_bytes` is refused with
 **X007** and no trace is written; the bound follows the budget profile
-and has no command flag. `--trace` is a workspace write and needs the
-`apply` authority. A source-backed query (`--at`/`--back`/`--forward`
-without `--trace-replay`) evaluates the document and needs `evaluate`;
-only a `--trace-replay` and its queries read a record with `inspect`
-alone.
+and has no command flag. `--trace` evaluates, grants `inspect` to the
+receiver, and writes, so the producer needs `evaluate`, `inspect`, and
+`apply`. A source-backed query (`--at`/`--back`/`--forward` without
+`--trace-replay`) evaluates the document and needs `evaluate`; only a
+`--trace-replay` and its queries read a record with `inspect` alone.
 Spec: `spec/debug.md §7`, `spec/budgets.md §2c`.
 
 The debugger also has a language-server bridge (spec/lsp.md):

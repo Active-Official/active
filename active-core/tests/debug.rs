@@ -1821,6 +1821,41 @@ fn trace_identities_redact_a_runtime_secret_used_as_a_key() {
 }
 
 #[test]
+fn trace_identity_redacts_a_short_secret_key() {
+    // Substring redaction has a four-byte floor; a whole key segment
+    // equal to a two-byte secret is still matched exactly.
+    let (_, trace) = record("ab = [1]\ns = secret(\"ab\")\n");
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|entry| !entry.identity.contains("ab")),
+        "identity leaked a short secret key: {:?}",
+        trace
+            .steps
+            .iter()
+            .map(|entry| &entry.identity)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trace_detached_labels_are_value_free() {
+    // Constraint arguments (lengths, patterns) are literals; a detached
+    // root label keeps only the type kind.
+    let (_, trace) = record(
+        "schema = { host = String(min_len = 987654, pattern = \"hunter2-pattern\") }\nhost = \"x\"\n",
+    );
+    let identities: Vec<&String> = trace.steps.iter().map(|entry| &entry.identity).collect();
+    assert!(
+        identities
+            .iter()
+            .all(|identity| !identity.contains("987654") && !identity.contains("hunter2")),
+        "detached label leaked a constraint literal: {identities:?}"
+    );
+}
+
+#[test]
 fn trace_artifact_namespace_does_not_collide_with_a_value_key() {
     // `schema` is a legal data key; the artifact root lives in `@schema`
     // so the two namespaces cannot collide.
@@ -1872,6 +1907,21 @@ fn trace_refuses_a_value_deeper_than_the_reader_cap() {
                     ..
                 }
             ));
+            // A value at the trusted maximum (evaluator depth 2048,
+            // JSON depth 2049) is legal.
+            let mut legal = serde_json::json!(1);
+            for _ in 0..debug::MAX_TRACE_VALUE_DEPTH {
+                legal = serde_json::json!([legal]);
+            }
+            steps[0].value = legal;
+            debug::record_trace(
+                &module,
+                &engine.budget,
+                None,
+                &steps,
+                debug::TraceLimit::default(),
+            )
+            .expect("the trusted maximum is traceable");
         })
         .expect("spawn")
         .join()
@@ -1882,7 +1932,7 @@ fn trace_refuses_a_value_deeper_than_the_reader_cap() {
 fn text_rendering_escapes_control_characters() {
     let step = active_core::eval::StepEvent {
         node: 0,
-        path: Some("port\u{1b}[2J\n#0 [forged]".to_string()),
+        path: Some("port\u{1b}[2J\n#0 [forged]\u{202e}".to_string()),
         kind: "string\u{7}".to_string(),
         value: serde_json::json!("x"),
         tainted: false,
@@ -1891,6 +1941,7 @@ fn text_rendering_escapes_control_characters() {
     let rendered = debug::render_steps(std::slice::from_ref(&step));
     assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
     assert!(!rendered.contains('\u{7}'), "{rendered:?}");
+    assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
     assert!(!rendered.lines().any(|line| line.starts_with("#0 [forged]")));
     let trace_step = debug::TraceStep {
         step,

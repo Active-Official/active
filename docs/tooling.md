@@ -475,8 +475,12 @@ omitted, in which case the positional file is the document, and include
 not engine I/O). The closure parse and guard are installed by the CLI
 session; each evaluating command configures its engine through the
 closure (ambient env cleared, closure env/profile and guard applied) and
-an out-of-closure env/include/profile read is E048. Graph/impact/why are
-parse-only and never evaluate. The
+an out-of-closure env/include/profile read is E048. Graph and impact are
+parse-only; `why` evaluates resiliently under a bounded budget to derive
+its effect/loser record and needs the `evaluate` authority
+(`read-secrets` when the document reads env or a secret). `--resilient`
+is accepted for symmetry; the explanatory report always tolerates
+recoverable diagnostics. The
 closure may carry secrets and is never logged or written to a
 world-readable temp file. Full contract: `spec/sandbox.md`.
 

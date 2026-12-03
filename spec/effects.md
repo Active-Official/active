@@ -2,8 +2,8 @@
 
 Status: normative for every effect-carrying surface. This spec defines
 the closed effect set, its propagation, the no-drop invariant, and the
-contracts of the surfaces that carry effects. `spec/budgets.md` bounds
-the map; `spec/tool-result-envelope.md` carries the receipt field;
+contracts of the surfaces that carry effects. The map is bounded as
+§5 (C-001); `spec/tool-result-envelope.md` carries the receipt field;
 `spec/debug.md` is unrelated.
 
 ## 1. The closed set
@@ -64,9 +64,12 @@ is material carries it.
 
 ### 2.4 Reentrancy
 
-Recorder frames isolate reentrancy exactly as L-P21's recorder does. A
-host evaluation callback that evaluates another document cannot
-contaminate this document's effects.
+The effect map is a **post-hoc derivation** from the module graph and
+the provenance records the evaluation already produced; it holds no
+evaluation-time frames. A host callback that evaluates another document
+cannot contaminate this module's map, because the map is built from
+this module after the walk. Two evaluations of the same module produce
+the same map.
 
 ## 3. The no-drop invariant and the membrane
 
@@ -109,7 +112,9 @@ A covered path with no effects carries an empty `set` (a positive
 claim). A path the recorder did not cover carries the string
 `"unknown"`. The report's `value` is redacted; if the record says
 `contains-secret` and the value is not redacted, the command refuses
-with **E053** and exits nonzero.
+with **E053** and exits nonzero. The message names the path. A surface
+that can represent `"unknown"` (inspect, `why`) reports it; a boundary
+that cannot represent it refuses.
 
 ### 4.2 `why`
 
@@ -122,7 +127,7 @@ never tainted by a loser.
 ### 4.3 The receipt
 
 The L-T06 v2 receipt carries the result's effect set under `effects`
-(`spec/tool-result-envelope.md` §1.1c). A missing recorder is the
+(`spec/tool-result-envelope.md` §1.1). A missing recorder is the
 string `"unknown"`, never an empty claim.
 
 ### 4.4 The hashed canonical form
@@ -135,18 +140,22 @@ This exclusion is a contract, not an omission.
 
 ## 5. Budget
 
-The effect map reuses L-P21's `MergeProvenance` cap. It is a fixed
-four-bit mask plus bounded labels per path; no new unbounded structure
-is introduced. At the cap the map reports truncation, and truncation
-means `"unknown"` for every uncovered path, never a partial set
-presented as complete.
+The effect map reuses L-P21's `MAX_PROVENANCE_BYTES` (8 MiB) and
+`MAX_EFFECT_PATHS` (65,536). Each record is a fixed four-bit mask plus
+bounded labels (4,096 bytes each, 64 per detail list); retained
+path/detail bytes are charged, and a detail list that hits its bound
+marks the record unknown. At either cap the map reports truncation, and
+truncation means `"unknown"` for the affected paths, never a partial
+set presented as complete.
 
 ## 6. Diagnostic
 
 **E053** is the effect-boundary refusal: a value carrying
 `contains-secret` was about to cross a boundary unredacted, or a
 required effect record was unknown at a boundary that cannot represent
-it. Messages name the path and the rule, never a value. `--resilient`
+it. Messages name the path and the rule, never a value. A trace receipt
+carries no evaluated-result effects: its payload is a recorded debug
+walk, not a document result (`spec/tool-result-envelope.md` §1.1). `--resilient`
 never relaxes an effect refusal. The code is allocated at
 implementation and never reused.
 

@@ -352,9 +352,10 @@ bound too; over it the receiver refuses with X007 and reports that the
 trace **exceeds this receiver's bound** (the producer did emit it). A
 writer serialises the trace envelope **compactly**: pretty indentation
 grows with value nesting and could make a legal trace exceed the
-receiver's cap. A receiver caps the file it will read at four times the
-bound plus 2 MiB (the compact envelope and receipt add bounded
-overhead); a larger file is refused before it is read. A recorded value whose
+receiver's cap; a writer refuses an envelope that would exceed that
+cap. A receiver caps the file it will read at four times the bound plus
+2 MiB (the compact envelope and receipt add bounded overhead); a larger
+file is refused before it is read. A recorded value whose
 evaluator depth passes 2048 (the trusted profile's `max_depth`) is
 refused at record time; the JSON depth is that plus one, and the
 reader accepts up to 3072 levels for the envelope and step wrappers, so

@@ -24,7 +24,13 @@ empty. `inspect --path` gains an `effects` object and the v2 receipt
 carries the result's effect set; the inspect boundary refuses an
 unredacted `contains-secret` value with **E053**. Normative:
 `spec/effects.md`; docs: `docs/tooling.md` Inspector,
-`docs/diagnostics.md` E053. No workspace version bump.
+`docs/diagnostics.md` E053. The derivation covers profile-only paths,
+patch-owned paths, env-default/secret-locator/blob children, profile
+container inheritance, and agreed merges; labels are redacted through
+the runtime profile; details and the map are byte-bounded; a
+same-priority loser is `unknown`. `why` evaluates resiliently and needs
+`evaluate`; a failed envelope's receipt reports `effects: "unknown"`.
+No workspace version bump.
 
 ### L-P51: recorded, content-addressed debug traces
 

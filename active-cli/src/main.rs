@@ -2032,7 +2032,7 @@ fn run_inspect(
                         &active_core::effects::EffectsView::Known(record),
                         redacted,
                     )
-                    .map_err(|message| anyhow::anyhow!("E053: {message}"))?;
+                    .map_err(|message| anyhow::anyhow!("E053: {message} at path `{path}`"))?;
                 }
             }
             active_core::effects::attach(&mut report, Some(&effects), path);
@@ -3505,11 +3505,19 @@ fn load_trace_envelope(
         .ok_or_else(|| anyhow::anyhow!("trace envelope has no receipt"))?;
     const RECEIPT_KEYS: &[&str] = &[
         "outcome",
+        "failure_class",
+        "diagnostics",
         "result",
-        "mode",
+        "schema_version",
         "profile",
+        "mode",
         "budget",
+        "effects",
+        "include_resolutions",
+        "applied",
+        "document_clean",
         "attenuation",
+        "closed_tables",
     ];
     if let Some(key) = receipt
         .keys()
@@ -6128,6 +6136,10 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
             .as_ref()
             .map(|_| Capability::Apply)
             .or(Some(Capability::Inspect)),
+        // L-P45: `why` derives effect/loser records from an evaluation,
+        // so it needs evaluate (the engine adds read-secrets when the
+        // document reads env or secrets).
+        Commands::Why { .. } => Some(Capability::Evaluate),
         Commands::Fmt { write: true, .. } => Some(Capability::Apply),
         // L-P51: `--trace FILE` is a workspace write (apply). A
         // source-backed query evaluates the document (evaluate); only a
@@ -6162,7 +6174,6 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         // Tree- and document-reading surfaces.
         Commands::Graph { .. }
         | Commands::Impact { .. }
-        | Commands::Why { .. }
         | Commands::Inspect { .. }
         | Commands::Explain { .. }
         | Commands::Schema { .. }
@@ -6479,6 +6490,7 @@ fn main() -> anyhow::Result<()> {
                                     "outcome": "failed",
                                     "failure_class": "parse",
                                     "diagnostics": codes,
+                                    "effects": "unknown",
                                 }),
                                 sender: peer.as_deref(),
                             },
@@ -6510,6 +6522,7 @@ fn main() -> anyhow::Result<()> {
                                     "outcome": "failed",
                                     "failure_class": "validation",
                                     "diagnostics": ["E034"],
+                                    "effects": "unknown",
                                 }),
                                 sender: peer.as_deref(),
                             },
@@ -6760,6 +6773,7 @@ fn main() -> anyhow::Result<()> {
                                     "outcome": "failed",
                                     "failure_class": class,
                                     "diagnostics": codes,
+                                    "effects": "unknown",
                                 }),
                                 sender: peer.as_deref(),
                             },
@@ -6811,6 +6825,7 @@ fn main() -> anyhow::Result<()> {
                                     "outcome": "failed",
                                     "failure_class": "validation",
                                     "diagnostics": ["B003"],
+                                    "effects": "unknown",
                                 }),
                                 sender: peer.as_deref(),
                             },
@@ -6978,20 +6993,26 @@ fn main() -> anyhow::Result<()> {
                 // record one, never absent).
                 receipt.insert(
                     "effects".into(),
-                    match (layers.as_ref(), merges.as_ref()) {
-                        (Some(layers), Some(merges)) => {
-                            let material = active_core::secret::SecretProfile::for_engine(
-                                &module, &engine, &seeds,
-                            );
-                            active_core::effects::effect_map(
-                                &module,
-                                layers,
-                                Some(merges),
-                                Some(&material),
-                            )
-                            .union_json()
+                    if envelope_failed {
+                        // The result was discarded; there is no result
+                        // effect set to claim.
+                        serde_json::Value::String("unknown".to_string())
+                    } else {
+                        match (layers.as_ref(), merges.as_ref()) {
+                            (Some(layers), Some(merges)) => {
+                                let material = active_core::secret::SecretProfile::for_engine(
+                                    &module, &engine, &seeds,
+                                );
+                                active_core::effects::effect_map(
+                                    &module,
+                                    layers,
+                                    Some(merges),
+                                    Some(&material),
+                                )
+                                .union_json()
+                            }
+                            _ => serde_json::Value::String("unknown".to_string()),
                         }
-                        _ => serde_json::Value::String("unknown".to_string()),
                     },
                 );
                 write_envelope_v2(
@@ -7417,6 +7438,11 @@ fn main() -> anyhow::Result<()> {
             let effects = (|| -> Option<active_core::effects::EffectMap> {
                 let mut evaluation_engine = sandboxed_engine(Engine::new());
                 evaluation_engine.budget.max_wall_ms = 60_000;
+                // `why` is an explanatory read: a recoverable merge
+                // diagnostic must not turn the effect record into
+                // `unknown`. `--resilient` is accepted for symmetry; the
+                // command always evaluates resiliently.
+                evaluation_engine.resilient = true;
                 let (_, _, layers, merges, seeds) = evaluation_engine
                     .evaluate_with_layers_merges_and_seeds(&module)
                     .ok()?;
@@ -10035,6 +10061,7 @@ fn main() -> anyhow::Result<()> {
                         "failure_class": "other",
                         "capability": capability,
                         "diagnostics": [],
+                        "effects": "unknown",
                     }),
                 });
                 let text = render_envelope_v2(EnvelopeV2 {

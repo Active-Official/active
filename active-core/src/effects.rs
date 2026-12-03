@@ -93,6 +93,9 @@ pub struct EffectRecord {
     pub env: BTreeSet<String>,
     pub includes: BTreeSet<String>,
     pub profiles: BTreeSet<String>,
+    /// A detail list hit its per-record bound. Truncation means unknown,
+    /// never a partial set presented as complete.
+    pub details_truncated: bool,
 }
 
 impl EffectRecord {
@@ -102,23 +105,40 @@ impl EffectRecord {
 
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
+            && self.env.is_empty()
+            && self.includes.is_empty()
+            && self.profiles.is_empty()
+            && !self.details_truncated
     }
 
     fn union(&mut self, other: &EffectRecord) {
         self.set = self.set.union(other.set);
+        self.details_truncated |= other.details_truncated;
         for name in &other.env {
-            if self.env.len() < 64 {
-                self.env.insert(bounded(name));
+            if !self.env.contains(name) {
+                if self.env.len() >= 64 {
+                    self.details_truncated = true;
+                } else {
+                    self.env.insert(bounded(name));
+                }
             }
         }
         for label in &other.includes {
-            if self.includes.len() < 64 {
-                self.includes.insert(bounded(label));
+            if !self.includes.contains(label) {
+                if self.includes.len() >= 64 {
+                    self.details_truncated = true;
+                } else {
+                    self.includes.insert(bounded(label));
+                }
             }
         }
         for name in &other.profiles {
-            if self.profiles.len() < 64 {
-                self.profiles.insert(bounded(name));
+            if !self.profiles.contains(name) {
+                if self.profiles.len() >= 64 {
+                    self.details_truncated = true;
+                } else {
+                    self.profiles.insert(bounded(name));
+                }
             }
         }
     }
@@ -214,7 +234,7 @@ pub struct LoserEffects {
 }
 
 /// Per-path effect records, bounded like L-P21's provenance map.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EffectMap {
     records: BTreeMap<String, EffectRecord>,
     /// Loser effects by the merged path, for `why`. Kept beside the
@@ -225,6 +245,23 @@ pub struct EffectMap {
     unknown: BTreeSet<String>,
     losers_truncated: bool,
     truncated: bool,
+    /// Retained path/detail bytes, bounded like L-P21 (C-001).
+    bytes: usize,
+    byte_limit: usize,
+}
+
+impl Default for EffectMap {
+    fn default() -> Self {
+        Self {
+            records: BTreeMap::new(),
+            losers: BTreeMap::new(),
+            unknown: BTreeSet::new(),
+            losers_truncated: false,
+            truncated: false,
+            bytes: 0,
+            byte_limit: crate::unify::MAX_PROVENANCE_BYTES,
+        }
+    }
 }
 
 impl EffectMap {
@@ -254,7 +291,12 @@ impl EffectMap {
     /// is a positive empty claim. A truncated map is `Unknown` for every
     /// path, never a partial guess.
     pub fn view(&self, path: &str) -> EffectsView {
-        if self.truncated || self.unknown.contains(path) {
+        if self.truncated
+            || self
+                .unknown
+                .iter()
+                .any(|unknown| contracts::path_matches(unknown, path))
+        {
             return EffectsView::Unknown;
         }
         let best = self
@@ -263,6 +305,7 @@ impl EffectMap {
             .filter(|(record_path, _)| contracts::path_matches(record_path, path))
             .max_by_key(|(record_path, _)| record_path.len());
         match best {
+            Some((_, record)) if record.details_truncated => EffectsView::Unknown,
             Some((_, record)) => EffectsView::Known(record.clone()),
             None => EffectsView::Known(EffectRecord::empty()),
         }
@@ -338,6 +381,22 @@ impl EffectMap {
             .map(|(_, losers)| losers.as_slice())
     }
 
+    fn record_bytes(record: &EffectRecord) -> usize {
+        record.env.iter().map(String::len).sum::<usize>()
+            + record.includes.iter().map(String::len).sum::<usize>()
+            + record.profiles.iter().map(String::len).sum::<usize>()
+    }
+
+    fn try_charge(&mut self, path: &str, record: &EffectRecord) -> bool {
+        let bytes = path.len() + Self::record_bytes(record);
+        if self.bytes.saturating_add(bytes) > self.byte_limit {
+            self.truncated = true;
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
     fn insert(&mut self, path: &str, record: EffectRecord) {
         if record.is_empty() || self.truncated {
             return;
@@ -346,7 +405,28 @@ impl EffectMap {
             self.truncated = true;
             return;
         }
-        self.records.insert(bounded(path), record);
+        let key = bounded(path);
+        if !self.try_charge(&key, &record) {
+            return;
+        }
+        self.records.insert(key, record);
+    }
+
+    /// Insert a patch-owned record even when its effect set is empty: a
+    /// patched path is covered, and an empty set is a positive claim.
+    fn insert_force(&mut self, path: &str, record: EffectRecord) {
+        if self.truncated {
+            return;
+        }
+        if !self.records.contains_key(path) && self.records.len() >= MAX_EFFECT_PATHS {
+            self.truncated = true;
+            return;
+        }
+        let key = bounded(path);
+        if !self.try_charge(&key, &record) {
+            return;
+        }
+        self.records.insert(key, record);
     }
 }
 
@@ -364,17 +444,26 @@ fn node_effects(
         return EffectRecord::empty();
     }
     let mut record = EffectRecord::empty();
+    if profile.is_some_and(|profile| profile.node_is_secret(id)) {
+        record.set.insert(EffectSet::CONTAINS_SECRET);
+    }
     if let Some(node) = module.get(id) {
         match node {
-            Node::Env { name, .. } => {
+            Node::Env { name, default } => {
                 record.set.insert(EffectSet::READS_ENV);
                 record.env.insert(bounded(&redact_label(
                     profile,
                     &crate::eval::canonical_env_name(name),
                 )));
+                if let Some(default) = default {
+                    let child = node_effects(module, *default, memo, visiting, profile);
+                    record.union(&child);
+                }
             }
-            Node::Secret { .. } => {
+            Node::Secret { locator } => {
                 record.set.insert(EffectSet::CONTAINS_SECRET);
+                let child = node_effects(module, *locator, memo, visiting, profile);
+                record.union(&child);
             }
             Node::Literal(crate::ir::Value::String(text)) => {
                 // A plain copy of a secret value is material too: the
@@ -392,9 +481,12 @@ fn node_effects(
                 if material {
                     record.set.insert(EffectSet::CONTAINS_SECRET);
                 }
-                // The blob's own children carry no further effects, but
-                // the content-addressed value can be derived from a
-                // secret payload only through the profile.
+                // The media type and data are value-producing children;
+                // `blob(t, env.DATA)` reads env.
+                for child in [*data, *media_type] {
+                    let child_record = node_effects(module, child, memo, visiting, profile);
+                    record.union(&child_record);
+                }
             }
             _ => {
                 for child in crate::secret::node_children(node) {
@@ -448,6 +540,7 @@ fn loser_effects(
     module: &Module,
     path: &str,
     source: &MergeSource,
+    winner_priority: MergePriority,
     memo: &mut HashMap<NodeId, EffectRecord>,
     visiting: &mut HashSet<NodeId>,
     profile: Option<&SecretProfile>,
@@ -470,6 +563,15 @@ fn loser_effects(
             EffectsView::Known(record)
         }
         MergePriority::Default | MergePriority::Local => {
+            // A same-scale loser's node is the first candidate in the
+            // composed tree, i.e. the winner. Resolving it would report
+            // the winner's effects as the loser's: unknown, never a guess.
+            if !matches!(
+                winner_priority,
+                MergePriority::Profile | MergePriority::Include
+            ) {
+                return EffectsView::Unknown;
+            }
             let Some(root) = module.root else {
                 return EffectsView::Unknown;
             };
@@ -507,8 +609,31 @@ pub fn effect_map(
     let paths = module.value_paths();
     let mut memo: HashMap<NodeId, EffectRecord> = HashMap::new();
     let mut visiting: HashSet<NodeId> = HashSet::new();
+    // Patch directives own the written paths: a Set's value closure is
+    // the record; Remove/Rename writes are unknown. The tree node at a
+    // patched path may still be the pre-patch value.
+    let mut patch_sets: BTreeMap<String, NodeId> = BTreeMap::new();
+    let mut patched_paths: BTreeSet<String> = BTreeSet::new();
+    for id in &module.patches {
+        if let Some(Node::PatchDirective { op }) = module.get(*id) {
+            match op {
+                crate::ir::PatchOp::Set { path, value } => {
+                    patch_sets.insert(path.clone(), *value);
+                    patched_paths.insert(path.clone());
+                }
+                crate::ir::PatchOp::Remove { path } => {
+                    patched_paths.insert(path.clone());
+                }
+                crate::ir::PatchOp::Rename { from, to } => {
+                    patched_paths.insert(from.clone());
+                    patched_paths.insert(crate::ir::rename_destination(from, to));
+                }
+            }
+        }
+    }
     for (id, path) in &paths {
         let mut record = node_effects(module, *id, &mut memo, &mut visiting, profile);
+        let base_record = record.clone();
         // The winner's effects are the value's effects. For a merged
         // path the composed base node may be a loser; resolve the
         // winning profile/base node at this path instead. A profile
@@ -533,6 +658,15 @@ pub fn effect_map(
                                             &mut visiting,
                                             profile,
                                         );
+                                        // A container winner inherits the
+                                        // base table's untouched keys; their
+                                        // effects stay in the merged value.
+                                        if matches!(
+                                            module.get(node),
+                                            Some(Node::Table { .. }) | Some(Node::Array { .. })
+                                        ) {
+                                            record.union(&base_record);
+                                        }
                                         record.set.insert(EffectSet::CAME_FROM_PROFILE);
                                         record
                                             .profiles
@@ -542,6 +676,12 @@ pub fn effect_map(
                                         map.unknown.insert(path.clone());
                                         continue;
                                     }
+                                }
+                                if merge_record.agreed {
+                                    // Equal values keep the base's own
+                                    // effects (an env read can agree with a
+                                    // profile literal).
+                                    record.union(&base_record);
                                 }
                             }
                             MergePriority::Local | MergePriority::Default => {
@@ -567,13 +707,24 @@ pub fn effect_map(
             }
         }
         // Include fills that did not travel through a merge still came
-        // from the include named by the parser.
-        if let Some(source) = module.include_sources.get(path) {
-            record.set.insert(EffectSet::CAME_FROM_INCLUDE);
-            record.includes.insert(bounded(&redact_label(
-                profile,
-                include_label(&source.label),
-            )));
+        // from the include named by the parser. A profile/local winner
+        // means the include is a loser: its attribution must not taint
+        // the winner (design §4.2).
+        let include_winner = !patched_paths.contains(path)
+            && match merges {
+                None => true,
+                Some(merges) if merges.truncated() => true,
+                Some(merges) => deepest_merge(merges, path)
+                    .is_none_or(|(_, record)| record.winner.priority == MergePriority::Include),
+            };
+        if include_winner {
+            if let Some(source) = module.include_sources.get(path) {
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                record.includes.insert(bounded(&redact_label(
+                    profile,
+                    include_label(&source.label),
+                )));
+            }
         }
         // L-P21's deepest-record rule names the winner for merged paths.
         if let Some(merges) = merges {
@@ -611,7 +762,55 @@ pub fn effect_map(
                     .insert(bounded(&redact_label(profile, name)));
             }
         }
+        if profile.is_some_and(|profile| profile.path_is_secret(path)) {
+            record.set.insert(EffectSet::CONTAINS_SECRET);
+        }
         map.insert(path, record);
+    }
+    // A profile can introduce a path the base tree does not contain, so
+    // it is absent from `value_paths`. The layer map names it; resolve
+    // the profile node and record it (an empty set is a positive claim).
+    for (path, layer) in layers {
+        if map.records.contains_key(path) {
+            continue;
+        }
+        let Some(name) = layer.strip_prefix("profile:") else {
+            continue;
+        };
+        let resolved = module
+            .profiles
+            .get(name)
+            .and_then(|root| resolve_at(module, *root, path));
+        match resolved {
+            Some(node) => {
+                let mut record = node_effects(module, node, &mut memo, &mut visiting, profile);
+                record.set.insert(EffectSet::CAME_FROM_PROFILE);
+                record
+                    .profiles
+                    .insert(bounded(&redact_label(profile, name)));
+                if profile.is_some_and(|profile| profile.path_is_secret(path)) {
+                    record.set.insert(EffectSet::CONTAINS_SECRET);
+                }
+                map.insert_force(path, record);
+            }
+            None => {
+                map.unknown.insert(path.clone());
+            }
+        }
+    }
+    // Patch-owned paths override the composed tree node, including an
+    // empty record (a positive claim). Remove/Rename writes are unknown.
+    for (path, value) in &patch_sets {
+        let mut record = node_effects(module, *value, &mut memo, &mut visiting, profile);
+        if profile.is_some_and(|profile| profile.path_is_secret(path)) {
+            record.set.insert(EffectSet::CONTAINS_SECRET);
+        }
+        map.insert_force(path, record);
+    }
+    for path in &patched_paths {
+        if !patch_sets.contains_key(path) {
+            map.unknown.insert(path.clone());
+        }
     }
     // Losing sides: profile and base losers are walked post-hoc from
     // the module graph; include losers are `Unknown` with their source
@@ -638,7 +837,15 @@ pub fn effect_map(
                     let effects = if merges.is_patched(path) {
                         EffectsView::Unknown
                     } else {
-                        loser_effects(module, path, source, &mut memo, &mut visiting, profile)
+                        loser_effects(
+                            module,
+                            path,
+                            source,
+                            record.winner.priority,
+                            &mut memo,
+                            &mut visiting,
+                            profile,
+                        )
                     };
                     losers.push(LoserEffects {
                         source: redact_source(profile, source),
@@ -648,33 +855,6 @@ pub fn effect_map(
                 map.losers.insert(bounded(path), losers);
             }
         }
-    }
-    // A local body that replaced an include-derived value masks the
-    // include pair (L-P09), so no `MergeRecord` names the include. The
-    // parser still knows the source; report it as an unknown loser with
-    // its attribution, exactly as an unrecoverable include loser.
-    for (path, source) in &module.include_sources {
-        if !module.replaced_paths.contains(path) {
-            continue;
-        }
-        if map.losers.get(path).is_some_and(|losers| {
-            losers
-                .iter()
-                .any(|loser| loser.source.priority == MergePriority::Include)
-        }) {
-            continue;
-        }
-        if map.losers.len() >= MAX_EFFECT_PATHS {
-            map.losers_truncated = true;
-            break;
-        }
-        map.losers
-            .entry(path.clone())
-            .or_default()
-            .push(LoserEffects {
-                source: redact_source(profile, source),
-                effects: EffectsView::Unknown,
-            });
     }
     // A truncated provenance map makes every effect unknown: a dropped
     // deeper record could hide an env read or a secret.
@@ -821,6 +1001,103 @@ mod tests {
         let map = effect_map(&module, &layers, Some(&merges), Some(&profile));
         match map.view("copy") {
             EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
+            }
+            EffectsView::Unknown => panic!("covered"),
+        }
+    }
+
+    fn map_with_env(src: &str, var: &str, value: &str) -> EffectMap {
+        let module = parse(src);
+        let engine = crate::eval::Engine::hermetic()
+            .with_env(HashMap::from([(var.to_string(), value.to_string())]));
+        let (_value, _diags, layers, merges, seeds) = engine
+            .evaluate_with_layers_merges_and_seeds(&module)
+            .expect("evaluate");
+        let profile = SecretProfile::for_engine(&module, &engine, &seeds);
+        effect_map(&module, &layers, Some(&merges), Some(&profile))
+    }
+
+    #[test]
+    fn profile_selected_env_secret_carries_contains_secret() {
+        let map = map_with_env(
+            "p = env.R12PROF\nk = secret(p)\nactive_profile = \"prod\"\nprofile \"prod\" { extra = p }\n",
+            "R12PROF",
+            "ENVSECRET-prof",
+        );
+        match map.view("extra") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
+            }
+            EffectsView::Unknown => panic!("covered"),
+        }
+    }
+
+    #[test]
+    fn patched_secret_carries_contains_secret() {
+        let map = map_with_env(
+            "p = env.R12PASS\nk = secret(p)\n@patch(\"out\", p)\nout = \"original\"\n",
+            "R12PASS",
+            "ENVSECRET-patch",
+        );
+        match map.view("out") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
+                assert!(record.set.contains(EffectSet::READS_ENV));
+            }
+            EffectsView::Unknown => panic!("the patch value is covered"),
+        }
+    }
+
+    #[test]
+    fn a_profile_container_keeps_inherited_base_env_effects() {
+        let map = map_with_env(
+            "server = { host = env.H }\nactive_profile = \"prod\"\nprofile \"prod\" { server = { port = 1 } }\n",
+            "H",
+            "base.example",
+        );
+        match map.view("server") {
+            EffectsView::Known(record) => {
+                assert!(
+                    record.set.contains(EffectSet::READS_ENV),
+                    "the inherited host env remains in the merged table"
+                );
+            }
+            EffectsView::Unknown => panic!("covered"),
+        }
+    }
+
+    #[test]
+    fn an_agreed_env_profile_union_keeps_reads_env() {
+        let map = map_with_env(
+            "x = env.H\nactive_profile = \"prod\"\nprofile \"prod\" { x = \"9\" }\n",
+            "H",
+            "9",
+        );
+        match map.view("x") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::READS_ENV));
+            }
+            EffectsView::Unknown => panic!("covered"),
+        }
+    }
+
+    #[test]
+    fn env_default_and_secret_locator_union_their_children() {
+        let map = map_with_env(
+            "a = env.MISSING ?: secret(\"fallback\")\nb = secret(env.P)\n",
+            "P",
+            "runtime-secret",
+        );
+        match map.view("a") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
+            }
+            EffectsView::Unknown => panic!("covered"),
+        }
+        match map.view("b") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::READS_ENV));
                 assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
             }
             EffectsView::Unknown => panic!("covered"),

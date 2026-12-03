@@ -47,7 +47,8 @@ before or after evaluation.
 |---|---|
 | `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
 | `read-secrets` | Any evaluation of a document that can read an environment value or construct a secret. The evaluator pre-scans the arena and refuses with E049 when absent |
-| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `why`, `inspect`, `explain`, `schema`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify`, `debug --trace-replay` and its queries (source-backed `debug` modes evaluate, so they need `evaluate`) |
+| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `inspect`, `explain`, `schema`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify`, `debug --trace-replay` and its queries (source-backed `debug` modes evaluate, so they need `evaluate`) |
+| `evaluate` | Evaluation surfaces. `why` evaluates under a bounded budget to derive its effect/loser record, so it needs `evaluate` (and `read-secrets` when the document reads env or a secret); it is no longer inspect-only |
 | `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `debug --trace` (also `evaluate` and `inspect`: it evaluates and the envelope grants inspect), `fetch --out`, `publish` (the registry write)) |
 | `sign` | `sign`, `keygen`, `publish` (the publication signature). Verification is public and needs no authority |
 
@@ -83,6 +84,7 @@ payload:
 | `profile` | optional string | The effective **document** profile selector (a different domain from `envelope.profile`, the budget profile; see §1) |
 | `mode` | optional `"config"` or `"data"` | The evaluated mode (closed set). **Required for a clean outcome** |
 | `budget` | optional object | The **resolved limits** used for evaluation (the envelope's top-level `budget` is observed usage/headroom). **Required for a clean outcome**, with all seven fields: `nodes`, `depth`, `array_len`, `keys`, `wall_ms`, `value_size`, `total_size`, each a positive integer |
+| `effects` | optional object or `"unknown"` | L-P45: the result's effect set - `{set, reads-env, contains-secret, came-from-include, came-from-profile}` with bounded labels, never a value. `"unknown"` when the recorder was absent, truncated, or the outcome failed. A trace payload is a recorded debug walk, not an evaluated document result, so its receipt carries no `effects` |
 | `diagnostics` | optional array of strings | Stable diagnostic codes (the audit file carries the full objects); never values |
 | `include_resolutions` | optional array | `{path, resolved, sha256, source}` when includes were resolved |
 | `applied` | optional array | L-P41: the commit set a repair receipt describes: `{kind, path, status, side_effects?, proof?}` entries. Paths, kinds, statuses, and proof codes/paths only — a repair directive can carry a value, so the directive text and every value are omitted. On a failed repair receipt it records the refused/attempted set |

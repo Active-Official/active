@@ -11709,6 +11709,60 @@ fn effects_why_shows_a_base_loser_env_effects() {
 }
 
 #[test]
+fn effects_failed_envelope_reports_unknown() {
+    let dir = trace_dir("effects-failed-envelope");
+    let doc = dir.join("bad.active");
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(
+        &doc,
+        "active_mode = \"data\"\nschema = { port = Int }\nport = \"x\"\n",
+    )
+    .expect("doc");
+    let out = active()
+        .args(["eval", "--envelope"])
+        .arg(&envelope_path)
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success(), "a schema violation fails the eval");
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("read"))
+            .expect("json");
+    assert_eq!(envelope["receipt"]["outcome"], "failed");
+    assert_eq!(envelope["receipt"]["effects"], "unknown");
+}
+
+#[test]
+fn effects_why_needs_evaluate_authority() {
+    let dir = trace_dir("effects-why-auth");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "a = 1\nb = a\n").expect("doc");
+    let refused = active()
+        .args(["why", "b"])
+        .arg(&doc)
+        .args(["--capability", "inspect"])
+        .output()
+        .expect("run active");
+    assert!(!refused.status.success(), "why evaluates for effects");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("E049"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let allowed = active()
+        .args(["why", "b"])
+        .arg(&doc)
+        .args(["--capability", "evaluate"])
+        .output()
+        .expect("run active");
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
 fn effects_inspect_carries_env_and_secret_records() {
     let dir = trace_dir("effects-inspect");
     let env_doc = dir.join("env.active");

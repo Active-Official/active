@@ -378,6 +378,33 @@ pub fn render_text(report: &JsonValue) -> String {
     if let Some(layer) = report.get("layer").and_then(JsonValue::as_str) {
         out.push_str(&format!("  layer: {layer}\n"));
     }
+    if let Some(effects) = report.get("effects") {
+        match effects {
+            JsonValue::String(text) => out.push_str(&format!("  effects: {text}\n")),
+            JsonValue::Object(map) => {
+                let set = map
+                    .get("set")
+                    .and_then(JsonValue::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(JsonValue::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!("  effects: {set}\n"));
+                for name in ["reads-env", "came-from-include", "came-from-profile"] {
+                    if let Some(items) = map.get(name).and_then(JsonValue::as_array) {
+                        for item in items.iter().filter_map(JsonValue::as_str) {
+                            out.push_str(&format!("  {name}: {item}\n"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if let Some(merge) = report.get("merge") {
         let source_text = |source: &JsonValue| {
             format!(

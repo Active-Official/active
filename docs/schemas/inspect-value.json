@@ -2,7 +2,16 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Active value inspection export",
   "type": "object",
-  "required": ["version", "path", "kind", "tainted", "value", "size_bytes", "dependencies"],
+  "required": [
+    "version",
+    "path",
+    "kind",
+    "tainted",
+    "value",
+    "size_bytes",
+    "dependencies",
+    "effects"
+  ],
   "properties": {
     "version": { "const": 2 },
     "path": { "type": "string" },
@@ -27,6 +36,42 @@
         "losers_truncated": { "type": "boolean" }
       },
       "additionalProperties": false
+    },
+    "effects": {
+      "description": "L-P45 effect record for this path; the string `unknown` means the recorder did not cover it",
+      "oneOf": [
+        { "type": "string", "enum": ["unknown"] },
+        {
+          "type": "object",
+          "required": [
+            "set",
+            "reads-env",
+            "contains-secret",
+            "came-from-include",
+            "came-from-profile"
+          ],
+          "properties": {
+            "set": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "reads-env",
+                  "contains-secret",
+                  "came-from-include",
+                  "came-from-profile"
+                ]
+              }
+            },
+            "reads-env": { "type": "array", "items": { "type": "string" } },
+            "contains-secret": { "type": "array", "items": { "type": "string" } },
+            "came-from-include": { "type": "array", "items": { "type": "string" } },
+            "came-from-profile": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "tainted": { "type": "boolean" },
     "value": {},

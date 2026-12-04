@@ -204,6 +204,14 @@ OpenAPI `default`, the `required` flag in `schema inspect` and
 dynamic default (an env read, a reference, arithmetic) is not static
 and counts as required.
 
+A default that is material under the secret profile never emits the
+secret. JSON Schema and OpenAPI omit a default whose **value** is
+material (a marker is not a usable contract); an object default whose
+value is benign but whose **key** is material is emitted with the key
+redacted by the identity rule (`spec/secrets.md` §3). Terraform refuses
+a material default, Zod keeps the field optional, and non-material
+defaults are unchanged (SOLID-011).
+
 Type mapping (SS = ACTIVE schema type):
 
 | SS | JSON Schema | TypeScript | Go | Rust serde |

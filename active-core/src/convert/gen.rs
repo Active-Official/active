@@ -299,7 +299,29 @@ fn default_is_material(profile: &crate::secret::SecretProfile, value: &JsonValue
     match value {
         JsonValue::String(text) => profile.blob_identity_is_material(text),
         JsonValue::Array(items) => items.iter().any(|item| default_is_material(profile, item)),
-        JsonValue::Object(map) => map.values().any(|item| default_is_material(profile, item)),
+        // SOLID-011: an object key is a copy like any value. Identity
+        // redaction decides a key, so a short secret is caught only as a
+        // whole segment/token (not as a letter inside an unrelated word).
+        JsonValue::Object(map) => map.iter().any(|(key, item)| {
+            profile.redact_identity(key) != key.as_str() || default_is_material(profile, item)
+        }),
+        _ => false,
+    }
+}
+
+/// Materiality of the default's *values* only. JSON Schema omits a
+/// default whose value is material (a marker is not a usable contract),
+/// but a key-only material default is emitted with the key redacted
+/// (SOLID-011), so the two decisions need different predicates.
+fn default_has_material_value(profile: &crate::secret::SecretProfile, value: &JsonValue) -> bool {
+    match value {
+        JsonValue::String(text) => profile.blob_identity_is_material(text),
+        JsonValue::Array(items) => items
+            .iter()
+            .any(|item| default_has_material_value(profile, item)),
+        JsonValue::Object(map) => map
+            .values()
+            .any(|item| default_has_material_value(profile, item)),
         _ => false,
     }
 }
@@ -317,7 +339,10 @@ fn redact_default_value(profile: &crate::secret::SecretProfile, value: JsonValue
         ),
         JsonValue::Object(map) => JsonValue::Object(
             map.into_iter()
-                .map(|(key, item)| (key, redact_default_value(profile, item)))
+                .map(|(key, item)| {
+                    let key = profile.redact_identity(&key);
+                    (key, redact_default_value(profile, item))
+                })
                 .collect(),
         ),
         other => other,
@@ -1162,9 +1187,11 @@ fn json_schema_field(
         ActiveType::Any => {}
     }
     if let Some(default) = literal_default(module, field) {
-        // A material default is not a usable contract value; omit it
-        // rather than emit a marker a consumer would fill.
-        if !default_is_material(profile, &default) {
+        // A value-material default is not a usable contract value; omit
+        // it rather than emit a marker a consumer would fill. A key-only
+        // material default is emitted with the key redacted, so the rest
+        // of the contract survives (SOLID-011).
+        if !default_has_material_value(profile, &default) {
             obj.insert(
                 "default".to_string(),
                 redact_default_value(profile, default),

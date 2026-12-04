@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: generated defaults redact material keys (SOLID-011)
+
+Schema generators now treat an object default's keys as copies, not just
+its values. A key-only material default is emitted with the key replaced
+by the identity marker (JSON Schema/OpenAPI), while a value-material
+default keeps the established omission policy; Terraform still refuses
+and Zod still keeps the field optional. Nested keys are redacted at any
+depth, empty and benign objects are unchanged. Normative:
+`spec/converters.md` §7.
+
 ### Audit: schema inspect redacts identity fields (SOLID-009)
 
 The INSPECT v2 document now redacts each entry's `path` and `name` with

@@ -1069,3 +1069,54 @@ fn table_and_array_defaults_are_static() {
     );
     assert!(schema.get("required").is_none(), "{schema}");
 }
+
+#[test]
+fn a_material_object_key_is_redacted_in_a_generated_default() {
+    // SOLID-011: the default's value is benign, but its key is a secret
+    // copy. Keep the default and redact the key.
+    let src = "s = secret(\"ab\")\nschema = { meta = Any(default = { ab = 1, ok = 2 }) }\nmeta = { ab = 1, ok = 2 }\n";
+    let module = parse(src, "material-key-default").expect("parse");
+    let schema = schema_to_json_schema(&module).expect("generate");
+    assert_eq!(
+        schema["properties"]["meta"]["default"],
+        serde_json::json!({"***SECRET***": 1, "ok": 2}),
+        "{schema}"
+    );
+}
+
+#[test]
+fn a_nested_material_object_key_is_redacted_in_a_generated_default() {
+    let src = "s = secret(\"ab\")\nschema = { meta = Any(default = { outer = { ab = 1 }, keep = 2 }) }\nmeta = { outer = { ab = 1 }, keep = 2 }\n";
+    let module = parse(src, "nested-material-key-default").expect("parse");
+    let schema = schema_to_json_schema(&module).expect("generate");
+    assert_eq!(
+        schema["properties"]["meta"]["default"],
+        serde_json::json!({"outer": {"***SECRET***": 1}, "keep": 2}),
+        "{schema}"
+    );
+}
+
+#[test]
+fn a_value_material_default_is_still_omitted() {
+    // A material value keeps the established policy: the default is not
+    // a usable contract, so it is absent (not a marker).
+    let src = "s = secret(\"ab\")\nschema = { meta = Any(default = { ab = \"ab\" }) }\nmeta = { ab = \"ab\" }\n";
+    let module = parse(src, "value-material-default").expect("parse");
+    let schema = schema_to_json_schema(&module).expect("generate");
+    assert!(
+        schema["properties"]["meta"].get("default").is_none(),
+        "{schema}"
+    );
+}
+
+#[test]
+fn a_benign_object_default_is_unchanged() {
+    let src = "schema = { meta = Any(default = { flag = true, count = 2 }) }\nmeta = { flag = true, count = 2 }\n";
+    let module = parse(src, "benign-object-default").expect("parse");
+    let schema = schema_to_json_schema(&module).expect("generate");
+    assert_eq!(
+        schema["properties"]["meta"]["default"],
+        serde_json::json!({"flag": true, "count": 2}),
+        "{schema}"
+    );
+}

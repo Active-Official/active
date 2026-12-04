@@ -11710,6 +11710,88 @@ fn effects_why_shows_a_base_loser_env_effects() {
 }
 
 #[test]
+fn gas_budget_explain_bill_sums_to_total() {
+    let dir = trace_dir("gas-budget");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "port = 8080\nhost = \"example\"\n").expect("doc");
+    let out = active()
+        .args(["budget", "explain", "--from"])
+        .arg(&doc)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("budget json");
+    let gas = &report["gas"];
+    assert_eq!(gas["unit"], "dp-unit");
+    let total = gas["total"].as_u64().expect("gas total");
+    assert_eq!(
+        total,
+        gas["parse"].as_u64().unwrap_or(0)
+            + gas["resolve"].as_u64().unwrap_or(0)
+            + gas["materialise"].as_u64().unwrap_or(0)
+    );
+    let bill = &gas["bill"];
+    let ranked: u64 = bill["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node["charged_units"].as_u64())
+        .sum();
+    assert_eq!(
+        total,
+        ranked
+            + bill["parse"].as_u64().unwrap_or(0)
+            + bill["resolve"].as_u64().unwrap_or(0)
+            + bill["dynamic"].as_u64().unwrap_or(0)
+            + bill["other"].as_u64().unwrap_or(0),
+        "the bill sums to the total"
+    );
+    let text = active()
+        .args(["budget", "explain", "--from"])
+        .arg(&doc)
+        .args(["--format", "text"])
+        .output()
+        .expect("run active");
+    assert!(text.status.success());
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("gas (dp-unit)"),
+        "{}",
+        String::from_utf8_lossy(&text.stdout)
+    );
+}
+
+#[test]
+fn gas_envelope_receipt_carries_the_reading() {
+    let dir = trace_dir("gas-envelope");
+    let doc = dir.join("data.active");
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(&doc, "active_mode = \"data\"\nport = 8080\n").expect("doc");
+    let out = active()
+        .args(["eval", "--envelope"])
+        .arg(&envelope_path)
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("read"))
+            .expect("json");
+    let gas = &envelope["receipt"]["gas"];
+    let total = gas["total"].as_u64().expect("receipt gas total");
+    assert!(total > 0, "{envelope}");
+    assert_eq!(gas["bill"]["total"], total);
+}
+
+#[test]
 fn effects_failed_envelope_reports_unknown() {
     let dir = trace_dir("effects-failed-envelope");
     let doc = dir.join("bad.active");

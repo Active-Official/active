@@ -2,7 +2,17 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Active budget dashboard export",
   "type": "object",
-  "required": ["version", "mode", "limits", "usage", "headroom", "warnings", "cost_model", "charge"],
+  "required": [
+    "version",
+    "mode",
+    "limits",
+    "usage",
+    "headroom",
+    "warnings",
+    "cost_model",
+    "gas",
+    "charge"
+  ],
   "properties": {
     "version": { "const": 1 },
     "mode": { "enum": ["config", "data"] },
@@ -56,6 +66,82 @@
           }
         },
         "truncated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "gas": {
+      "type": "object",
+      "required": [
+        "unit",
+        "table",
+        "parse",
+        "resolve",
+        "materialise",
+        "total",
+        "limit",
+        "bill"
+      ],
+      "properties": {
+        "unit": { "const": "dp-unit" },
+        "table": {
+          "type": "object",
+          "required": ["parse", "resolve", "materialise"],
+          "properties": {
+            "parse": { "const": "per_byte" },
+            "resolve": { "const": "per_edge" },
+            "materialise": { "const": "per_value" }
+          },
+          "additionalProperties": false
+        },
+        "parse": { "type": "integer", "minimum": 0 },
+        "resolve": { "type": "integer", "minimum": 0 },
+        "materialise": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "limit": { "type": ["integer", "null"], "minimum": 0 },
+        "bill": {
+          "type": "object",
+          "required": [
+            "nodes",
+            "parse",
+            "resolve",
+            "dynamic",
+            "other",
+            "total",
+            "truncated"
+          ],
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "node",
+                  "class",
+                  "depth",
+                  "charged_units",
+                  "reason"
+                ],
+                "properties": {
+                  "path": { "type": ["string", "null"] },
+                  "node": { "type": "integer", "minimum": 0 },
+                  "class": { "enum": ["literal", "alias", "computed"] },
+                  "depth": { "type": "integer", "minimum": 0 },
+                  "charged_units": { "type": "integer", "minimum": 0 },
+                  "reason": { "type": "string" }
+                },
+                "additionalProperties": false
+              }
+            },
+            "parse": { "type": "integer", "minimum": 0 },
+            "resolve": { "type": "integer", "minimum": 0 },
+            "dynamic": { "type": "integer", "minimum": 0 },
+            "other": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
       },
       "additionalProperties": false
     },

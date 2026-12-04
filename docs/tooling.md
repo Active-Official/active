@@ -70,6 +70,14 @@ with no effects has an empty `set`; a path the recorder did not cover
 reports the string `"unknown"`, never an empty claim. If the record says
 `contains-secret`, the report's value must already be redacted; a raw
 material value refused at that boundary is **E053**.
+`active budget explain` carries a `gas` object (L-P64,
+`spec/budgets.md` §2d): one DP unit, a parse/resolve/materialise table,
+the run's deterministic total, the effective ceiling, and a bounded
+top-256 bill whose rows plus `parse`, `resolve`, `dynamic`, and `other`
+sum to the total. The text form prints the total, the ceiling, and the
+top five bill rows. Gas is a reading of the shipped cost model, not a
+second budget; overruns remain X001-X006 and their receipt carries the
+same object.
 `active why` carries the same effects for the winner plus a `losers`
 array: a profile/base loser shows its resolved effects, an include
 loser shows `"unknown"` with its label/file/line, and the merged value

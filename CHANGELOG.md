@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### L-P64: gas metering (deterministic cost semantics)
+
+`active budget explain` now carries a `gas` object: one DP unit, the
+parse-per-byte / resolve-per-edge / materialise-per-value table, a
+deterministic total, the effective ceiling, and a bounded top-256 bill
+whose rows plus `parse`, `resolve`, `dynamic`, and `other` sum to the
+total. Gas is a reading of the shipped cost model and accountant, not a
+second budget; wall clock is never a term. X001-X006 overruns carry the
+same object in the failure receipt, and success envelopes carry it in
+the v2 receipt. Normative: `spec/budgets.md` §2d,
+`spec/tool-result-envelope.md` §1.1; docs: `docs/tooling.md` budget
+explain. No new diagnostic code, no version bump.
+
 ### L-P45: env/secret/include/profile effects
 
 Evaluation now records a closed four-effect set per value path -

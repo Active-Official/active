@@ -6,7 +6,7 @@
 use serde_json::{json, Value as JsonValue};
 use std::collections::HashSet;
 
-use crate::eval::cost::cost_model;
+use crate::eval::cost::{cost_model, gas_model, GasModel};
 use crate::eval::{ChargeReport, CostClass, CostModel, Demand};
 use crate::ir::{Module, Value};
 use crate::Budget;
@@ -309,6 +309,9 @@ fn budget_data_with_redactor(
         .collect();
     // L-P40 §3.2: the cost report for the demand that produced this run.
     let cost = cost_model(module, &budget, demand, profile);
+    // L-P64: one gas unit, one table, one bill - a reading of the same
+    // cost model and accountant, never a second budget.
+    let gas = gas_model(module, &budget, demand, profile, charge);
     json!({
         "version": 1,
         "mode": match module.mode {
@@ -342,6 +345,7 @@ fn budget_data_with_redactor(
         },
         "warnings": warnings,
         "cost_model": cost_model_json(&cost, profile),
+        "gas": gas_json(&gas, profile),
         // L-P40 §3.4: what the run that produced `value` spent. `total`
         // is the demand's DP seed plus the measured dynamic growth the
         // walk charged; `limit` is the effective `max_total_value_size`
@@ -377,8 +381,26 @@ fn cost_model_json(model: &CostModel, profile: &crate::secret::SecretProfile) ->
             })
         })
         .collect();
-    let nodes: Vec<JsonValue> = model
-        .top
+    let nodes = cost_nodes_json(&model.top, profile);
+    json!({
+        "demand": JsonValue::String(match &model.demand {
+            Some(path) => profile.redact_path(path),
+            None => "all".to_string(),
+        }),
+        "scope_nodes": model.scope_nodes,
+        "classes": classes,
+        "nodes": nodes,
+        "truncated": model.truncated,
+    })
+}
+
+/// Redacted JSON for a bounded node ranking, shared by the cost model
+/// and the gas bill so the two views print the same rows.
+fn cost_nodes_json(
+    nodes: &[crate::eval::cost::CostNode],
+    profile: &crate::secret::SecretProfile,
+) -> Vec<JsonValue> {
+    nodes
         .iter()
         .map(|node| {
             json!({
@@ -393,16 +415,38 @@ fn cost_model_json(model: &CostModel, profile: &crate::secret::SecretProfile) ->
                 "reason": node.reason,
             })
         })
-        .collect();
+        .collect()
+}
+
+/// L-P64 gas view. Every number is deterministic: parse bytes, scoped
+/// graph edges, and the accountant's DP/dynamic total. The bill's rows
+/// plus `parse`, `resolve`, `dynamic`, and `other` sum to `total`.
+pub fn gas_json(gas: &GasModel, profile: &crate::secret::SecretProfile) -> JsonValue {
     json!({
-        "demand": JsonValue::String(match &model.demand {
-            Some(path) => profile.redact_path(path),
-            None => "all".to_string(),
-        }),
-        "scope_nodes": model.scope_nodes,
-        "classes": classes,
-        "nodes": nodes,
-        "truncated": model.truncated,
+        "unit": gas.unit,
+        "table": {
+            "parse": "per_byte",
+            "resolve": "per_edge",
+            "materialise": "per_value",
+        },
+        "parse": gas.parse_units,
+        "resolve": gas.resolve_units,
+        "materialise": gas.materialise_units,
+        "total": gas.total,
+        "limit": if Budget::is_unlimited(gas.limit) {
+            JsonValue::Null
+        } else {
+            json!(gas.limit)
+        },
+        "bill": {
+            "nodes": cost_nodes_json(&gas.nodes, profile),
+            "parse": gas.parse_units,
+            "resolve": gas.resolve_units,
+            "dynamic": gas.dynamic_units,
+            "other": gas.other_units,
+            "total": gas.total,
+            "truncated": gas.truncated,
+        },
     })
 }
 

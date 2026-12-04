@@ -74,6 +74,9 @@ pub struct CostModel {
     /// of the dashboard's `usage.nodes`, which is the whole-document
     /// arena length (the X001 observation).
     pub scope_nodes: u64,
+    /// Graph edges with both endpoints in the demand scope. L-P64's
+    /// resolve cost is one unit per such edge.
+    pub scope_edges: u64,
     /// Nodes per class, indexed by class (0, 1, 2).
     pub class_counts: [u64; 3],
     /// Sum of charged units per class, same indexing.
@@ -124,9 +127,25 @@ fn cost_model_for(
     // `member_count` is `None` for the whole document, so the whole
     // arena is the scope; for a cone it is the closure size.
     let scope_nodes = closure.member_count().unwrap_or(n) as u64;
+    let scope_edges = match closure {
+        Closure::All => module.graph.edge_count() as u64,
+        Closure::Cone { members, .. } => module
+            .graph
+            .edge_indices()
+            .filter(|edge| {
+                let Some((a, b)) = module.graph.edge_endpoints(*edge) else {
+                    return false;
+                };
+                let a = module.graph[a].0 as usize;
+                let b = module.graph[b].0 as usize;
+                members.get(a).copied().unwrap_or(false) && members.get(b).copied().unwrap_or(false)
+            })
+            .count() as u64,
+    };
     let empty = |demand: Option<String>| CostModel {
         demand,
         scope_nodes,
+        scope_edges,
         class_counts: [0; 3],
         class_units: [0; 3],
         truncated: false,
@@ -246,10 +265,73 @@ fn cost_model_for(
     CostModel {
         demand,
         scope_nodes,
+        scope_edges,
         class_counts,
         class_units,
         truncated,
         top,
+    }
+}
+
+/// L-P64's gas reading of the shipped cost model. The unit is the DP
+/// unit; parse is one per authored source byte, resolve one per scoped
+/// graph edge, and materialise is the run's DP seed plus measured
+/// dynamic growth (`ChargeReport::total`, or the static DP total when a
+/// caller ran no accountant). The node bill is the cost model's
+/// bounded top-256 ranking; `other_units` carries the ranked-out static
+/// units so the bill always sums to `total`.
+#[derive(Debug, Clone)]
+pub struct GasModel {
+    pub unit: &'static str,
+    pub parse_units: u64,
+    pub resolve_units: u64,
+    pub materialise_units: u64,
+    pub total: u64,
+    pub limit: u64,
+    pub nodes: Vec<CostNode>,
+    pub other_units: u64,
+    pub dynamic_units: u64,
+    pub truncated: bool,
+}
+
+/// Build the gas reading for a demand. Deterministic by construction:
+/// every term comes from the module, the budget, or the accountant -
+/// never from a clock.
+pub fn gas_model(
+    module: &Module,
+    budget: &Budget,
+    demand: &Demand,
+    profile: &crate::secret::SecretProfile,
+    charge: Option<super::ChargeReport>,
+) -> GasModel {
+    let cost = cost_model(module, budget, demand, profile);
+    let parse_units = module.source_text.len() as u64;
+    let resolve_units = cost.scope_edges;
+    let static_units: u64 = cost.class_units.iter().sum();
+    let materialise_units = charge
+        .as_ref()
+        .map(|charge| charge.total)
+        .unwrap_or(static_units);
+    let dynamic_units = materialise_units.saturating_sub(static_units);
+    let ranked_units: u64 = cost.top.iter().map(|node| node.charged_units).sum();
+    let other_units = static_units.saturating_sub(ranked_units);
+    let total = parse_units
+        .saturating_add(resolve_units)
+        .saturating_add(materialise_units);
+    let limit = charge
+        .map(|charge| charge.limit)
+        .unwrap_or_else(|| budget.resolve().max_total_value_size);
+    GasModel {
+        unit: "dp-unit",
+        parse_units,
+        resolve_units,
+        materialise_units,
+        total,
+        limit,
+        nodes: cost.top,
+        other_units,
+        dynamic_units,
+        truncated: cost.truncated,
     }
 }
 
@@ -348,6 +430,34 @@ mod tests {
 
     fn profile(module: &Module) -> crate::secret::SecretProfile {
         crate::secret::SecretProfile::analyze_with_profile(module, None)
+    }
+
+    #[test]
+    fn gas_reading_sums_to_its_total_and_is_deterministic() {
+        let m = module("port = 8080\nhost = \"example\"\n");
+        let p = profile(&m);
+        let budget = Budget::default();
+        let first = gas_model(&m, &budget, &Demand::All, &p, None);
+        let second = gas_model(&m, &budget, &Demand::All, &p, None);
+        assert_eq!(first.total, second.total, "gas is machine-independent");
+        assert_eq!(
+            first.total,
+            first
+                .parse_units
+                .saturating_add(first.resolve_units)
+                .saturating_add(first.materialise_units)
+        );
+        let ranked: u64 = first.nodes.iter().map(|node| node.charged_units).sum();
+        assert_eq!(
+            first.total,
+            ranked
+                .saturating_add(first.other_units)
+                .saturating_add(first.parse_units)
+                .saturating_add(first.resolve_units)
+                .saturating_add(first.dynamic_units),
+            "the bill sums to the total"
+        );
+        assert_eq!(first.unit, "dp-unit");
     }
 
     #[test]

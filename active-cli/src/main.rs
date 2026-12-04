@@ -2906,6 +2906,19 @@ fn serve_failure_receipt(
         "effects".into(),
         serde_json::Value::String("unknown".to_string()),
     );
+    // L-P64: the overrun receipt carries the deterministic gas reading
+    // (cost, ceiling, bounded bill), not a timeout in disguise.
+    if let Some(module) = module {
+        let profile = active_core::secret::SecretProfile::analyze(module);
+        let gas = active_core::eval::cost::gas_model(
+            module,
+            budget,
+            &active_core::Demand::All,
+            &profile,
+            None,
+        );
+        map.insert("gas".into(), active_core::viz::gas_json(&gas, &profile));
+    }
     serde_json::Value::Object(map)
 }
 
@@ -7004,6 +7017,18 @@ fn main() -> anyhow::Result<()> {
                 // L-P45: the receipt is the provenance record; carry the
                 // result's effect set (unknown when the run could not
                 // record one, never absent).
+                // L-P64: the receipt carries the deterministic gas
+                // reading; the envelope run has no accountant report, so
+                // materialise is the static DP total (documented).
+                let gas_profile = active_core::secret::SecretProfile::analyze(&module);
+                let gas = active_core::eval::cost::gas_model(
+                    &module,
+                    &engine.budget,
+                    &active_core::Demand::All,
+                    &gas_profile,
+                    None,
+                );
+                receipt.insert("gas".into(), active_core::viz::gas_json(&gas, &gas_profile));
                 receipt.insert(
                     "effects".into(),
                     if envelope_failed {
@@ -7886,6 +7911,35 @@ fn main() -> anyhow::Result<()> {
                 // A ceiling disabled by the `UNLIMITED` sentinel reads as a
                 // statement about that run rather than as a confusing
                 // `of 18446744073709551615`.
+                // L-P64: one gas unit, one table, one bounded bill.
+                let gas = &data["gas"];
+                let gas_limit = &gas["limit"];
+                let limit_text = if gas_limit.is_null() {
+                    "none".to_string()
+                } else {
+                    gas_limit.to_string()
+                };
+                outln!(
+                    "gas ({}): {} (parse {}, resolve {}, materialise {}); ceiling {}",
+                    gas["unit"].as_str().unwrap_or("dp-unit"),
+                    gas["total"],
+                    gas["parse"],
+                    gas["resolve"],
+                    gas["materialise"],
+                    limit_text,
+                );
+                let bill = &gas["bill"];
+                for node in bill["nodes"].as_array().into_iter().flatten().take(5) {
+                    outln!(
+                        "  {:<10} {} units  {}",
+                        node["class"].as_str().unwrap_or("?"),
+                        node["charged_units"],
+                        node["path"].as_str().unwrap_or("(internal)"),
+                    );
+                }
+                if bill["truncated"].as_bool().unwrap_or(false) {
+                    outln!("  (gas bill truncated to the top 256)");
+                }
                 match data.get("charge") {
                     Some(c) if !c.is_null() => {
                         let limit = c["limit"].as_u64().unwrap_or(0);

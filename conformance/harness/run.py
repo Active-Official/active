@@ -12,6 +12,7 @@ registry   L-P31 registry protocol via `cargo test -p active-cli --test registry
   debug-cli  L-P51 trace envelope + queries via `cargo test -p active-cli --test cli lp51_`
   effects    L-P45 effect map + losers via `cargo test -p active-core --lib effects::`
   effects-cli L-P45 inspect/why/receipt surfaces via `cargo test -p active-cli --test cli effects_`
+  gas        L-P64 gas reading/bill via `cargo test -p active-cli --test cli gas_`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -131,6 +132,14 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         # v2 receipt union.
         "effects-cli",
         ["cargo", "test", "-p", "active-cli", "--test", "cli", "effects_"],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
+        # L-P64: the deterministic gas reading and its bounded bill.
+        # Tier-2: reference-implementation tooling.
+        "gas",
+        ["cargo", "test", "-p", "active-cli", "--test", "cli", "gas_"],
         ROOT,
         r"^test result: ok\.",
     ),

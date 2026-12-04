@@ -260,6 +260,36 @@ would answer wrongly while looking complete. Explicit per-field
 `--max-*` limits do not change the trace bound; only a named profile
 does.
 
+## 2d. Gas metering (L-P64)
+
+The budget is the gas limit, stated in the unit the DP already counts
+(§2b). Gas is a **reading** of the shipped cost model and accountant,
+not a second budget: there is no new limit, no tunable weight, no cost
+DSL, and no machine-dependent term.
+
+| Step | Gas | Scope |
+|---|---|---|
+| parse | 1 per authored source byte | the module's `source_text` |
+| resolve | 1 per graph edge | the demand scope (whole document, or the cone's closure edges) |
+| materialise | per value: the DP seed plus measured dynamic growth | the run's `ChargeReport::total`, or the static DP total when a caller ran no accountant |
+
+`gas.total = parse + resolve + materialise`. The ceiling is the
+effective `max_total_value_size` (the `UNLIMITED` sentinel renders as
+`null`). The **bill** is the cost model's bounded top-256 node ranking
+plus four reconciliations: `parse`, `resolve`, `dynamic` (materialise
+minus the static DP total), and `other` (static units ranked out). The
+bill rows plus those four terms equal `gas.total`; the bill never
+exceeds 256 rows.
+
+Gas is deterministic: the same module, budget, demand, profile, and
+mode produce the same total and the same bill on every machine. Wall
+clock is never a gas term; `max_wall_ms` remains a host backstop
+(X002). An overrun remains an X001-X006 refusal (no new code): the
+failure receipt carries the `gas` object so the refusal is a bill, not
+a timeout. A success envelope receipt carries the same object; an
+envelope run has no accountant report, so its `materialise` is the
+static DP total.
+
 ## 3. Why wall-clock is special
 
 Counts are deterministic: same input always trips (or clears) the

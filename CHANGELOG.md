@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: validation reads the post-patch root for `requires` (SOLID-007)
+
+Schema validation's `requires` root fallback now reads the evaluated tree
+after patches, so a patch that enables or disables a root trigger changes
+the T004/T010 outcome exactly as an authored value would. The pre-patch
+arena map is still read for schema-owned arguments (bounds, defaults,
+a computed target), matching the full evaluation; when no patch ran the
+validator borrows the map entry at no cost. Normative:
+`spec/validation.md` §5.
+
 ### Audit: cone validation includes `requires` triggers (SOLID-005)
 
 A demand (cone) evaluation materialises the document field a literal

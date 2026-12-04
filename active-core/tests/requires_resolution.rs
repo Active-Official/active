@@ -119,3 +119,56 @@ fn a_cone_pulls_an_out_of_cone_root_trigger_into_validation() {
         cone.diagnostics
     );
 }
+
+#[test]
+fn a_patch_that_disables_a_root_trigger_trips_t010() {
+    // SOLID-007: `mode` is enabled before the patch, so the pre-patch
+    // root would clear the reverse check. The patched root disables it,
+    // so the present `a.x` must trip T010 like the full post-patch tree.
+    let src = "schema = {\n  mode = Bool,\n  a = Table { x = Int(requires = \"mode\") },\n}\nmode = true\na = { x = 1 }\n@patch(\"mode\", false)\n";
+    let module = parse(src, "patched-root-disable").expect("parse");
+    let (_value, diags) = Engine::new().evaluate(&module).expect("evaluate");
+    assert!(
+        diags.iter().any(|d| d.code == "T010"),
+        "the patched root must drive T010: {diags:?}"
+    );
+}
+
+#[test]
+fn a_patch_that_enables_a_root_trigger_clears_t010() {
+    // The mirror: the pre-patch root is disabled, the patch enables it,
+    // so the post-patch document has no T010 to report.
+    let src = "schema = {\n  mode = Bool,\n  a = Table { x = Int(requires = \"mode\") },\n}\nmode = false\na = { x = 1 }\n@patch(\"mode\", true)\n";
+    let module = parse(src, "patched-root-enable").expect("parse");
+    let (_value, diags) = Engine::new().evaluate(&module).expect("evaluate");
+    assert!(
+        !diags.iter().any(|d| d.code == "T010"),
+        "the enabled patched root must clear T010: {diags:?}"
+    );
+}
+
+#[test]
+fn a_patch_inside_a_nested_table_drives_the_sibling_trigger() {
+    // The sibling spelling already reads the patched table; the patch
+    // disables it and the present field trips T010.
+    let src = "schema = {\n  a = Table { mode = Bool, x = Int(requires = \"mode\") },\n}\na = { mode = true, x = 1 }\n@patch(\"a.mode\", false)\n";
+    let module = parse(src, "patched-nested-trigger").expect("parse");
+    let (_value, diags) = Engine::new().evaluate(&module).expect("evaluate");
+    assert!(
+        diags.iter().any(|d| d.code == "T010"),
+        "the patched sibling must drive T010: {diags:?}"
+    );
+}
+
+#[test]
+fn a_patch_that_adds_a_field_is_validated_after_the_edit() {
+    // Validation walks the patched tree, so a value a patch inserts is
+    // type-checked like an authored one.
+    let src = "schema = {\n  a = Table { extra = Int },\n}\na = { }\n@patch(\"a.extra\", \"not-an-int\")\n";
+    let module = parse(src, "patched-added-field").expect("parse");
+    let (_value, diags) = Engine::new().evaluate(&module).expect("evaluate");
+    assert!(
+        diags.iter().any(|d| d.code == "T002"),
+        "the patched-in value must be validated: {diags:?}"
+    );
+}

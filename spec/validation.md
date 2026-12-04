@@ -163,6 +163,12 @@ The span is the schema field's own span for a missing key (there is no
 value to point at). T010 is about a *present* field, so it uses the
 field's value span when resolvable and the schema field span otherwise.
 
+Both directions read the **post-patch** evaluated tree: patches apply
+before schema validation (§1), so a patch that enables or disables a
+trigger — a sibling spelling or the document-root fallback — changes the
+T004/T010 outcome exactly as an authored value would. The root fallback
+never reads the pre-patch arena value.
+
 ## 6. Modes
 
 - **Strict** (`Engine.resilient == false`, the CLI default): all

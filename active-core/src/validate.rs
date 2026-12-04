@@ -55,9 +55,20 @@ impl Engine {
         let Some(schema_id) = module.schema else {
             return Ok(());
         };
+        // SOLID-007: patches rewrite `result`, not `values`. The root a
+        // `requires` fallback reads must be the evaluated tree after
+        // those edits. Without patches the map entry is exact, so the
+        // borrow keeps today's cost at zero.
+        let null = Value::Null;
+        let root = if module.patches.is_empty() {
+            std::borrow::Cow::Borrowed(module.root.and_then(|id| values.get(&id)).unwrap_or(&null))
+        } else {
+            std::borrow::Cow::Owned(result.clone())
+        };
         let mut validator = Validator {
             module,
             values,
+            root,
             demand,
             diagnostics: Vec::new(),
             regexes: HashMap::new(),
@@ -104,6 +115,12 @@ impl Engine {
                 validator.apply_renames(result)?;
                 validator.apply_coercions(result)?;
                 validator.apply_fills(result)?;
+                // A repair can move or add a root key; refresh the
+                // patched snapshot so a later revalidation reads the
+                // root the document now has (SOLID-007).
+                if matches!(&validator.root, std::borrow::Cow::Owned(_)) {
+                    validator.root = std::borrow::Cow::Owned(result.clone());
+                }
             }
             for req in std::mem::take(&mut validator.renames) {
                 validator.rename_fallback(&req);
@@ -856,6 +873,13 @@ struct CoerceRequest {
 struct Validator<'a> {
     module: &'a Module,
     values: &'a HashMap<NodeId, Value>,
+    /// The evaluated root, with any patch edits applied. The per-node
+    /// `values` map is pre-patch (patches rewrite the result tree, not
+    /// the arena map), so a `requires` root fallback read from it would
+    /// decide T004/T010 on stale data (SOLID-007). Borrowed from
+    /// `values` when no patch ran; owned from the patched tree otherwise
+    /// (refreshed after a repair pass changes the root).
+    root: std::borrow::Cow<'a, Value>,
     /// The demanded closure (§2.4): validation diagnostics are reported
     /// for it only. `All` validates the whole tree.
     demand: &'a Closure,
@@ -1013,8 +1037,8 @@ impl<'a> Validator<'a> {
         if table_has(table, target) {
             return true;
         }
-        match self.module.root.and_then(|id| self.values.get(&id)) {
-            Some(Value::Table(root)) => table_has(root, target),
+        match self.root.as_ref() {
+            Value::Table(root) => table_has(root, target),
             _ => false,
         }
     }

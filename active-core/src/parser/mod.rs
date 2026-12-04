@@ -833,21 +833,42 @@ fn parse_recovering_impl(
     (parser.module, parser.errors)
 }
 
-/// Test-only step counter for the sentinel position resolution
-/// (SOLID-002). The reproduction proves the resolution is linear; the
-/// negative control swaps in the old backward scan and the count blows
-/// up quadratically.
+// Test-only step counter for the sentinel position resolution
+// (SOLID-002). The reproduction proves the resolution is linear; the
+// negative control swaps in the old backward scan and the count blows
+// up quadratically.
 #[cfg(test)]
-static POS_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static POS_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 fn reset_pos_steps() {
-    POS_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    POS_STEPS.with(|steps| steps.set(0));
 }
 
 #[cfg(test)]
 fn pos_steps() -> u64 {
-    POS_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+    POS_STEPS.with(std::cell::Cell::get)
+}
+
+// Test-only count of budget checks made inside the trivia attachment
+// scans (SOLID-003). The regression asserts the inner scans actually
+// consult the budget; the negative control removes those calls and the
+// count collapses to zero.
+#[cfg(test)]
+thread_local! {
+    static ATTACH_BUDGET_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_attach_budget_checks() {
+    ATTACH_BUDGET_CHECKS.with(|checks| checks.set(0));
+}
+
+#[cfg(test)]
+fn attach_budget_checks() -> u64 {
+    ATTACH_BUDGET_CHECKS.with(std::cell::Cell::get)
 }
 
 /// Resolve sentinel entries once, in one linear pass: a marked entry
@@ -860,7 +881,7 @@ fn resolve_positions(pos: &[(u32, u32)]) -> Vec<Option<(u32, u32)>> {
     let mut last = None;
     for &entry in pos {
         #[cfg(test)]
-        POS_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        POS_STEPS.with(|steps| steps.set(steps.get() + 1));
         if entry != SENTINEL_POS {
             last = Some(entry);
         }
@@ -887,7 +908,9 @@ impl Parser {
             if self.check_parse_budget() {
                 break;
             }
-            let attachment = self.attach_one(&span, &file, &statements, &blocks);
+            let Some(attachment) = self.attach_one(&span, &file, &statements, &blocks) else {
+                break;
+            };
             trivia.push(TriviaComment {
                 text,
                 span,
@@ -898,13 +921,75 @@ impl Parser {
         self.module.trivia = trivia;
     }
 
+    /// A budget check inside the attachment scans: the top-level
+    /// per-comment check is not enough when one comment can scan every
+    /// block and statement (SOLID-003).
+    fn attach_budget_check(&mut self) -> bool {
+        #[cfg(test)]
+        ATTACH_BUDGET_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        self.check_parse_budget()
+    }
+
+    /// The best statement by start line (`prefer_max`) among those the
+    /// predicate keeps, sampling the budget each iteration. `None` means
+    /// either no match or a budget trip; the caller distinguishes them by
+    /// `budget_violation`.
+    fn best_statement<'a>(
+        &mut self,
+        stmts: &'a [StmtInfo],
+        prefer_max: bool,
+        mut keep: impl FnMut(&StmtInfo) -> bool,
+    ) -> Option<&'a StmtInfo> {
+        let mut best: Option<&'a StmtInfo> = None;
+        for stmt in stmts {
+            if self.attach_budget_check() {
+                return None;
+            }
+            if !keep(stmt) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(previous) => {
+                    if prefer_max {
+                        stmt.start_line >= previous.start_line
+                    } else {
+                        stmt.start_line < previous.start_line
+                    }
+                }
+            };
+            if better {
+                best = Some(stmt);
+            }
+        }
+        best
+    }
+
+    /// Whether any statement matches, sampling the budget each iteration.
+    /// `None` is a budget trip.
+    fn any_statement(
+        &mut self,
+        stmts: &[StmtInfo],
+        mut keep: impl FnMut(&StmtInfo) -> bool,
+    ) -> Option<bool> {
+        for stmt in stmts {
+            if self.attach_budget_check() {
+                return None;
+            }
+            if keep(stmt) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
     fn attach_one(
-        &self,
+        &mut self,
         span: &Span,
         file: &Option<String>,
         stmts: &[StmtInfo],
         blocks: &[BlockInfo],
-    ) -> Attachment {
+    ) -> Option<Attachment> {
         let line = span.line;
         let level = span.column.saturating_sub(1) as usize;
 
@@ -912,59 +997,69 @@ impl Parser {
         // line the statement begins on (a table header, `[app] # note`) or
         // the line it ends on (a multi-line value). Same file only:
         // line numbers repeat across includes.
-        if let Some(stmt) = stmts
-            .iter()
-            .filter(|s| &s.file == file && (s.start_line == line || s.end_line == line))
-            .max_by_key(|s| s.start_line)
-        {
-            return Attachment::Trailing(qualified(&stmt.path, &stmt.key));
+        let trailing = self.best_statement(stmts, true, |s| {
+            &s.file == file && (s.start_line == line || s.end_line == line)
+        });
+        if self.budget_violation.is_some() {
+            return None;
+        }
+        if let Some(stmt) = trailing {
+            return Some(Attachment::Trailing(qualified(&stmt.path, &stmt.key)));
         }
 
         // Determine the comment's block (spec §7.1): the innermost block
         // that still owns the comment's line, preferring one whose body is
         // at exactly the comment's own indentation level.
         let owner = self.owning_block(line, level, file, stmts, blocks);
+        if self.budget_violation.is_some() {
+            return None;
+        }
         if let Some(b) = &owner {
             // A comment immediately before a repeated header of the same
             // table leads that header (L-P09 phase 3). Without this it
             // would attach to the first key of the new body, moving an
             // annotation (`@ai_immutable`) off the table path.
-            let next_after = stmts
-                .iter()
-                .filter(|s| &s.file == file && s.start_line > line)
-                .min_by_key(|s| s.start_line);
+            let next_after =
+                self.best_statement(stmts, false, |s| &s.file == file && s.start_line > line);
+            if self.budget_violation.is_some() {
+                return None;
+            }
             if let Some(stmt) = next_after {
                 if qualified(&stmt.path, &stmt.key) == b.path {
-                    return Attachment::Leading(b.path.clone());
+                    return Some(Attachment::Leading(b.path.clone()));
                 }
             }
             // Rule 2: any statement (including a nested table header)
             // follows within the same block.
-            if let Some(stmt) = stmts
-                .iter()
-                .filter(|s| &s.file == file && s.start_line > line && s.path == b.path)
-                .min_by_key(|s| s.start_line)
-            {
-                return Attachment::Leading(qualified(&stmt.path, &stmt.key));
+            let in_block = self.best_statement(stmts, false, |s| {
+                &s.file == file && s.start_line > line && s.path == b.path
+            });
+            if self.budget_violation.is_some() {
+                return None;
+            }
+            if let Some(stmt) = in_block {
+                return Some(Attachment::Leading(qualified(&stmt.path, &stmt.key)));
             }
             // Rule 3: trailing comment of that block.
-            return Attachment::TrailingBlock(b.path.clone());
+            return Some(Attachment::TrailingBlock(b.path.clone()));
         }
 
         // Rule 2 at document level, then rule 4.
-        if let Some(stmt) = stmts
-            .iter()
-            .filter(|s| &s.file == file && s.start_line > line && s.path.is_empty())
-            .min_by_key(|s| s.start_line)
-        {
-            return Attachment::Leading(qualified(&stmt.path, &stmt.key));
+        let document = self.best_statement(stmts, false, |s| {
+            &s.file == file && s.start_line > line && s.path.is_empty()
+        });
+        if self.budget_violation.is_some() {
+            return None;
         }
-        Attachment::TrailingDocument
+        if let Some(stmt) = document {
+            return Some(Attachment::Leading(qualified(&stmt.path, &stmt.key)));
+        }
+        Some(Attachment::TrailingDocument)
     }
 
     /// The innermost block owning `line` at indentation `level`, per §7.1.
     fn owning_block(
-        &self,
+        &mut self,
         line: u32,
         level: usize,
         file: &Option<String>,
@@ -993,29 +1088,33 @@ impl Parser {
         }
         let mut best: Option<&BlockInfo> = None;
         for b in blocks {
+            if self.attach_budget_check() {
+                return None;
+            }
             if &b.file != file || b.start_line > line {
                 continue;
             }
             // The block owns lines up to the next statement at or above its
             // own level *after this comment*.
-            let next_sibling = stmts
-                .iter()
-                .filter(|s| &s.file == file && s.start_line > line && s.level <= b.level)
-                .min_by_key(|s| s.start_line)
-                .map(|s| s.start_line)
-                .unwrap_or(u32::MAX);
+            let next_sibling = self.best_statement(stmts, false, |s| {
+                &s.file == file && s.start_line > line && s.level <= b.level
+            });
+            if self.budget_violation.is_some() {
+                return None;
+            }
+            let next_sibling = next_sibling.map(|s| s.start_line).unwrap_or(u32::MAX);
             if line >= next_sibling {
                 continue;
             }
-            let has_following = stmts
-                .iter()
-                .any(|s| &s.file == file && s.start_line > line && s.path == b.path);
+            let has_following = self.any_statement(stmts, |s| {
+                &s.file == file && s.start_line > line && s.path == b.path
+            })?;
             let better = match best {
                 None => true,
                 Some(prev) => {
-                    let prev_following = stmts
-                        .iter()
-                        .any(|s| &s.file == file && s.start_line > line && s.path == prev.path);
+                    let prev_following = self.any_statement(stmts, |s| {
+                        &s.file == file && s.start_line > line && s.path == prev.path
+                    })?;
                     score(b, level, has_following) >= score(prev, level, prev_following)
                 }
             };
@@ -9104,5 +9203,70 @@ mod solid002_tests {
         let steps = pos_steps();
         assert!(steps <= (n as u64) * 8, "steps {steps} for {n} sentinels");
         assert!(module.root.is_some());
+    }
+}
+
+#[cfg(test)]
+mod solid003_tests {
+    use super::*;
+
+    #[test]
+    fn solid_003_one_comment_many_blocks_checks_the_budget_inside() {
+        let mut source = String::from("# c\n");
+        for index in 0..200 {
+            source.push_str(&format!("[t{index}]\na = 1\n"));
+        }
+        reset_attach_budget_checks();
+        let module = crate::parse(&source, "solid-003-blocks").expect("parse");
+        assert_eq!(module.trivia.len(), 1);
+        assert!(
+            attach_budget_checks() >= 200,
+            "inner block scan made only {} budget checks",
+            attach_budget_checks()
+        );
+    }
+
+    #[test]
+    fn solid_003_many_comments_one_block_checks_the_budget_inside() {
+        let mut source = String::new();
+        for index in 0..100 {
+            source.push_str(&format!("# c{index}\n"));
+        }
+        source.push_str("[t]\na = 1\n");
+        reset_attach_budget_checks();
+        let module = crate::parse(&source, "solid-003-comments").expect("parse");
+        assert_eq!(module.trivia.len(), 100);
+        assert!(
+            attach_budget_checks() >= 100,
+            "inner statement scans made only {} budget checks",
+            attach_budget_checks()
+        );
+    }
+
+    #[test]
+    fn solid_003_no_comments_does_no_attachment_work() {
+        reset_attach_budget_checks();
+        let module = crate::parse("a = 1\n", "solid-003-none").expect("parse");
+        assert!(module.trivia.is_empty());
+        assert_eq!(attach_budget_checks(), 0);
+    }
+
+    #[test]
+    fn solid_003_start_end_and_nested_comments_still_attach() {
+        let source = "# top\n[a]\n# inside\nx = 1\n# after\n[b]\ny = 2\n# end\n";
+        let module = crate::parse(source, "solid-003-edges").expect("parse");
+        assert_eq!(module.trivia.len(), 4);
+        let rendered: Vec<String> = module
+            .trivia
+            .iter()
+            .map(|comment| format!("{:?}", comment.attachment))
+            .collect();
+        assert!(
+            rendered
+                .iter()
+                .all(|attachment| attachment.contains("Leading")
+                    || attachment.contains("Trailing")),
+            "{rendered:?}"
+        );
     }
 }

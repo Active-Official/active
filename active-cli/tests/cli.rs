@@ -12130,3 +12130,41 @@ fn lp51_trace_size_has_no_command_flag() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("unexpected argument"), "{stderr}");
 }
+
+#[test]
+fn graph_formats_redact_a_material_binding_name() {
+    // SOLID-014: all four renderers and the why paths must show the
+    // marker for a 2-byte secret used as a binding/path name.
+    let f = fixture(
+        "graph_secret.active",
+        "let q7 = 1\na:\n  x: q7\n  q7: 2\ns = secret(\"q7\")\npublic = 3\n",
+    );
+    for format in ["text", "mermaid", "dot", "json"] {
+        let out = active()
+            .args(["graph", "--format", format])
+            .arg(&f)
+            .output()
+            .expect("run active");
+        assert!(
+            out.status.success(),
+            "{format}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(!body.contains("q7"), "{format} leaked: {body}");
+        assert!(body.contains("***SECRET***"), "{format}: {body}");
+    }
+    let out = active()
+        .args(["why", "a.x"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(!body.contains("q7"), "{body}");
+    assert!(body.contains("a.***SECRET***"), "{body}");
+}

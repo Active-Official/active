@@ -12,8 +12,12 @@ language-server methods for agents and dashboards.
   queries tolerate them via visited sets.
 - **Labels** are dotted value paths (tables win ties, like
   resolution), `let` names for bindings, and `node{id}` for
-  unmapped internals. Labels are names only — values (and secrets)
-  never appear in graph output.
+  unmapped internals. Labels are names only — values never appear in
+  graph output. A name is still identity text: a binding name or path
+  segment that is material under the secret profile renders the
+  `***SECRET***` marker at construction (`label_map`), so text, JSON,
+  Mermaid, DOT, impact, and why agree (SOLID-014). A material node keeps
+  its edges; only the label redacts.
 - **impact \<key\>** = transitive dependents of the key's node
   (what breaks if this changes), excluding the key itself and
   table nodes: a changed leaf trivially rebuilds its parents,

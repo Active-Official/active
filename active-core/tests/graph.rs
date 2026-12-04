@@ -162,3 +162,43 @@ fn renderings_are_byte_identical_to_the_reference_format() {
     dot.push_str("}\n");
     assert_eq!(graph::to_dot(&module), dot);
 }
+
+#[test]
+fn graph_labels_and_paths_redact_a_material_binding_name() {
+    // SOLID-014: a 2-byte secret names a `let`; every graph surface must
+    // show the marker, not the name, and keep the structure.
+    let src = "let q7 = 1\na:\n  x: q7\n  q7: 2\ns = secret(\"q7\")\npublic = 3\n";
+    let module = parse(src, "graph-secret").expect("parse");
+    let binding = module.bindings.get("q7").copied().expect("binding");
+
+    assert_eq!(graph::node_label(&module, binding), "***SECRET***");
+
+    let mermaid = graph::to_mermaid(&module);
+    assert!(!mermaid.contains("q7"), "{mermaid}");
+    assert!(mermaid.contains("***SECRET***"), "{mermaid}");
+    assert!(mermaid.contains("flowchart TD"), "{mermaid}");
+
+    let dot = graph::to_dot(&module);
+    assert!(!dot.contains("q7"), "{dot}");
+    assert!(dot.contains("***SECRET***"), "{dot}");
+
+    let json = graph::to_graph_json(&module).to_string();
+    assert!(!json.contains("q7"), "{json}");
+    assert!(json.contains("***SECRET***"), "{json}");
+
+    // A path segment that is material redacts; the edge structure stays.
+    let x = graph::resolve_key(&module, "a.x").expect("a.x");
+    let why = graph::why_paths(&module, x);
+    assert!(why.iter().any(|p| p == "a.***SECRET***"), "{why:?}");
+    assert!(!why.iter().any(|p| p.contains("q7")), "{why:?}");
+}
+
+#[test]
+fn graph_labels_keep_a_document_without_secrets() {
+    let module = module();
+    let base = graph::resolve_key(&module, "base").expect("base");
+    assert_eq!(graph::node_label(&module, base), "base");
+    let mermaid = graph::to_mermaid(&module);
+    assert!(mermaid.contains("a.x"), "{mermaid}");
+    assert!(!mermaid.contains("***SECRET***"), "{mermaid}");
+}

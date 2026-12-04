@@ -26,15 +26,36 @@ pub fn node_label(module: &Module, id: NodeId) -> String {
 
 /// One label map for a whole query. `value_paths()` is O(V); building it
 /// per dependent made impact assembly quadratic.
-fn label_map(module: &Module) -> HashMap<NodeId, String> {
+///
+/// Labels are identity text: a binding name or path segment that equals
+/// a material value is a secret copy, so every label is redacted at
+/// construction (SOLID-014). Redacting here, once, keeps the text, JSON,
+/// Mermaid, and DOT renderers in agreement.
+pub fn label_map(module: &Module) -> HashMap<NodeId, String> {
+    label_map_with(module, &crate::secret::SecretProfile::analyze(module))
+}
+
+/// [`label_map`] under a caller-supplied profile (the CLI passes its
+/// env-aware material profile so an environment value used as a binding
+/// name redacts too).
+pub fn label_map_with(
+    module: &Module,
+    profile: &crate::secret::SecretProfile,
+) -> HashMap<NodeId, String> {
     let mut paths: HashMap<NodeId, String> = HashMap::new();
     for (name, binding) in &module.bindings {
-        paths.insert(*binding, name.clone());
+        paths.insert(*binding, profile.redact_identity(name));
     }
     for (node, path) in module.value_paths() {
-        paths.insert(node, path);
+        paths.insert(node, profile.redact_identity(&path));
     }
     paths
+}
+
+/// Resolve a label from a prebuilt map (callers that query many nodes
+/// build [`label_map`] once).
+pub fn label_in(paths: &HashMap<NodeId, String>, id: NodeId) -> String {
+    label_or_id(paths, id)
 }
 
 fn label_or_id(paths: &HashMap<NodeId, String>, id: NodeId) -> String {
@@ -487,10 +508,13 @@ fn render_id(id: NodeId) -> String {
 }
 
 fn sorted_nodes(module: &Module) -> Vec<(String, String)> {
+    // One label map for the whole rendering: `node_label` per node rebuilt
+    // `value_paths` (SOLID-019) and would rerun the profile analysis.
+    let labels = label_map(module);
     let mut nodes: Vec<(String, String)> = module
         .node_to_graph
         .keys()
-        .map(|id| (render_id(*id), node_label(module, *id)))
+        .map(|id| (render_id(*id), label_or_id(&labels, *id)))
         .collect();
     nodes.sort();
     nodes

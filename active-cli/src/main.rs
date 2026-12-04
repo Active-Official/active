@@ -7447,12 +7447,22 @@ fn main() -> anyhow::Result<()> {
 
             match format.as_str() {
                 "text" => {
+                    // SOLID-014: labels and binding names are identity
+                    // text. Build the redacted map once (the old loop
+                    // rebuilt it per node, SOLID-019) and sweep the
+                    // binding list with the same profile.
+                    let material = material_profile(&module)?;
+                    let labels = active_core::graph::label_map_with(&module, &material);
                     outln!("Bindings:");
                     let mut bindings: Vec<(&String, &active_core::NodeId)> =
                         module.bindings.iter().collect();
                     bindings.sort_by(|a, b| a.0.cmp(b.0));
                     for (name, id) in bindings {
-                        outln!("  let {} = NodeId({})", name, id.0);
+                        outln!(
+                            "  let {} = NodeId({})",
+                            material.redact_identity(name),
+                            id.0
+                        );
                     }
                     outln!("\nGraph edges (dependency → dependent):");
                     for edge in module.graph.raw_edges() {
@@ -7460,8 +7470,8 @@ fn main() -> anyhow::Result<()> {
                         let to = module.graph[edge.target()];
                         outln!(
                             "  {} → {}",
-                            active_core::graph::node_label(&module, from),
-                            active_core::graph::node_label(&module, to)
+                            active_core::graph::label_in(&labels, from),
+                            active_core::graph::label_in(&labels, to)
                         );
                     }
                 }

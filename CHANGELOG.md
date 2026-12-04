@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: graph labels redact material names (SOLID-014)
+
+Graph labels and impact/why paths are redacted at construction
+(`graph::label_map`), so a material binding name or path segment renders
+the marker in text, JSON, Mermaid, and DOT alike; a material node keeps
+its edges. The CLI text renderer builds one redacted map with its
+env-aware material profile and reuses it, which also removes the
+per-node rebuild behind SOLID-019. Normative: `spec/graph.md` §1.
+
 ### Audit: IR Debug output redacts secret literals (SOLID-013)
 
 `Module`'s `Debug` now collects the static `secret(...)` literals from

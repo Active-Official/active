@@ -66,7 +66,8 @@
         "budget",
         "diagnostics",
         "applied",
-        "document_clean"
+        "document_clean",
+        "effects"
       ],
       "additionalProperties": false,
       "properties": {
@@ -92,6 +93,12 @@
           "items": { "$ref": "#/definitions/step" }
         },
         "document_clean": { "type": "boolean" },
+        "effects": {
+          "oneOf": [
+            { "type": "string", "const": "unknown" },
+            { "type": "object" }
+          ]
+        },
         "attenuation": { "$ref": "#/definitions/attenuation" }
       }
     },

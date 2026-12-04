@@ -393,3 +393,29 @@ clean `alias.x` and secret `alias.y`.
 
 CI on this head: CI, Conformance, Miri, Fuzz smoke green on both;
 CodSpeed finishing.
+## Evidence refresh 2026-12-04 (L-P64 gas metering, 09a361e3)
+
+`09a361e3` (tree `a08e2407`) adds the deterministic gas view: one DP
+unit, parse per authored source byte, resolve per scoped graph edge,
+materialise = the accountant total (or static DP total), a bounded
+top-256 bill with `parse`/`resolve`/`dynamic`/`other` reconciliations
+summing to the total, the effective ceiling, text/JSON `budget explain`
+surfaces, and receipt `gas` on success and failure. No new limit, no
+new diagnostic code.
+
+- host harness: 17 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty; `gas` and the prior paths pass
+  (`harness.json` `CFBBE75409AA7C56...`).
+- container harness (image `active-all-toolchains:phase2`): 34/34
+  pass, 0 skipped, parity empty, no leak
+  (`container-harness.json` `C14F759904C92AA7...`,
+  `container-harness.log` `C74A4C1C1329EE75...`).
+- gates.log: all exits 0, 4,465 tests (`CA904B2FC96098F7...`).
+- binding proof: Python 11/11 (`EA7F9E21759CEF05...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`E49C2C29F5444E2E...`).
+- agent-kit evaluation: head `09a361e3`, `ok: true`
+  (`5CC41FD9AA604841...`).
+
+CI on this head: CI, Miri, Fuzz smoke green on both; Conformance and
+CodSpeed finishing.

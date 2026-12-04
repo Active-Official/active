@@ -42,6 +42,12 @@
       "tally": "test result: ok.",
       "secret_clean": true
     },
+    "gas": {
+      "status": "pass",
+      "exit": 0,
+      "tally": "test result: ok.",
+      "secret_clean": true
+    },
     "wasm": {
       "status": "pass",
       "exit": 0,

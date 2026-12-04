@@ -469,3 +469,10 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
     official  CI 47261456350 success   Conformance 47261456421 success
               CodSpeed 47261456348 success  Miri 47261456327 success
               Fuzz smoke 47261456333 success
+  09a361e3  (L-P64 deterministic gas metering; final head)
+    origin    CI 47269887321 success   Conformance 47269887309 success
+              CodSpeed 47269887184 success  Miri 47269887375 success
+              Fuzz smoke 47269887264 success
+    official  CI 47269891829 success   Conformance 47269891835 success
+              CodSpeed 47269891836 success  Miri 47269892109 success
+              Fuzz smoke 47269891843 success

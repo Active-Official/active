@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: `expr_signature` terminates on `Ref` cycles (SOLID-015)
+
+Bindings resolve in parse order, so `let a = b` before `let b = a`
+leaves both as `Ref`s and the graph records a back-edge. The schema
+branch-signature walk recursed through `Ref` without a guard and
+overflowed the stack on that document. It now carries a path-based
+visited set and a 256-level depth cap; a cycle or an over-deep chain is
+reported as opaque (`=?#id` in the branch key, `opaque` in
+compatibility) instead of crashing.
+
 ### Audit: graph labels redact material names (SOLID-014)
 
 Graph labels and impact/why paths are redacted at construction

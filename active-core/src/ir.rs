@@ -692,27 +692,66 @@ impl SchemaField {
 /// env/ident reads, refs, and binary/unary arithmetic. Material literals
 /// and opaque nodes return `None` (their content must not be rendered,
 /// and two of them cannot be compared).
+///
+/// `Ref` chains can cycle: bindings resolve in parse order, so
+/// `let a = b` before `let b = a` leaves both as `Ref`s and the graph
+/// records a back-edge (SOLID-015). The walk therefore carries a
+/// path-based visited set and a depth cap; a cycle or an absurdly deep
+/// chain is opaque (`None`), which the branch key renders as `=?#id`
+/// instead of overflowing the stack.
 pub fn expr_signature(module: &Module, id: NodeId) -> Option<String> {
+    let mut visited = std::collections::HashSet::new();
+    signature(module, id, &mut visited, 0)
+}
+
+/// Depth bound for [`expr_signature`]. A real constraint expression is
+/// far shallower; the cap exists so an adversarial chain cannot exhaust
+/// the stack.
+const MAX_SIGNATURE_DEPTH: usize = 256;
+
+fn signature(
+    module: &Module,
+    id: NodeId,
+    visited: &mut std::collections::HashSet<NodeId>,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_SIGNATURE_DEPTH || !visited.insert(id) {
+        return None;
+    }
+    let out = signature_inner(module, id, visited, depth);
+    // Path-based: the same node may appear on two sibling branches.
+    visited.remove(&id);
+    out
+}
+
+fn signature_inner(
+    module: &Module,
+    id: NodeId,
+    visited: &mut std::collections::HashSet<NodeId>,
+    depth: usize,
+) -> Option<String> {
     match module.get(id) {
         Some(Node::Literal(_)) => literal_label(module, id),
         Some(Node::Env { name, default }) => match default {
             Some(default) => Some(format!(
                 "env.{name} ?? {}",
-                expr_signature(module, *default)?
+                signature(module, *default, visited, depth + 1)?
             )),
             None => Some(format!("env.{name}")),
         },
         Some(Node::Ident(name)) => Some(name.clone()),
-        Some(Node::Ref(to)) => expr_signature(module, *to),
+        Some(Node::Ref(to)) => signature(module, *to, visited, depth + 1),
         Some(Node::Binary { op, lhs, rhs }) => Some(format!(
             "({} {:?} {})",
-            expr_signature(module, *lhs)?,
+            signature(module, *lhs, visited, depth + 1)?,
             op,
-            expr_signature(module, *rhs)?
+            signature(module, *rhs, visited, depth + 1)?
         )),
-        Some(Node::Unary { op, expr }) => {
-            Some(format!("{:?}({})", op, expr_signature(module, *expr)?))
-        }
+        Some(Node::Unary { op, expr }) => Some(format!(
+            "{:?}({})",
+            op,
+            signature(module, *expr, visited, depth + 1)?
+        )),
         _ => None,
     }
 }

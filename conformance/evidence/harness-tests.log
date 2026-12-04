@@ -1,4 +1,4 @@
-=== harness unit tests 2026-12-03T23:01:46.7603223-06:00 ===
+=== harness unit tests 2026-12-04T00:39:17.2865176-06:00 ===
 test_missing_binary_skips (__main__.ClassifyTest.test_missing_binary_skips) ... ok
 test_missing_tally_is_fail (__main__.ClassifyTest.test_missing_tally_is_fail) ... ok
 test_raw_secret_never_counts_clean (__main__.ClassifyTest.test_raw_secret_never_counts_clean) ... ok
@@ -26,7 +26,7 @@ test_timeout_always_fails (__main__.ParityTest.test_timeout_always_fails) ... ok
 test_wired_paths_complete (__main__.RegistryTest.test_wired_paths_complete) ... ok
 
 ----------------------------------------------------------------------
-Ran 25 tests in 0.028s
+Ran 25 tests in 0.033s
 
 OK
 TEST_RUN_EXIT=0
@@ -68,7 +68,7 @@ test_tool_surface_complete (__main__.CapabilityTest.test_tool_surface_complete) 
 test_version_major_is_one (__main__.CapabilityTest.test_version_major_is_one) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 0.443s
+Ran 8 tests in 0.434s
 
 OK
 CAPABILITY_EXIT=0
@@ -79,7 +79,7 @@ test_uppercase_hex_short_circuits_and_normalizes (__main__.ShortCircuitTest.test
 test_vector_matches_the_shipped_example_identity (__main__.ShortCircuitTest.test_vector_matches_the_shipped_example_identity) ... ok
 
 ----------------------------------------------------------------------
-Ran 5 tests in 0.012s
+Ran 5 tests in 0.008s
 
 OK
 SHORT_CIRCUIT_EXIT=0

@@ -419,3 +419,28 @@ new diagnostic code.
 
 CI on this head: CI, Miri, Fuzz smoke green on both; Conformance and
 CodSpeed finishing.
+## Evidence refresh 2026-12-04 (L-P64 review fixes, f4a98038)
+
+`f4a98038` (tree `1b44ae74`) makes the gas receipts redaction-safe and
+covers overruns: the eval envelope gas uses the evaluator's full runtime
+`SecretProfile::for_engine` and the expanded module; the eval failure
+receipt carries `overrun`, `limit_field`, the tripped `limit`,
+`materialise_static`, and `bill: "unknown"` (a failed run returns no
+runtime seeds); pre-eval/serve/gate/cache receipts omit gas rather than
+emit a leaky bill; `spec/viz.md` carries the additive `gas` member.
+
+- host harness: 17 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty (`harness.json` `CFBBE75409AA7C56...`).
+- container harness (image `active-all-toolchains:phase2`): 34/34
+  pass, 0 skipped, parity empty, no leak
+  (`container-harness.json` `C14F759904C92AA7...`,
+  `container-harness.log` `FD0FB0751C0810BF...`).
+- gates.log: all exits 0, 4,468 tests (`91B69723D4B4D3D0...`).
+- binding proof: Python 11/11 (`2E2831BEB2D0E887...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`FA9795DD5C719822...`).
+- agent-kit evaluation: head `f4a98038`, `ok: true`
+  (`330A8F4696724CA8...`).
+
+CI on this head: CI, Miri, Fuzz smoke green on both; Conformance and
+CodSpeed finishing.

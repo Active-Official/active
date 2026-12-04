@@ -476,3 +476,10 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
     official  CI 47269891829 success   Conformance 47269891835 success
               CodSpeed 47269891836 success  Miri 47269892109 success
               Fuzz smoke 47269891843 success
+  f4a98038  (L-P64 gas review fixes; final head)
+    origin    CI 47282004906 success   Conformance 47282004870 success
+              CodSpeed 47282004829 success  Miri 47282004853 success
+              Fuzz smoke 47282004917 success
+    official  CI 47282011152 success   Conformance 47282011199 success
+              CodSpeed 47282011172 success  Miri 47282011119 success
+              Fuzz smoke 47282011161 success

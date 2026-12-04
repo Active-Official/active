@@ -12195,3 +12195,17 @@ fn import_refuses_an_injected_quantity_unit() {
     // A hard import refusal withholds the source entirely.
     assert!(stdout.trim().is_empty(), "{stdout}");
 }
+
+#[test]
+fn jsonschema_false_import_is_refused_at_the_cli() {
+    let f = fixture("conv_false_schema.json", "false");
+    let out = active()
+        .args(["import", "--from", "jsonschema"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success(), "false schema must be refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("rejects every value"), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+}

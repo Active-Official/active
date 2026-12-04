@@ -162,6 +162,12 @@ to the same IR).
   tables; combinators, references, conditionals, per-item counts, and
   non-string const/enum skip loudly with W012 (spec §4); optional
   properties without defaults tighten to required with W012.
+  A boolean `false` (accepts nothing) and a root `type` other than
+  `"object"` have no Active counterpart: the import **refuses** instead
+  of widening to `Any`; `true` maps to `Any`. A `type` array maps to
+  `OneOf` of its members sharing the object's other keywords, with
+  unknown members noted W012 and skipped; an empty or fully-unknown
+  array refuses (SOLID-021).
 
 Round-trip contract (tested): JSON → ACTIVE → evaluate → JSON is
 fixed-point for the canonical mapping, except datetimes, secret
@@ -174,7 +180,8 @@ export-only).
   redact; TOML Null warnings surface; hard errors exit non-zero).
 - `ACTIVE import --from json|yaml|toml <file>` prints ACTIVE source
   to stdout; import diagnostics go to stderr; lossy corners exit 0
-  (diagnosed, best-effort), hard parse failures exit non-zero.
+  (diagnosed, best-effort), hard parse or representational failures
+  exit non-zero (E054, an unrepresentable JSON Schema).
 - `ACTIVE generate --from <file.active> --to
   jsonschema|openapi|typescript|go|rust [--name <Root>]` prints the
   binding to stdout; documents without a schema exit non-zero.

@@ -511,8 +511,77 @@ fn jsonschema_imported_schema_constrains_values() {
 fn jsonschema_boolean_and_garbage_shapes() {
     let (open, _) = jsonschema_to_active("true").expect("true imports");
     assert!(open.contains("schema = {}"), "{open}");
-    let (refused, diags) = jsonschema_to_active("false").expect("false imports");
-    assert!(refused.contains("schema = {}"), "{refused}");
-    assert!(codes(&diags).contains(&"W012"), "{diags:?}");
+    // `false` accepts nothing; Active has no empty type, so the import
+    // refuses rather than widening to Any (SOLID-021).
+    let error = jsonschema_to_active("false").expect_err("false is refused");
+    assert!(error.contains("rejects every value"), "{error}");
     assert!(jsonschema_to_active("{oops").is_err(), "garbage must fail");
+}
+
+#[test]
+fn jsonschema_false_nested_in_a_property_is_refused() {
+    let src = r#"{"type":"object","properties":{"v":false}}"#;
+    let error = jsonschema_to_active(src).expect_err("nested false is refused");
+    assert!(error.contains("'v'"), "{error}");
+    assert!(error.contains("rejects every value"), "{error}");
+}
+
+#[test]
+fn jsonschema_type_arrays_become_unions() {
+    let src = r#"{"type":"object","properties":{"v":{"type":["string","null"]}}}"#;
+    let (out, diags) = jsonschema_to_active(src).expect("type array imports");
+    assert!(out.contains("OneOf(String, Null)"), "{out}");
+    // Only the documented optional-property note may appear; the type
+    // array itself must not be skipped or widened.
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.code == "W012" && d.message.contains("optional property")),
+        "{diags:?}"
+    );
+    parse(&out, "union").expect("generated source parses");
+    let engine = Engine::new();
+    for good in ["v = \"x\"\n", "v = null\n"] {
+        let doc = parse(&format!("{out}\n{good}"), "union-doc").expect("parse");
+        let (_value, diags) = engine.evaluate(&doc).expect("evaluate");
+        assert!(!diags.iter().any(|d| d.code == "T002"), "{good}: {diags:?}");
+    }
+    let bad = parse(&format!("{out}\nv = 1\n"), "union-bad").expect("parse");
+    let (_value, diags) = engine.evaluate(&bad).expect("evaluate");
+    assert!(diags.iter().any(|d| d.code == "T002"), "{diags:?}");
+}
+
+#[test]
+fn jsonschema_single_member_type_array_is_the_member() {
+    let src = r#"{"type":"object","properties":{"v":{"type":["string"]}}}"#;
+    let (out, _) = jsonschema_to_active(src).expect("single member imports");
+    assert!(out.contains("v = String"), "{out}");
+    assert!(!out.contains("OneOf"), "{out}");
+}
+
+#[test]
+fn jsonschema_type_array_skips_an_unknown_member_loudly() {
+    let src = r#"{"type":"object","properties":{"v":{"type":["string","widget"]}}}"#;
+    let (out, diags) = jsonschema_to_active(src).expect("array imports");
+    assert!(out.contains("v = String"), "{out}");
+    assert!(codes(&diags).contains(&"W012"), "{diags:?}");
+    assert!(
+        diags.iter().any(|d| d.message.contains("widget")),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn jsonschema_empty_or_malformed_type_is_refused() {
+    for src in [r#"{"type":[]}"#, r#"{"type":42}"#, r#"{"type":{"a":1}}"#] {
+        let error = jsonschema_to_active(src).expect_err("must refuse");
+        assert!(!error.is_empty(), "{src}: {error}");
+    }
+}
+
+#[test]
+fn jsonschema_true_property_is_any() {
+    let src = r#"{"type":"object","properties":{"v":true}}"#;
+    let (out, _) = jsonschema_to_active(src).expect("true property imports");
+    assert!(out.contains("v = Any"), "{out}");
 }

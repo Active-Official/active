@@ -695,17 +695,36 @@ pub fn jsonschema_to_active(text: &str) -> Result<(String, Vec<Diagnostic>), Str
         .map_err(|e| hard_error("invalid JSON Schema", &e.to_string()))?;
     let mut conv = SchemaConverter::new();
     let out = conv.convert_root(&schema);
+    if !conv.errors.is_empty() {
+        // No representation exists (a reject-everything schema or a
+        // malformed type). Widening to `Any` would silently accept data
+        // the schema refuses, so the import fails instead (SOLID-021).
+        return Err(format!(
+            "JSON Schema import refused: {}",
+            conv.errors.join("; ")
+        ));
+    }
     conv.diags.sort_by(|a, b| a.code.cmp(&b.code));
     Ok((out, conv.diags))
 }
 
 struct SchemaConverter {
     diags: Vec<Diagnostic>,
+    /// Constructs with no Active counterpart that would silently widen if
+    /// approximated (`false`, an empty/malformed type array).
+    errors: Vec<String>,
 }
 
 impl SchemaConverter {
     fn new() -> Self {
-        Self { diags: Vec::new() }
+        Self {
+            diags: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.errors.push(message);
     }
 
     fn note(&mut self, message: String) {
@@ -728,7 +747,19 @@ impl SchemaConverter {
     fn convert_root(&mut self, schema: &JsonValue) -> String {
         let mut out = String::from("# Imported from JSON Schema (L-021): constructs without an Active counterpart, if any, are reported as W012 notes.\n");
         match schema {
-            JsonValue::Object(_) => {
+            JsonValue::Object(obj) => {
+                // A root schema block is a table contract. A root `type`
+                // array (or a non-object root type) cannot be expressed
+                // without widening, so refuse it (SOLID-021).
+                if let Some(typ) = obj.get("type") {
+                    let representable = typ.as_str().is_some_and(|name| name == "object");
+                    if !representable {
+                        self.fail(
+                            "root JSON Schema `type` must be \"object\" for an Active schema block; a union or non-object root type has no counterpart"
+                                .to_string(),
+                        );
+                    }
+                }
                 out.push_str("schema = ");
                 out.push_str(&self.convert_root_object(schema));
                 out.push('\n');
@@ -737,7 +768,10 @@ impl SchemaConverter {
                 out.push_str("schema = {}\n");
             }
             JsonValue::Bool(false) => {
-                self.note("boolean schema `false` (accept-nothing) has no Active counterpart; emitted open schema".to_string());
+                self.fail(
+                    "boolean schema `false` at '(root)' rejects every value and has no Active counterpart"
+                        .to_string(),
+                );
                 out.push_str("schema = {}\n");
             }
             other => {
@@ -819,9 +853,27 @@ impl SchemaConverter {
     }
 
     fn convert_node(&mut self, schema: &JsonValue, path: &str) -> String {
-        let obj = match schema.as_object() {
-            Some(o) => o,
-            None => return "Any".to_string(),
+        let obj = match schema {
+            JsonValue::Object(o) => o,
+            // `true` accepts everything: `Any` is exact.
+            JsonValue::Bool(true) => return "Any".to_string(),
+            // `false` accepts nothing; Active has no empty type, and
+            // widening to `Any` would invert the contract (SOLID-021).
+            JsonValue::Bool(false) => {
+                self.fail(format!(
+                    "boolean schema `false` at '{}' rejects every value and has no Active counterpart",
+                    display_path(path)
+                ));
+                return "Any".to_string();
+            }
+            other => {
+                self.note(format!(
+                    "schema at '{}' must be an object or boolean, got {}; emitted Any",
+                    display_path(path),
+                    kind_word(other)
+                ));
+                return "Any".to_string();
+            }
         };
         // Loud skips first: combinators, references, conditionals.
         for key in [
@@ -856,6 +908,21 @@ impl SchemaConverter {
         }
         // `title`/`description` are documentation metadata, not constraints:
         // nothing to emit, nothing lost.
+        // `type` may be a union array (`["string", "null"]`): map it to a
+        // OneOf of the members, sharing the object's other constraints,
+        // instead of silently widening to Any (SOLID-021).
+        if let Some(JsonValue::Array(members)) = obj.get("type") {
+            return self.convert_type_array(obj, members, path);
+        }
+        if let Some(value) = obj.get("type") {
+            if !value.is_string() {
+                self.fail(format!(
+                    "JSON Schema type at '{}' must be a string or an array of strings",
+                    display_path(path)
+                ));
+                return "Any".to_string();
+            }
+        }
         let props = obj.get("properties").and_then(|v| v.as_object());
         let required: Vec<&str> = obj
             .get("required")
@@ -892,6 +959,52 @@ impl SchemaConverter {
                 ));
                 "Any".to_string()
             }
+        }
+    }
+
+    /// A JSON Schema `type` array is a union: each member with the object's
+    /// other keywords becomes a branch (`OneOf`). An unknown member is a
+    /// W012 note and is skipped; a union with no representable member
+    /// accepts nothing and is refused rather than widened to `Any`.
+    fn convert_type_array(
+        &mut self,
+        obj: &serde_json::Map<String, JsonValue>,
+        members: &[JsonValue],
+        path: &str,
+    ) -> String {
+        let mut branches: Vec<String> = Vec::new();
+        for member in members {
+            let Some(name) = member.as_str() else {
+                self.note(format!(
+                    "non-string type member at '{}' has no Active counterpart; skipped",
+                    display_path(path)
+                ));
+                continue;
+            };
+            if !matches!(
+                name,
+                "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"
+            ) {
+                self.note(format!(
+                    "unknown type '{name}' at '{}'; member skipped",
+                    display_path(path)
+                ));
+                continue;
+            }
+            let mut single = obj.clone();
+            single.insert("type".to_string(), JsonValue::String(name.to_string()));
+            branches.push(self.convert_node(&JsonValue::Object(single), path));
+        }
+        match branches.len() {
+            0 => {
+                self.fail(format!(
+                    "JSON Schema type array at '{}' has no representable member; it accepts no value",
+                    display_path(path)
+                ));
+                "Any".to_string()
+            }
+            1 => branches.pop().expect("one branch"),
+            _ => format!("OneOf({})", branches.join(", ")),
         }
     }
 

@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: JSON Schema import no longer widens false or type arrays (SOLID-021)
+
+A boolean `false` schema (accepts nothing) and a `type` array were both
+approximated as `Any`, inverting or widening the contract. `false` and a
+non-object root `type` now refuse the import (Active has no empty type);
+`true` stays `Any`; a `type` array becomes `OneOf` of its members sharing
+the object's other keywords, with unknown members noted W012 and skipped
+and an empty/fully-unknown array refused. A non-string/non-array `type`
+is a hard error. Normative: `spec/converters.md` §4.
+
 ### Audit: import validates quantity units (SOLID-020)
 
 A foreign-format quantity wrapper's `unit` was concatenated into emitted

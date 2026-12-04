@@ -11,6 +11,6 @@ test_validate_agrees_with_check (__main__.BindingTest.test_validate_agrees_with_
 test_wasm_resolution_prefers_env_then_bundled (__main__.BindingTest.test_wasm_resolution_prefers_env_then_bundled) ... ok
 
 ----------------------------------------------------------------------
-Ran 11 tests in 2.250s
+Ran 11 tests in 2.128s
 
 OK

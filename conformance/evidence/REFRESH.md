@@ -369,3 +369,27 @@ CI: Conformance, Miri, and Fuzz smoke are green on both; the origin
 Ubuntu job hit a `propose_uses_the_generator_command` flake in the
 first run and was rerun; CodSpeed is finishing. The schema fix clears
 the prior Conformance failure.
+## Evidence refresh 2026-12-04 (alias coverage follow-up, 30e8d413)
+
+`30e8d413` (tree `b81b1df3`) makes profile/alias coverage winner-aware:
+the coverage walk uses the effective winner node and target path for
+aliases, covers profile-only descendants, and inserts empty authoritative
+records so a later base pass cannot resurrect a loser. Regression test:
+a profile overrides `t` with clean `x` and secret `y`; an alias reports
+clean `alias.x` and secret `alias.y`.
+
+- host harness: 16 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty (`harness.json` `56C17456E2FA63FC...`).
+- container harness (image `active-all-toolchains:phase2`): 33/33
+  pass, 0 skipped, parity empty, no leak
+  (`container-harness.json` `AF4F391F2B64ED16...`,
+  `container-harness.log` `7FF1628B7072544F...`).
+- gates.log: all exits 0, 4,462 tests (`51A0BBF61B74A2A4...`).
+- binding proof: Python 11/11 (`E83869AEC444D62B...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`F54F60BDB06A4452...`).
+- agent-kit evaluation: head `30e8d413`, `ok: true`
+  (`67CB7E9D82CD3DB3...`).
+
+CI on this head: CI, Conformance, Miri, Fuzz smoke green on both;
+CodSpeed finishing.

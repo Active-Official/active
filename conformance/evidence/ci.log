@@ -462,3 +462,10 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
     `propose_uses_the_generator_command` Ubuntu flake; the failed job was
     rerun once and passed. Conformance was fixed by the repair-receipt
     schema change.
+  30e8d413  (L-P45 alias/profile coverage follow-up; final head)
+    origin    CI 47261451752 success   Conformance 47261451750 success
+              CodSpeed 47261451640 success  Miri 47261451691 success
+              Fuzz smoke 47261451874 success
+    official  CI 47261456350 success   Conformance 47261456421 success
+              CodSpeed 47261456348 success  Miri 47261456327 success
+              Fuzz smoke 47261456333 success

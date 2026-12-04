@@ -74,3 +74,48 @@ fn a_let_bound_target_names_the_literal() {
         "{diags:?}"
     );
 }
+
+#[test]
+fn a_cone_pulls_an_out_of_cone_sibling_trigger_into_validation() {
+    // SOLID-005: `a.x` requires the sibling `a.mode`, then root `mode`;
+    // both are false, so the full run emits T010. A cone that omits the
+    // trigger values skips T010 and disagrees with the full run.
+    let src = "schema = {\n  mode = Bool,\n  a = Table { mode = Bool, x = Int(requires = \"mode\") },\n}\nmode = false\na = { mode = false, x = 1 }\n";
+    let module = parse(src, "cone-requires").expect("parse");
+    let engine = Engine::new();
+    let (_value, full) = engine.evaluate(&module).expect("full evaluate");
+    assert!(
+        full.iter().any(|d| d.code == "T010"),
+        "the full run must refuse the present field: {full:?}"
+    );
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("a.x".into()))
+        .expect("cone evaluate");
+    assert!(
+        cone.diagnostics.iter().any(|d| d.code == "T010"),
+        "the cone must emit the same T010: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
+fn a_cone_pulls_an_out_of_cone_root_trigger_into_validation() {
+    // The sibling spelling is absent, so validation falls back to the
+    // root `gate`; the cone must materialise that root field too.
+    let src = "schema = {\n  gate = Bool,\n  a = Table { x = Int(requires = \"gate\") },\n}\ngate = false\na = { x = 1 }\n";
+    let module = parse(src, "cone-root-requires").expect("parse");
+    let engine = Engine::new();
+    let (_value, full) = engine.evaluate(&module).expect("full evaluate");
+    assert!(
+        full.iter().any(|d| d.code == "T010"),
+        "the full run must refuse the present field: {full:?}"
+    );
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("a.x".into()))
+        .expect("cone evaluate");
+    assert!(
+        cone.diagnostics.iter().any(|d| d.code == "T010"),
+        "the cone must emit the same T010: {:?}",
+        cone.diagnostics
+    );
+}

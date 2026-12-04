@@ -26,11 +26,17 @@ pre-L-P40 whole-tree walk, and is the compatibility door on `eval`,
   never hides a static budget trip.
 - The DYNAMIC accountant is demand-scoped: the value walk materialises
   only the cone's closure (the demanded subtree, its ancestors, and
-  the transform, check, and envelope inputs it reads), and the
-  accountant is seeded with that closure's DP total instead of the
-  whole graph's. An undemanded pathological subtree cannot deny
-  service to the demanded cone (LANG-C-013); measured growth inside
-  the cone still charges X006 at the point a full run would.
+  the transform, check, envelope, and schema-validation inputs it
+  reads), and the accountant is seeded with that closure's DP total
+  instead of the whole graph's. Schema-validation inputs include the
+  document field a literal `requires` target names — both the
+  sibling-relative and root-absolute spellings, since validation reads
+  either — and that field's own `requires` chain. A computed target
+  (`requires = env("T")`) is known only at run time, so its field
+  cannot join the static closure. An undemanded pathological subtree
+  cannot deny service to the demanded cone (LANG-C-013); measured
+  growth inside the cone still charges X006 at the point a full run
+  would.
 - The cone's diagnostics are a subsequence of the full run's, in the
   same topological order.
 - Projection equality: the emitted cone value equals the projection of

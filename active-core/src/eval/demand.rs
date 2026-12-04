@@ -517,6 +517,25 @@ fn include_schema_inputs(
             // resolves segments through `Node::Table` fields), so it never
             // carries a bracket to match against the wildcard.
             if path_in_cone(prefix, cone) {
+                // SOLID-005: validation reads the trigger field's value to
+                // decide T004/T010. The argument node alone is a string, so
+                // the trigger field itself must join the cone or the cone
+                // check silently skips T010 that the full run emits.
+                if let Some(requires) = field.requires {
+                    if let Some(target) = literal_requires_target(module, requires) {
+                        if let Some(schema_root) = module.schema {
+                            RequiresChain {
+                                module,
+                                schema: schema_root,
+                                members,
+                                expanded,
+                                stack,
+                                visited: BTreeSet::new(),
+                            }
+                            .include(prefix, &target);
+                        }
+                    }
+                }
                 for arg in [
                     field.min,
                     field.max,
@@ -557,6 +576,104 @@ fn include_schema_inputs(
             );
         }
         _ => {}
+    }
+}
+
+/// The literal `requires` target, or a `let`-bound literal target.
+/// A computed target (`requires = env("T")`) is only known at run time,
+/// so it cannot seed the static cone; validation still reads it from
+/// the argument node, which `include_schema_inputs` materialises.
+fn literal_requires_target(module: &Module, id: NodeId) -> Option<String> {
+    match module.get(id)? {
+        Node::Literal(Value::String(text)) => Some(text.clone()),
+        Node::Ref(to) => match module.get(*to)? {
+            Node::Literal(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Resolve a dotted document path through root tables only. Unlike
+/// [`Module::resolve_value_path`], there is no `let`-binding fallback:
+/// validation reads the trigger from the evaluated root table, so a
+/// binding of the same name is not the field the check needs.
+fn resolve_document_path(module: &Module, path: &str) -> Option<NodeId> {
+    let mut id = module.root?;
+    for segment in path.split('.') {
+        let Node::Table { fields } = module.get(id)? else {
+            return None;
+        };
+        id = *fields.get(segment)?;
+    }
+    Some(id)
+}
+
+/// The schema node at a dotted document path (a nested table's fields or
+/// an array's element), used to follow a chained `requires`.
+fn schema_node_at(module: &Module, schema: NodeId, path: &str) -> Option<NodeId> {
+    let mut id = schema;
+    for segment in path.split('.') {
+        id = match module.get(id)? {
+            Node::SchemaTable { fields, .. } => *fields.get(segment)?,
+            Node::SchemaArray { element } => *element,
+            _ => return None,
+        };
+    }
+    Some(id)
+}
+
+/// Include the document field a literal `requires` target names and
+/// follow that field's own `requires` chain (SOLID-005).
+///
+/// Validation resolves the target sibling-first, then document-root
+/// absolute. Both candidates are included: `requires_enabled` ORs them
+/// (it reads the root when the sibling is absent or disabled), so a cone
+/// holding only one candidate would still disagree with the full run.
+/// `visited` breaks A-requires-B, B-requires-A cycles.
+struct RequiresChain<'a> {
+    module: &'a Module,
+    schema: NodeId,
+    members: &'a mut [bool],
+    expanded: &'a mut [bool],
+    stack: &'a mut Vec<NodeId>,
+    visited: BTreeSet<String>,
+}
+
+impl RequiresChain<'_> {
+    fn include(&mut self, field_path: &str, target: &str) {
+        let mut candidates: Vec<String> = Vec::new();
+        // A field under an array wildcard has no single static sibling
+        // table; the root spelling can still resolve.
+        if !field_path.contains("[]") {
+            if let Some((parent, _)) = field_path.rsplit_once('.') {
+                if !parent.is_empty() {
+                    candidates.push(format!("{parent}.{target}"));
+                }
+            }
+        }
+        candidates.push(target.to_string());
+        for candidate in candidates {
+            if !self.visited.insert(candidate.clone()) {
+                continue;
+            }
+            if let Some(value) = resolve_document_path(self.module, &candidate) {
+                include_subtree(self.module, value, self.members, self.expanded, self.stack);
+            }
+            let Some(schema_id) = schema_node_at(self.module, self.schema, &candidate) else {
+                continue;
+            };
+            let Some(Node::SchemaField { field }) = self.module.get(schema_id) else {
+                continue;
+            };
+            let Some(next) = field
+                .requires
+                .and_then(|id| literal_requires_target(self.module, id))
+            else {
+                continue;
+            };
+            self.include(&candidate, &next);
+        }
     }
 }
 
@@ -727,6 +844,66 @@ mod tests {
         assert!(closure.contains(base));
         let other = m.resolve_value_path("other").unwrap();
         assert!(!closure.contains(other));
+    }
+
+    #[test]
+    fn cone_carries_both_requires_trigger_spellings() {
+        // SOLID-005: validation reads the sibling spelling first and the
+        // root spelling when the sibling is absent or disabled, so both
+        // must be materialised; an unrelated sibling stays out.
+        let m = module(
+            "schema = {\n  mode = Bool,\n  a = Table { mode = Bool, x = Int(requires = \"mode\") },\n}\nmode = false\na = { mode = false, x = 1 }\n",
+        );
+        let got = member_paths(&m, "a.x");
+        assert!(got.contains(&"a.mode".to_string()), "{got:?}");
+        assert!(got.contains(&"mode".to_string()), "{got:?}");
+        assert!(got.contains(&"a.x".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn cone_carries_a_root_requires_trigger() {
+        let m = module(
+            "schema = {\n  gate = Bool,\n  a = Table { x = Int(requires = \"gate\") },\n}\ngate = false\na = { x = 1 }\n",
+        );
+        let got = member_paths(&m, "a.x");
+        assert!(got.contains(&"gate".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn cone_carries_a_chained_requires_trigger() {
+        // x requires first, first requires second, second requires gate:
+        // the whole chain joins the cone (sibling spellings, then root).
+        let m = module(
+            "schema = {\n  gate = Bool,\n  a = Table { first = Bool(requires = \"second\"), second = Bool(requires = \"gate\"), x = Int(requires = \"first\") },\n}\ngate = false\na = { first = false, second = false, x = 1 }\n",
+        );
+        let got = member_paths(&m, "a.x");
+        assert!(got.contains(&"a.first".to_string()), "{got:?}");
+        assert!(got.contains(&"a.second".to_string()), "{got:?}");
+        assert!(got.contains(&"gate".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn cone_keeps_an_already_demanded_trigger_once() {
+        // The trigger is inside the demanded subtree: inclusion is
+        // idempotent and the sibling of the cone root stays out.
+        let m = module(
+            "schema = {\n  a = Table { gate = Bool, x = Int(requires = \"gate\"), sib = Int },\n}\na = { gate = true, x = 1, sib = 2 }\n",
+        );
+        let got = member_paths(&m, "a.x");
+        assert!(got.contains(&"a.gate".to_string()), "{got:?}");
+        assert!(!got.contains(&"a.sib".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn cone_tolerates_a_nonexistent_requires_target() {
+        // Validation reports the dangling target (T003); the cone has no
+        // value to include and must still shape.
+        let m = module(
+            "schema = {\n  a = Table { x = Int(requires = \"ghost\") },\n}\na = { x = 1 }\n",
+        );
+        let closure = cone_closure(&m, "a.x").expect("closure");
+        let path = m.resolve_value_path("a.x").unwrap();
+        assert!(closure.contains(path));
     }
 
     #[test]

@@ -7864,14 +7864,12 @@ other:
     }
 
     #[test]
-    fn cone_does_not_fabricate_a_disabled_requires_trip() {
-        // Review-F2: `cert` `requires` the sibling `tls`. Under the cone
-        // `server.cert` that sibling lies outside the demand, so its
-        // absence from the evaluated table is an artifact of the cone,
-        // not a disabled trigger. The cone must return the value with no
-        // T010 and match the plain run. The genuinely-disabled document
-        // is the negative control: the plain run still trips T010, and
-        // the cone omits it (a subsequence of the full run's records).
+    fn cone_validates_a_requires_trigger_it_materialises() {
+        // SOLID-005: the trigger field joins the cone, so cone validation
+        // decides T004/T010 from the same evaluated value as the full
+        // run. An enabled trigger emits T010 in neither path; a disabled
+        // trigger emits it in both (the cone's diagnostics stay an
+        // ordered subsequence of the full run's).
         let enabled = crate::parse(
             "schema = { server = Table { closed = true, tls = Bool, cert = String(requires = \"tls\") } }\nserver = { tls = true, cert = \"c\" }\n",
             "requires-cone",
@@ -7885,7 +7883,7 @@ other:
         );
         let cone = engine
             .evaluate_demanded(&enabled, &Demand::Cone("server.cert".to_string()))
-            .expect("the cone must not fabricate a T010");
+            .expect("an enabled trigger cannot refuse the cone");
         assert!(
             !cone.diagnostics.iter().any(|d| d.code == "T010"),
             "the cone fabricated a T010: {:?}",
@@ -7910,10 +7908,10 @@ other:
         );
         let cone = engine
             .evaluate_demanded(&disabled, &Demand::Cone("server.cert".to_string()))
-            .expect("the disabled trigger is out of the cone's demand");
+            .expect("the disabled trigger is materialised, not a refusal");
         assert!(
-            !cone.diagnostics.iter().any(|d| d.code == "T010"),
-            "the cone reported a T010 the cone's demand never evaluated: {:?}",
+            cone.diagnostics.iter().any(|d| d.code == "T010"),
+            "the cone must report the same T010 as the full run: {:?}",
             cone.diagnostics
         );
     }

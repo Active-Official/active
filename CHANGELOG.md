@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: cone validation includes `requires` triggers (SOLID-005)
+
+A demand (cone) evaluation materialises the document field a literal
+`requires` target names — the sibling-relative spelling, the
+root-absolute spelling, and that field's own `requires` chain — so cone
+validation emits the same T004/T010 diagnostics as a full evaluation.
+Before this, the trigger value sat outside the cone and
+`requires_target_materialised` skipped T010, letting a cone accept a
+document the full run refuses. Computed targets (`requires = env("T")`)
+remain runtime-only. Normative: `spec/partial-eval.md` §1.
+
 ### Audit: v1 envelope downgrade cannot shed a narrowed grant (SOLID-004)
 
 A Data-mode source that declares a narrower `capabilities` set and then

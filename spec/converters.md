@@ -24,7 +24,11 @@ from the value tree with the same shapes:
   identifiers, so import mangled the unit and lost the type. Import recognises
   the wrapper and re-emits the typed literal, so the mapping is a fixed point
   for every quantity kind (LANG-B-019). `%` is stored normalized (0.25) and
-  re-emitted as `25%`.
+  re-emitted as `25%`. The `unit` is untrusted text that would become source:
+  import accepts only one suffix from the parser's admitted table
+  (`ADMITTED_UNIT_SUFFIXES`), validates before emission, and writes the
+  canonical `Unit::suffix`, never the input text. Any other unit is **E054**
+  and the import refuses the value (SOLID-020).
 - Array/Table → JSON array/object, recursively.
 - Secret(_) → `"***SECRET***"` (never the value, C-036).
 - Blob → `{"$active.blob": {hash, size, media_type, tainted}}`, the

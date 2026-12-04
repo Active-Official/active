@@ -159,3 +159,146 @@ fn ordinary_floats_import_compactly() {
         "no zero padding for ordinary values: {text}"
     );
 }
+
+fn quantity_doc(unit: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": 1,
+        "q": {"$active.quantity": {"unit": unit, "value": 1.0}}
+    })
+}
+
+fn quantity_unit(json: &serde_json::Value) -> Option<String> {
+    json.pointer("/q/$active.quantity/unit")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+#[test]
+fn import_refuses_a_quantity_unit_outside_the_admitted_table() {
+    // SOLID-020: the unit is untrusted text concatenated into source.
+    for unit in [
+        "s\nb = 1",
+        "s\rb = 1",
+        "s b",
+        "s;b",
+        "s = 1",
+        "",
+        "s junk",
+        "Pа", // Cyrillic `а`, not ASCII `a`
+        "Pa\u{200b}",
+    ] {
+        let (source, notes) =
+            active_core::convert::import::json_value_to_active(&quantity_doc(unit));
+        assert!(
+            notes
+                .iter()
+                .any(|d| d.code == "E054" && d.severity == active_core::Severity::Error),
+            "{unit:?}: {notes:?}"
+        );
+        assert!(!source.contains("b = 1"), "{unit:?}: {source}");
+        assert!(
+            !source.contains("q ="),
+            "{unit:?}: the refused key must not emit: {source}"
+        );
+        parse(&source, "import-refused").expect("the remaining source parses");
+    }
+}
+
+#[test]
+fn a_nested_invalid_unit_becomes_null_without_injection() {
+    let doc = serde_json::json!({
+        "ok": 1,
+        "arr": [{"$active.quantity": {"unit": "s\nb = 1", "value": 1.0}}]
+    });
+    let (source, notes) = active_core::convert::import::json_value_to_active(&doc);
+    assert!(!source.contains("b = 1"), "{source}");
+    assert!(source.contains("arr = [null]"), "{source}");
+    assert!(notes.iter().any(|d| d.code == "E054"), "{notes:?}");
+    parse(&source, "import-nested").expect("source parses");
+}
+
+#[test]
+fn every_admitted_unit_imports_with_its_canonical_suffix() {
+    for &suffix in active_core::types::ADMITTED_UNIT_SUFFIXES {
+        let unit = active_core::types::unit_from_admitted(suffix)
+            .unwrap_or_else(|| panic!("admitted suffix {suffix:?} must parse"));
+        let canonical = unit.suffix();
+        let (source, notes) =
+            active_core::convert::import::json_value_to_active(&quantity_doc(suffix));
+        assert!(
+            notes.iter().all(|d| d.code != "E054"),
+            "{suffix:?}: {notes:?}"
+        );
+        assert!(source.contains(&canonical), "{suffix:?} -> {source}");
+        let module = parse(&source, "unit-roundtrip").expect("parse");
+        let (value, diags) = Engine::new().evaluate(&module).expect("evaluate");
+        assert!(diags.is_empty(), "{suffix:?}: {diags:?}");
+        let json: serde_json::Value =
+            serde_json::from_str(&active_core::convert::value_to_pretty_json(&value))
+                .expect("json");
+        // Time units evaluate to a duration (`$active.duration`) and byte
+        // units to an integer; both are the documented lossy-but-valid
+        // export. Every other unit stays a quantity with the canonical
+        // suffix.
+        let time = matches!(
+            unit,
+            active_core::types::Unit::Nanoseconds
+                | active_core::types::Unit::Microseconds
+                | active_core::types::Unit::Milliseconds
+                | active_core::types::Unit::Seconds
+                | active_core::types::Unit::Minutes
+                | active_core::types::Unit::Hours
+                | active_core::types::Unit::Days
+                | active_core::types::Unit::Weeks
+        );
+        let bytes = matches!(
+            unit,
+            active_core::types::Unit::Bytes
+                | active_core::types::Unit::Kibibytes
+                | active_core::types::Unit::Mebibytes
+                | active_core::types::Unit::Gibibytes
+                | active_core::types::Unit::Tebibytes
+                | active_core::types::Unit::Pebibytes
+                | active_core::types::Unit::Exbibytes
+                | active_core::types::Unit::Kilobytes
+                | active_core::types::Unit::Megabytes
+                | active_core::types::Unit::Gigabytes
+                | active_core::types::Unit::Terabytes
+        );
+        if time {
+            assert!(
+                json.pointer("/q/$active.duration").is_some(),
+                "{suffix:?}: {json}"
+            );
+        } else if bytes {
+            assert!(json["q"].is_number(), "{suffix:?}: {json}");
+        } else {
+            assert_eq!(
+                quantity_unit(&json).as_deref(),
+                Some(canonical.as_str()),
+                "{suffix:?}: {json}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_unitless_value_imports_unchanged() {
+    let doc = serde_json::json!({"ok": 1, "q": 5});
+    let (source, notes) = active_core::convert::import::json_value_to_active(&doc);
+    assert_eq!(source.trim(), "ok = 1\nq = 5");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn the_text_importer_reports_e054_for_a_newline_unit() {
+    let text = r#"{"ok":1,"q":{"$active.quantity":{"unit":"s\nb = 1","value":1.0}}}"#;
+    let (source, notes) = active_core::convert::json_text_to_active(text).expect("json parses");
+    assert!(!source.contains("b = 1"), "{source}");
+    assert!(
+        notes
+            .iter()
+            .any(|d| d.code == "E054" && d.severity == active_core::Severity::Error),
+        "{notes:?}"
+    );
+}

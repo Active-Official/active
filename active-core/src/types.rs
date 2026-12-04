@@ -89,6 +89,32 @@ pub enum Unit {
     Custom(String),
 }
 
+/// The unit suffixes the lexer admits immediately after a number. This is
+/// the single table: the lexer and the foreign-format importer both use
+/// it, so an imported unit can never spell something the parser would not
+/// lex as one unit (SOLID-020). The importer validates against this list
+/// and emits the canonical [`Unit::suffix`], never the untrusted text.
+pub const ADMITTED_UNIT_SUFFIXES: &[&str] = &[
+    "ns", "us", "µs", "ms", "s", "m", "h", "d", "B", "KiB", "MiB", "GiB", "TiB", "KB", "MB", "GB",
+    "TB", "/s", "/m", "/h", "per_s", "per_m", "per_h", "req/s", "req_s", "/req/s", "/req/m",
+    "/req/h", "req/m", "req_m", "req/h", "req_h", "%", "Hz", "kHz", "MHz", "GHz", "THz", "b", "Kb",
+    "Mb", "Gb", "bps", "Kbps", "Mbps", "Gbps", "MB/s", "week", "sec", "min", "tokens", "ktokens",
+    "Mtokens", "tok/s", "FLOPS", "TFLOPS", "PFLOPS", "Pa", "bar", "psi", "V", "A", "W", "J", "kWh",
+    "N", "deg", "rad", "rpm", "meter", "km", "kg", "g", "PiB", "EiB", "K", "Cel", "Fahr", "dB",
+];
+
+/// Parse a unit suffix only when the lexer would admit it: exactly one
+/// entry from [`ADMITTED_UNIT_SUFFIXES`], with no whitespace, punctuation,
+/// trailing text, or the `Custom` fallback of [`Unit::from_suffix`]
+/// (SOLID-020).
+pub fn unit_from_admitted(suffix: &str) -> Option<Unit> {
+    if ADMITTED_UNIT_SUFFIXES.contains(&suffix) {
+        Unit::from_suffix(suffix)
+    } else {
+        None
+    }
+}
+
 impl Unit {
     pub fn from_suffix(s: &str) -> Option<Self> {
         match s {

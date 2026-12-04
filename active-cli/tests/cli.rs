@@ -12168,3 +12168,30 @@ fn graph_formats_redact_a_material_binding_name() {
     assert!(!body.contains("q7"), "{body}");
     assert!(body.contains("a.***SECRET***"), "{body}");
 }
+
+#[test]
+fn import_refuses_an_injected_quantity_unit() {
+    // SOLID-020: a newline in the untrusted unit must not smuggle source.
+    let f = fixture(
+        "conv_import_unit.json",
+        r#"{"ok":1,"q":{"$active.quantity":{"unit":"s\nb = 1","value":1.0}}}"#,
+    );
+    let out = active()
+        .args(["import", "--from", "json"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success(),
+        "an invalid unit must fail the import"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("E054"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("b = 1"),
+        "injected source escaped: {stdout}"
+    );
+    // A hard import refusal withholds the source entirely.
+    assert!(stdout.trim().is_empty(), "{stdout}");
+}

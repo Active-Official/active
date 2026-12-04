@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: import validates quantity units (SOLID-020)
+
+A foreign-format quantity wrapper's `unit` was concatenated into emitted
+Active source as raw text, so a newline could inject statements. Import
+now validates the unit against the parser's single admitted table
+(`ADMITTED_UNIT_SUFFIXES`, shared with the lexer) and emits the canonical
+`Unit::suffix`, never the input text. Any other unit is **E054**; the CLI
+import exits nonzero and withholds the source. No historical exemption:
+every admitted suffix still imports, unitless values are unchanged, and
+a nested invalid quantity becomes `null` with the diagnostic. Normative:
+`spec/converters.md` §2; `docs/diagnostics.md` E054.
+
 ### Audit: graph path reconstruction reuses one label map (SOLID-019)
 
 `shortest_path` mapped each reconstructed element through `node_label`,

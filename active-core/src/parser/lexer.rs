@@ -1171,17 +1171,7 @@ impl Lexer {
             return None;
         }
 
-        const KNOWN: &[&str] = &[
-            "ns", "us", "µs", "ms", "s", "m", "h", "d", "B", "KiB", "MiB", "GiB", "TiB", "KB",
-            "MB", "GB", "TB", "/s", "/m", "/h", "per_s", "per_m", "per_h", "req/s", "req_s",
-            "/req/s", "/req/m", "/req/h", "req/m", "req_m", "req/h", "req_h", "%", "Hz", "kHz",
-            "MHz", "GHz", "THz", "b", "Kb", "Mb", "Gb", "bps", "Kbps", "Mbps", "Gbps", "MB/s",
-            "week", "sec", "min", "tokens", "ktokens", "Mtokens", "tok/s", "FLOPS", "TFLOPS",
-            "PFLOPS", "Pa", "bar", "psi", "V", "A", "W", "J", "kWh", "N", "deg", "rad", "rpm",
-            "meter", "km", "kg", "g", "PiB", "EiB", "K", "Cel", "Fahr", "dB",
-        ];
-
-        if KNOWN.contains(&s.as_str()) {
+        if crate::types::ADMITTED_UNIT_SUFFIXES.contains(&s.as_str()) {
             Some(s)
         } else {
             // rollback

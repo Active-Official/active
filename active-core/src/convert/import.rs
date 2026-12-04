@@ -156,9 +156,22 @@ impl Emitter {
                     ),
                 );
             }
-            if let Some(lit) = quantity_literal(val) {
-                out.push_str(&format!("{pad}{clean} = {lit}\n"));
-                continue;
+            match quantity_literal(val) {
+                Ok(Some(lit)) => {
+                    out.push_str(&format!("{pad}{clean} = {lit}\n"));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    self.error(
+                        "E054",
+                        format!(
+                            "quantity at '{}' has a unit that is not an admitted suffix; import refused",
+                            display_path(&child)
+                        ),
+                    );
+                    continue;
+                }
             }
             if let Some(tag) = nonfinite_float_literal(val) {
                 // LANG-F-003: the value is tagged on the wire, but Active
@@ -264,8 +277,17 @@ impl Emitter {
                 if let Some(lit) = duration_literal(val) {
                     return lit;
                 }
-                if let Some(lit) = quantity_literal(val) {
-                    return lit;
+                match quantity_literal(val) {
+                    Ok(Some(lit)) => return lit,
+                    Ok(None) => {}
+                    Err(()) => {
+                        self.error(
+                            "E054",
+                            "nested quantity has a unit that is not an admitted suffix; imported as null"
+                                .to_string(),
+                        );
+                        return "null".to_string();
+                    }
                 }
                 if nonfinite_float_literal(val).is_some() {
                     // Inline contexts cannot carry the note text; the
@@ -345,6 +367,14 @@ impl Emitter {
 
     fn note(&mut self, code: &str, message: String) {
         self.diags.push(Self::note_static(code, message));
+    }
+
+    /// A hard import refusal (E054): the emitted source omits or nulls
+    /// the value, and callers gate on an Error diagnostic.
+    fn error(&mut self, code: &str, message: String) {
+        let mut diagnostic = Self::note_static(code, message);
+        diagnostic.severity = Severity::Error;
+        self.diags.push(diagnostic);
     }
 
     fn note_static(code: &str, message: String) -> Diagnostic {
@@ -581,18 +611,39 @@ fn nonfinite_float_literal(val: &JsonValue) -> Option<&str> {
 /// {"unit": "%", "value": 0.25}}`) and render the Active literal it
 /// stands for (`0.25%`). Round-trip fixed point for every unit kind
 /// (LANG-B-019).
-fn quantity_literal(val: &JsonValue) -> Option<String> {
-    let obj = val.as_object()?;
+///
+/// The unit is untrusted input concatenated into source, so it must be
+/// exactly one suffix from the parser's admitted table (SOLID-020). The
+/// emitted suffix is [`Unit::suffix`] (a constant from code), never the
+/// input text; a wrapper with any other unit is `Err(())` and the caller
+/// refuses the value with E054.
+fn quantity_literal(val: &JsonValue) -> Result<Option<String>, ()> {
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
     if obj.len() != 1 {
-        return None;
+        return Ok(None);
     }
-    let inner = obj.get("$active.quantity")?.as_object()?;
-    let unit = inner.get("unit")?.as_str()?;
-    let value = inner.get("value")?.as_f64()?;
+    let Some(inner) = obj.get("$active.quantity").and_then(JsonValue::as_object) else {
+        return Ok(None);
+    };
+    let (Some(unit), Some(value)) = (
+        inner.get("unit").and_then(JsonValue::as_str),
+        inner.get("value").and_then(JsonValue::as_f64),
+    ) else {
+        return Ok(None);
+    };
+    let Some(unit) = crate::types::unit_from_admitted(unit) else {
+        return Err(());
+    };
     // `%` normalises by /100 at evaluation, so the emitted amount must be
     // the pre-normalisation percentage (0.25 -> `25%`); every other unit
     // is linear (LANG-B-019).
-    let amount = if unit == "%" { value * 100.0 } else { value };
+    let amount = if unit == crate::types::Unit::Percent {
+        value * 100.0
+    } else {
+        value
+    };
     // A quantity's amount is a Float: an integer spelling would lex as an
     // Int and can overflow i64 on the wire round trip (P38-F3).
     let text = format!("{amount}");
@@ -601,7 +652,7 @@ fn quantity_literal(val: &JsonValue) -> Option<String> {
     } else {
         format!("{text}.0")
     };
-    Some(format!("{text}{unit}"))
+    Ok(Some(format!("{text}{}", unit.suffix())))
 }
 
 /// Contextual renames, applied after `sanitize_key` wherever a value

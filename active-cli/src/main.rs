@@ -7753,6 +7753,15 @@ fn main() -> anyhow::Result<()> {
             for d in &notes {
                 report(d, &name);
             }
+            // A hard import refusal (E054 and future Error codes) means
+            // the emitted source is not faithful; exit non-zero. Lossy
+            // W-codes stay best-effort with exit 0 (spec §5).
+            if notes
+                .iter()
+                .any(|d| d.severity == active_core::Severity::Error)
+            {
+                std::process::exit(1);
+            }
             out!("{source}");
         }
         Commands::Generate {

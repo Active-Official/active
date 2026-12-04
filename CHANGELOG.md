@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: schema inspect redacts identity fields (SOLID-009)
+
+The INSPECT v2 document now redacts each entry's `path` and `name` with
+`SecretProfile::redact_identity`, so a schema field name or path segment
+that equals a material value (including a one- to three-byte secret)
+renders the marker. `kind`, `type`, and `required` stay structural and
+queryable; a path with no material text is unchanged. Normative:
+`spec/secrets.md` §3.
+
 ### Audit: lint JSON redacts short identities (SOLID-008)
 
 The `lint --format json` report now redacts the structured `path` as well

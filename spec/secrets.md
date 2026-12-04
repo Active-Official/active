@@ -95,7 +95,10 @@ media/payload, and a budget trip.
   unrelated word such as `banana` is untouched. A final whole-string pass
   applies the four-byte substring rule for values that span a separator.
   JSON lint reports redact both the message and the path field; SARIF
-  carries no path field and is unchanged.
+  carries no path field and is unchanged. The schema-inspect document
+  (`convert::schema_inspect`) redacts each entry's `path` and `name` with
+  the same rule; `kind`, `type`, and `required` remain structural and
+  queryable.
 - **Derived scalar material (P37-N2).** A value computed from secret
   operands by equality or comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
   is material for every export path even when the evaluated result is a

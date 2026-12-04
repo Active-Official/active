@@ -2490,17 +2490,54 @@ fn inspect_value_block_redacts_a_short_blob_media_type() {
 }
 
 #[test]
-fn inspect_keeps_structural_fields_that_match_a_secret() {
-    // Review 67: structural keys of an inspect entry stay queryable.
+fn inspect_redacts_identity_fields_that_match_a_secret() {
+    // SOLID-009: a field name or path segment equal to a material value
+    // is a secret copy, so the identity fields redact at any length.
+    // Structural kind/type stay queryable.
     let src = "s = secret(\"host\")\nschema = { host = String }\nhost = \"x\"\n";
-    let module = parse(src, "inspect-structure").expect("parse");
+    let module = parse(src, "inspect-identity").expect("parse");
     let report =
         active_core::convert::schema_inspect_with_profile(&module, None).expect("schema inspect");
     let entry = &report["fields"][0];
-    assert_eq!(entry["path"], "host", "{entry}");
-    assert_eq!(entry["name"], "host", "{entry}");
+    assert_eq!(entry["path"], "***SECRET***", "{entry}");
+    assert_eq!(entry["name"], "***SECRET***", "{entry}");
     assert_eq!(entry["kind"], "field", "{entry}");
     assert_eq!(entry["type"], "String", "{entry}");
+}
+
+#[test]
+fn inspect_redacts_short_material_identity_segments() {
+    // A 2-byte secret names one schema field; only that entry redacts.
+    let src = "s = secret(\"ab\")\nschema = { ab = Int, ok = Int }\nab = 1\nok = 2\n";
+    let module = parse(src, "inspect-short-identity").expect("parse");
+    let report =
+        active_core::convert::schema_inspect_with_profile(&module, None).expect("schema inspect");
+    assert_eq!(report["fields"][0]["path"], "***SECRET***", "{report}");
+    assert_eq!(report["fields"][0]["name"], "***SECRET***", "{report}");
+    assert_eq!(report["fields"][1]["path"], "ok", "{report}");
+    assert_eq!(report["fields"][1]["name"], "ok", "{report}");
+}
+
+#[test]
+fn inspect_redacts_a_secret_embedded_in_a_name() {
+    // A longer material value inside a name is redacted in place, the
+    // same rule the diagnostic message redactor applies.
+    let src = "s = secret(\"abcd\")\nschema = { xabcdx = Int }\nxabcdx = 1\n";
+    let module = parse(src, "inspect-substring-identity").expect("parse");
+    let report =
+        active_core::convert::schema_inspect_with_profile(&module, None).expect("schema inspect");
+    assert_eq!(report["fields"][0]["path"], "x***SECRET***x", "{report}");
+    assert_eq!(report["fields"][0]["name"], "x***SECRET***x", "{report}");
+}
+
+#[test]
+fn inspect_keeps_an_identity_with_no_material_text() {
+    let src = "schema = { server = Table { port = Int } }\nserver = { port = 1 }\n";
+    let module = parse(src, "inspect-clean-identity").expect("parse");
+    let report =
+        active_core::convert::schema_inspect_with_profile(&module, None).expect("schema inspect");
+    assert_eq!(report["fields"][1]["path"], "server.port", "{report}");
+    assert_eq!(report["fields"][1]["name"], "port", "{report}");
 }
 
 #[test]

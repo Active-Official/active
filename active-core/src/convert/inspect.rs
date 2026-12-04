@@ -69,9 +69,13 @@ fn push_field(
             let version = redact_meta(&meta.version);
             let min_reader = redact_meta(&meta.min_reader);
             let min_writer = redact_meta(&meta.min_writer);
+            // SOLID-009: a field name or path segment that equals a
+            // material value is a secret copy. Structure stays queryable
+            // (`kind`, `type`, `closed`); the identity text is redacted
+            // exactly as diagnostics are, short values included.
             out.push(json!({
-                "path": path,
-                "name": name,
+                "path": profile.redact_identity(&path),
+                "name": profile.redact_identity(&name),
                 "kind": "table",
                 "type": "Table",
                 "required": true,
@@ -113,8 +117,8 @@ fn push_field(
                 _ => "Any".to_string(),
             };
             out.push(json!({
-                "path": path,
-                "name": name,
+                "path": profile.redact_identity(&path),
+                "name": profile.redact_identity(&name),
                 "kind": "array",
                 "type": "Array",
                 "required": true,
@@ -312,8 +316,8 @@ fn field_entry(
     let required =
         !matches!(field.typ, ActiveType::Null) && literal_default(module, field).is_none();
     let mut entry = json!({
-        "path": path,
-        "name": name,
+        "path": profile.redact_identity(&path),
+        "name": profile.redact_identity(&name),
         "kind": "field",
         "type": stable_type(field),
         "required": required,
@@ -336,8 +340,9 @@ fn field_entry(
         "closed": closed,
         "element": JsonValue::Null,
     });
-    // Redact the value-bearing slot only: `path`, `name`, `kind`, and
-    // `type` are structure and must stay queryable.
+    // `path` and `name` are identity text and were redacted above; `kind`,
+    // `type`, and `required` are structure and stay queryable. The
+    // value-bearing default slot is redacted as a value.
     profile.redact_json(&mut entry["default"]);
     entry
 }

@@ -451,3 +451,14 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
     official  CI 47231838502 success   Conformance 47231838385 success
               CodSpeed 47231838480 success  Miri 47231838469 success
               Fuzz smoke 47231838658 success
+  17dee59b  (L-P45 review round 2; final head)
+    origin    CI 47248837052 success   Conformance 47248836925 success
+              CodSpeed 47248836965 success  Miri 47248836868 success
+              (Fuzz smoke path-filtered for this schema/docs head; the
+               code head 8eca47ce ran it green: 47247034060)
+    official  CI 47248843300 success   Conformance 47248843110 success
+              CodSpeed 47248843116 success  Miri 47248843203 success
+    Note: the first origin CI at this head hit the unrelated
+    `propose_uses_the_generator_command` Ubuntu flake; the failed job was
+    rerun once and passed. Conformance was fixed by the repair-receipt
+    schema change.

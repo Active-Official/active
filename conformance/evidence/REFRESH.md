@@ -315,3 +315,57 @@ Review record: the first L-P45 review (token-harbor DeepSeek) found 12
 issues; all are fixed and pinned. The ceremony review (Kimi K3.1 Pro)
 is running on the 48,307-byte fix diff; CI on both remotes is the
 independent gate.
+
+## Evidence refresh 2026-12-04 (L-P45 text/sandbox follow-up, a0b2498c)
+
+`a0b2498c` (tree `4c7009ea`) is the Architect-Bud follow-up: the
+stale parse-only why comment is corrected, why is added to the
+out-of-closure env refusal test, effect/loser labels and files are
+escaped in why and inspect text, and why --sandbox-closure now
+propagates the closure refusal instead of reporting effects unknown.
+
+- host harness: 16 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty; effects/effects-cli pass
+  (`harness.json` SHA-256 `56C17456E2FA63FC...`).
+- container harness (image `active-all-toolchains:phase2`): 33/33
+  pass, 0 skipped, 0 failed, parity empty, no leak;
+  `container-harness.json` `AF4F391F2B64ED16...`,
+  `container-harness.log` `8CEC51CF794B9CED...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,456 tests
+  (`F42384CB62B9AE64...`).
+- binding proof: Python 11/11 (`C9AA4D0BE0792670...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`A039196BF77B3828...`).
+- agent-kit evaluation: head `a0b2498c`, `ok: true`
+  (`ADF8499B47B4BD6C...`).
+
+CI on this head is the independent gate; CodSpeed and Conformance run
+on both remotes.
+## Evidence refresh 2026-12-04 (L-P45 review round 2, 17dee59b)
+
+`17dee59b` (tree `c4065f9d`) closes the second L-P45 review: an
+explicit covered-path set (alias/ref/patch/profile coverage; uncovered
+paths are `unknown`), applied-patch gating with subtree pruning,
+inherited-only table unions for profile winners, truncation honored by
+the receipt union and losers, failure receipts carrying
+`effects: "unknown"`, the trace allowlist dropping `effects`, the
+duplicate authority row removed, E053 paths redacted, and the repair
+receipt schema allowing `effects`.
+
+- host harness: 16 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty (`harness.json` `56C17456E2FA63FC...`).
+- container harness (image `active-all-toolchains:phase2`): 33/33
+  pass, 0 skipped, 0 failed, parity empty, no leak
+  (`container-harness.json` `AF4F391F2B64ED16...`,
+  `container-harness.log` `EA4D684F00FFA325...`).
+- gates.log: all exits 0, 4,461 tests (`FF8C9359D23F5DA0...`).
+- binding proof: Python 11/11 (`0BA787D6E6CCEE3B...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`6003D5EC89734961...`).
+- agent-kit evaluation: head `17dee59b`, `ok: true`
+  (`6E8F7B993B9D899F...`).
+
+CI: Conformance, Miri, and Fuzz smoke are green on both; the origin
+Ubuntu job hit a `propose_uses_the_generator_command` flake in the
+first run and was rerun; CodSpeed is finishing. The schema fix clears
+the prior Conformance failure.

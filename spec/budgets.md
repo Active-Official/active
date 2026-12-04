@@ -284,11 +284,18 @@ exceeds 256 rows.
 Gas is deterministic: the same module, budget, demand, profile, and
 mode produce the same total and the same bill on every machine. Wall
 clock is never a gas term; `max_wall_ms` remains a host backstop
-(X002). An overrun remains an X001-X006 refusal (no new code): the
-failure receipt carries the `gas` object so the refusal is a bill, not
-a timeout. A success envelope receipt carries the same object; an
-envelope run has no accountant report, so its `materialise` is the
-static DP total.
+(X002). An overrun remains an X001-X006 refusal (no new code): the eval
+envelope's failure receipt carries the `gas` object so the refusal is a
+bill, not a timeout. That receipt adds `overrun: true`, `limit_field`
+(the tripped budget field), that field's `limit`, and
+`materialise_static: true`; its `bill` is `"unknown"` because a failed
+run does not return its runtime seeds, and a per-node bill from an
+incomplete profile could leak env-secret key text or an unclamped
+length. A success envelope receipt carries the same object; an envelope
+run has no accountant report, so its `materialise` is the static DP
+total. Surfaces that cannot supply the evaluator's complete runtime
+profile (serve/gate/cache receipts and pre-evaluation refusals) omit the
+member rather than emit a leaky or misleading bill.
 
 ## 3. Why wall-clock is special
 

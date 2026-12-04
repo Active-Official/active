@@ -9,7 +9,7 @@ Every emitter returns redacted JSON. Taint and budget carry
 |---|---|---|
 | `graph` | `{nodes: [{id,label}], edges: [{from,to}]}` | `json` (default), `mermaid`, `dot` |
 | `taint` | `{version, nodes, edges, sources, export_points}` | `json` |
-| `budget` | `{version, mode, limits, usage, headroom, warnings, cost_model, charge}` | `json` |
+| `budget` | `{version, mode, limits, usage, headroom, warnings, cost_model, gas, charge}` | `json` |
 | `schema` | INSPECT v2 document plus `mode` and `compatibility` | `json` |
 | `repair` | `RepairOutcome` without `repaired_source` (goal, steps, clean/stuck/unrepairable, final_codes, findings) | `json` |
 
@@ -74,6 +74,21 @@ structural caller that never ran the accountant. Every `profile` body is
 a closure member whatever the demanded path, because profile selection
 is decided during the walk; a cone that does not reach a body still
 charges it, the safe over-approximating direction.
+
+`gas` is L-P64's deterministic reading of the same model
+(`spec/budgets.md` §2d): `{unit, table, parse, resolve, materialise,
+total, limit, bill}`. The unit is the DP unit; parse is authored source
+bytes; resolve is the demand's induced graph edges; materialise is the
+accountant total (or the static DP total for a structural caller);
+`limit` is the effective `max_total_value_size` (`null` when disabled);
+the bill is the top-256 ranking plus `parse`, `resolve`, `dynamic`, and
+`other`, which sum to `total`. It adds no budget field and no
+wall-clock term. The member is additive to dashboard `version: 1`; the
+JSON schema requires it, so a consumer that validates sees the full
+shape. A failed evaluation receipt (outside this dashboard) carries the
+same `gas` with `overrun`, `limit_field`, the tripped `limit`,
+`materialise_static: true`, and `bill: "unknown"` because the failed
+run does not return its runtime seeds.
 
 The report is deterministic for a fixed input tuple and never carries
 secret material: every `path` and `demand` segment is mapped through the

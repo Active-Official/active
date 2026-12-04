@@ -2906,19 +2906,11 @@ fn serve_failure_receipt(
         "effects".into(),
         serde_json::Value::String("unknown".to_string()),
     );
-    // L-P64: the overrun receipt carries the deterministic gas reading
-    // (cost, ceiling, bounded bill), not a timeout in disguise.
-    if let Some(module) = module {
-        let profile = active_core::secret::SecretProfile::analyze(module);
-        let gas = active_core::eval::cost::gas_model(
-            module,
-            budget,
-            &active_core::Demand::All,
-            &profile,
-            None,
-        );
-        map.insert("gas".into(), active_core::viz::gas_json(&gas, &profile));
-    }
+    // L-P64 gas is emitted by a path that has the evaluator's complete
+    // runtime secret profile (budget explain / the eval envelope). A
+    // pre-evaluation refusal here has no seeds, and a static analysis
+    // would leak env-secret key text and unclamped lengths; omit it
+    // rather than emit a misleading bill.
     serde_json::Value::Object(map)
 }
 
@@ -6787,6 +6779,62 @@ fn main() -> anyhow::Result<()> {
                                 .collect(),
                             _ => vec![e.code().to_string()],
                         };
+                        // L-P64: the failure receipt carries the gas
+                        // reading. The complete runtime profile is not
+                        // returned by a failed evaluation; `for_engine`
+                        // with the engine's env and no runtime seeds is
+                        // the widest safe context available here, and
+                        // the bill is marked materialise-static.
+                        let gas_profile = active_core::secret::SecretProfile::for_engine(
+                            &module,
+                            &engine,
+                            &active_core::secret::SecretRedactor::default(),
+                        );
+                        let gas_deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(
+                                engine.budget.resolve().max_wall_ms,
+                            );
+                        let gas_module = active_core::desugar::expand_if_needed(
+                            &module,
+                            &engine.budget,
+                            Some(gas_deadline),
+                        )
+                        .map(|expanded| expanded.into_owned())
+                        .unwrap_or_else(|_| module.clone());
+                        let gas = active_core::eval::cost::gas_model(
+                            &gas_module,
+                            &engine.budget,
+                            &active_core::Demand::All,
+                            &gas_profile,
+                            None,
+                        );
+                        let mut gas_json =
+                            active_core::viz::gas_json(&gas, &gas_profile);
+                        // A failed evaluation does not return its runtime
+                        // seeds; without them a per-node bill could leak
+                        // env-secret key text or an unclamped length.
+                        // Keep the deterministic cost and tripped limit,
+                        // report the bill as unknown, and mark the
+                        // static materialise term.
+                        gas_json["bill"] = serde_json::json!("unknown");
+                        gas_json["materialise_static"] =
+                            serde_json::json!(true);
+                        if let active_core::EvalError::BudgetExceeded {
+                            kind, limit, ..
+                        } = &e
+                        {
+                            gas_json["overrun"] = serde_json::json!(true);
+                            gas_json["limit_field"] = serde_json::json!(match kind {
+                                active_core::eval::BudgetKind::Nodes => "nodes",
+                                active_core::eval::BudgetKind::WallClock => "wall_ms",
+                                active_core::eval::BudgetKind::Depth => "depth",
+                                active_core::eval::BudgetKind::ArrayLength => "array_len",
+                                active_core::eval::BudgetKind::Keys => "keys",
+                                active_core::eval::BudgetKind::ValueSize => "value_size",
+                                active_core::eval::BudgetKind::TotalSize => "total_size",
+                            });
+                            gas_json["limit"] = serde_json::json!(limit);
+                        }
                         write_envelope_v2(
                             envelope_path,
                             EnvelopeV2 {
@@ -6800,6 +6848,7 @@ fn main() -> anyhow::Result<()> {
                                     "failure_class": class,
                                     "diagnostics": codes,
                                     "effects": "unknown",
+                                    "gas": gas_json,
                                 }),
                                 sender: peer.as_deref(),
                             },
@@ -7018,11 +7067,25 @@ fn main() -> anyhow::Result<()> {
                 // result's effect set (unknown when the run could not
                 // record one, never absent).
                 // L-P64: the receipt carries the deterministic gas
-                // reading; the envelope run has no accountant report, so
-                // materialise is the static DP total (documented).
-                let gas_profile = active_core::secret::SecretProfile::analyze(&module);
-                let gas = active_core::eval::cost::gas_model(
+                // reading. Use the evaluator's full runtime profile (a
+                // static analysis would leak env-secret key text and
+                // unclamped lengths) and the expanded module the run
+                // actually walked. The envelope has no accountant report,
+                // so materialise is the static DP total (documented).
+                let gas_profile = active_core::secret::SecretProfile::for_engine(
+                    &module, &engine, &seeds,
+                );
+                let gas_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(engine.budget.resolve().max_wall_ms);
+                let gas_module = active_core::desugar::expand_if_needed(
                     &module,
+                    &engine.budget,
+                    Some(gas_deadline),
+                )
+                .map(|expanded| expanded.into_owned())
+                .unwrap_or_else(|_| module.clone());
+                let gas = active_core::eval::cost::gas_model(
+                    &gas_module,
                     &engine.budget,
                     &active_core::Demand::All,
                     &gas_profile,
@@ -7037,18 +7100,13 @@ fn main() -> anyhow::Result<()> {
                         serde_json::Value::String("unknown".to_string())
                     } else {
                         match (layers.as_ref(), merges.as_ref()) {
-                            (Some(layers), Some(merges)) => {
-                                let material = active_core::secret::SecretProfile::for_engine(
-                                    &module, &engine, &seeds,
-                                );
-                                active_core::effects::effect_map(
-                                    &module,
-                                    layers,
-                                    Some(merges),
-                                    Some(&material),
-                                )
-                                .union_json()
-                            }
+                            (Some(layers), Some(merges)) => active_core::effects::effect_map(
+                                &module,
+                                layers,
+                                Some(merges),
+                                Some(&gas_profile),
+                            )
+                            .union_json(),
                             _ => serde_json::Value::String("unknown".to_string()),
                         }
                     },

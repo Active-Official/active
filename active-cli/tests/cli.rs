@@ -11792,6 +11792,107 @@ fn gas_envelope_receipt_carries_the_reading() {
 }
 
 #[test]
+fn gas_bill_redacts_env_secret_key_text() {
+    let dir = trace_dir("gas-redaction");
+    let doc = dir.join("data.active");
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(
+        &doc,
+        "active_mode = \"data\"\nk = secret(env.SECRETVAL)\nsecretvalue = 1\n",
+    )
+    .expect("doc");
+    let out = active()
+        .args(["eval", "--envelope"])
+        .arg(&envelope_path)
+        .arg(&doc)
+        .env("SECRETVAL", "secretvalue")
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("read"))
+            .expect("json");
+    let bill = &envelope["receipt"]["gas"]["bill"];
+    assert!(
+        !bill.to_string().contains("secretvalue"),
+        "gas bill leaked an env-secret key: {bill}"
+    );
+}
+
+#[test]
+fn gas_failure_receipt_names_the_tripped_limit() {
+    let dir = trace_dir("gas-overrun");
+    let doc = dir.join("data.active");
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(
+        &doc,
+        "active_mode = \"data\"\nvalues = [1, 2, 3, 4, 5, 6, 7, 8]\n",
+    )
+    .expect("doc");
+    let out = active()
+        .args(["eval", "--envelope"])
+        .arg(&envelope_path)
+        .arg(&doc)
+        .args(["--max-total-value-size", "10"])
+        .output()
+        .expect("run active");
+    assert!(!out.status.success(), "X006 must fail the eval");
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("read"))
+            .expect("json");
+    assert_eq!(envelope["receipt"]["outcome"], "failed");
+    let gas = &envelope["receipt"]["gas"];
+    assert_eq!(gas["overrun"], true);
+    assert_eq!(gas["limit_field"], "total_size");
+    assert_eq!(gas["limit"], 10);
+    assert_eq!(gas["bill"], "unknown");
+}
+
+#[test]
+fn gas_envelope_matches_budget_explain_on_a_comprehension() {
+    let dir = trace_dir("gas-expanded");
+    let doc = dir.join("data.active");
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(
+        &doc,
+        "active_mode = \"data\"\nys = [x * 2 for x in [1, 2, 3]]\n",
+    )
+    .expect("doc");
+    let written = active()
+        .args(["eval", "--envelope"])
+        .arg(&envelope_path)
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("read"))
+            .expect("json");
+    let explained = active()
+        .args(["budget", "explain", "--from"])
+        .arg(&doc)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(explained.status.success());
+    let budget: serde_json::Value = serde_json::from_slice(&explained.stdout).expect("budget json");
+    for key in ["parse", "resolve"] {
+        assert_eq!(
+            envelope["receipt"]["gas"][key], budget["gas"][key],
+            "envelope and budget explain disagree on {key}"
+        );
+    }
+}
+
+#[test]
 fn effects_failed_envelope_reports_unknown() {
     let dir = trace_dir("effects-failed-envelope");
     let doc = dir.join("bad.active");

@@ -18,8 +18,13 @@ deterministic total, the effective ceiling, and a bounded top-256 bill
 whose rows plus `parse`, `resolve`, `dynamic`, and `other` sum to the
 total. Gas is a reading of the shipped cost model and accountant, not a
 second budget; wall clock is never a term. X001-X006 overruns carry the
-same object in the failure receipt, and success envelopes carry it in
-the v2 receipt. Normative: `spec/budgets.md` §2d,
+same object in the eval failure receipt (with `overrun`, `limit_field`,
+the tripped `limit`, a static-materialise flag, and a `bill` of
+`"unknown"` because a failed run returns no runtime seeds), and success
+envelopes carry it in the v2 receipt, built from the full runtime
+profile and the expanded module. Surfaces without the complete runtime
+profile omit the member rather than emit a leaky bill. Normative:
+`spec/budgets.md` §2d,
 `spec/tool-result-envelope.md` §1.1; docs: `docs/tooling.md` budget
 explain. No new diagnostic code, no version bump.
 

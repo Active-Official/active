@@ -458,6 +458,8 @@ mod tests {
             "the bill sums to the total"
         );
         assert_eq!(first.unit, "dp-unit");
+        assert_eq!(first.parse_units, m.source_text.len() as u64);
+        assert_eq!(first.resolve_units, m.graph.edge_count() as u64);
     }
 
     #[test]

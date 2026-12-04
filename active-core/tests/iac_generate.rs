@@ -37,8 +37,10 @@ fn module() -> active_core::ir::Module {
     // Structural fixture: the generated targets do not test the parse
     // wall clock, and a loaded macOS runner can exceed the shipped
     // 130 ms base (E029). Give it a canonical 60 s base.
-    let mut options = active_core::ParseOptions::default();
-    options.max_wall_ms = 60_000;
+    let options = active_core::ParseOptions {
+        max_wall_ms: 60_000,
+        ..Default::default()
+    };
     active_core::parse_with(FLAT, "iac", options).expect("must parse")
 }
 

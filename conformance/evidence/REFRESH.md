@@ -285,3 +285,33 @@ deadline. The harness matrix is unchanged at 31 paths.
 CI on this head is the independent gate. The previous head's CI failure
 was infrastructure only (the macOS rustfmt job was never acquired by a
 hosted runner and was cancelled; every executed gate passed).
+
+## Evidence refresh 2026-12-03 (L-P45 review fixes, 500ba0fd)
+
+`500ba0fd` (tree `de9dbae7`) is the L-P45 review-fix follow-up: profile
+path-taint/material nodes, profile-only paths, patches, env defaults and
+secret locators, blob children, container/agreed unions, same-priority
+loser unknown, label redaction, byte/detail bounds, descendant unknown,
+inspect text effects, `why` evaluate/resilient authority, failed
+envelope `effects: unknown`, and the receipt allowlist. The harness
+matrix is 33 paths (debug, debug-cli, effects, effects-cli).
+
+- host harness: 16 pass / 17 toolchain-absent skips, `ok: true`, no
+  leak, parity empty; effects and effects-cli pass
+  (`harness.json` SHA-256 `56C17456E2FA63FC...`).
+- container harness (image `active-all-toolchains:phase2`): 33/33
+  pass, 0 skipped, 0 failed, 91 cases / 12 pinned, parity empty, no
+  leak; `container-harness.json` `AF4F391F2B64ED16...`,
+  `container-harness.log` `A09AE3FF3F76E1ED...`.
+- gates.log: build/fmt/clippy/test/wasm all exit 0, 4,455 tests
+  (`AE3331DE708147BB...`).
+- binding proof: Python 11/11 (`2C5FA9BA264D67DD...`).
+- harness-tests: 25/25 + 20/20 + 15/15 + 8/8 + 5/5
+  (`CE6B251306FAE737...`).
+- agent-kit evaluation: head `500ba0fd`, `ok: true`
+  (`1B0D1F725545C55A...`).
+
+Review record: the first L-P45 review (token-harbor DeepSeek) found 12
+issues; all are fixed and pinned. The ceremony review (Kimi K3.1 Pro)
+is running on the 48,307-byte fix diff; CI on both remotes is the
+independent gate.

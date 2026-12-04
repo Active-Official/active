@@ -443,3 +443,11 @@ Earlier stamps 81ff859 (content) and ff445b0 (docs)
     Note: the first CI attempt at this head failed only because the macOS
     arm64 hosted runner was not acquired (capacity); the failed jobs were
     rerun once and passed. Every executed check was green on the first run.
+
+  500ba0fd  (L-P45 effect review fixes; final head)
+    origin    CI 47231830676 success   Conformance 47231831067 success
+              CodSpeed 47231830675 success  Miri 47231831023 success
+              Fuzz smoke 47231830837 success
+    official  CI 47231838502 success   Conformance 47231838385 success
+              CodSpeed 47231838480 success  Miri 47231838469 success
+              Fuzz smoke 47231838658 success

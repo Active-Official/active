@@ -243,6 +243,10 @@ pub struct EffectMap {
     /// Paths whose winner could not be resolved post-hoc. A per-path
     /// unknown is fail-closed without discarding the rest of the map.
     unknown: BTreeSet<String>,
+    /// Paths the derivation proved it covered. A path absent from both
+    /// this set and `records` is unknown, never a positive empty claim
+    /// (alias/computed paths are the common case).
+    covered: BTreeSet<String>,
     losers_truncated: bool,
     truncated: bool,
     /// Retained path/detail bytes, bounded like L-P21 (C-001).
@@ -256,6 +260,7 @@ impl Default for EffectMap {
             records: BTreeMap::new(),
             losers: BTreeMap::new(),
             unknown: BTreeSet::new(),
+            covered: BTreeSet::new(),
             losers_truncated: false,
             truncated: false,
             bytes: 0,
@@ -307,7 +312,17 @@ impl EffectMap {
         match best {
             Some((_, record)) if record.details_truncated => EffectsView::Unknown,
             Some((_, record)) => EffectsView::Known(record.clone()),
-            None => EffectsView::Known(EffectRecord::empty()),
+            None => {
+                if self
+                    .covered
+                    .iter()
+                    .any(|covered| contracts::path_matches(covered, path))
+                {
+                    EffectsView::Known(EffectRecord::empty())
+                } else {
+                    EffectsView::Unknown
+                }
+            }
         }
     }
 
@@ -321,6 +336,9 @@ impl EffectMap {
         let mut union = EffectRecord::empty();
         for record in self.records.values() {
             union.union(record);
+        }
+        if union.details_truncated {
+            return serde_json::Value::String("unknown".to_string());
         }
         union.into_json()
     }
@@ -360,6 +378,9 @@ impl EffectMap {
                             EffectsView::Unknown => {
                                 serde_json::Value::String("unknown".to_string())
                             }
+                            EffectsView::Known(record) if record.details_truncated => {
+                                serde_json::Value::String("unknown".to_string())
+                            }
                             EffectsView::Known(record) => record.clone().into_json(),
                         };
                         value
@@ -379,6 +400,27 @@ impl EffectMap {
             .filter(|(record_path, _)| contracts::path_matches(record_path, path))
             .max_by_key(|(record_path, _)| record_path.len())
             .map(|(_, losers)| losers.as_slice())
+    }
+
+    /// Drop every record at or below a path a patch rewrote/removed.
+    fn prune_subtree(&mut self, path: &str) {
+        let dot = format!("{path}.");
+        let bracket = format!("{path}[");
+        let under = |candidate: &str| {
+            candidate == path || candidate.starts_with(&dot) || candidate.starts_with(&bracket)
+        };
+        self.records.retain(|candidate, _| !under(candidate));
+        self.covered.retain(|candidate| !under(candidate));
+        self.unknown.retain(|candidate| !under(candidate));
+        self.losers.retain(|candidate, _| !under(candidate));
+    }
+
+    fn mark_covered(&mut self, path: &str) {
+        if self.covered.len() >= MAX_EFFECT_PATHS && !self.covered.contains(path) {
+            self.truncated = true;
+            return;
+        }
+        self.covered.insert(bounded(path));
     }
 
     fn record_bytes(record: &EffectRecord) -> usize {
@@ -501,6 +543,45 @@ fn node_effects(
     record
 }
 
+/// Table fields below a node, following `Ref` aliases.
+fn table_fields(module: &Module, id: NodeId) -> Option<&indexmap::IndexMap<String, NodeId>> {
+    let mut current = id;
+    for _ in 0..64 {
+        match module.get(current)? {
+            Node::Table { fields } => return Some(fields),
+            Node::Ref(target) => current = *target,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A profile table inherits only keys the profile does not override.
+/// Union those base children; arrays are replaced wholesale.
+fn inherited_table_effects(
+    module: &Module,
+    base: NodeId,
+    winner: NodeId,
+    memo: &mut HashMap<NodeId, EffectRecord>,
+    visiting: &mut HashSet<NodeId>,
+    profile: Option<&SecretProfile>,
+) -> EffectRecord {
+    let mut inherited = EffectRecord::empty();
+    let (Some(base_fields), Some(winner_fields)) =
+        (table_fields(module, base), table_fields(module, winner))
+    else {
+        return inherited;
+    };
+    for (key, child) in base_fields {
+        if winner_fields.contains_key(key) {
+            continue;
+        }
+        let record = node_effects(module, *child, memo, visiting, profile);
+        inherited.union(&record);
+    }
+    inherited
+}
+
 /// One document-path step inside a table, following `Ref` aliases.
 fn child_key(module: &Module, id: NodeId, key: &str) -> Option<NodeId> {
     let mut current = id;
@@ -583,6 +664,85 @@ fn loser_effects(
     }
 }
 
+/// Prove coverage below one value root: follow `Ref` aliases and walk
+/// table/array children, recording only paths not already covered by
+/// the winner-aware pass. This is what makes `alias.x`, a patched
+/// subtree, and a profile-only table addressable as covered (empty) or
+/// known instead of an unchecked positive empty set.
+#[allow(clippy::too_many_arguments)]
+fn cover_value(
+    module: &Module,
+    id: NodeId,
+    path: &str,
+    map: &mut EffectMap,
+    memo: &mut HashMap<NodeId, EffectRecord>,
+    visiting: &mut HashSet<NodeId>,
+    profile: Option<&SecretProfile>,
+    seen: &mut HashSet<(NodeId, String)>,
+    depth: usize,
+) {
+    if depth > 256 || !seen.insert((id, path.to_string())) {
+        return;
+    }
+    map.mark_covered(path);
+    if !map.records.contains_key(path) {
+        let record = node_effects(module, id, memo, visiting, profile);
+        if !record.is_empty() {
+            map.insert(path, record);
+        }
+    }
+    match module.get(id) {
+        Some(Node::Ref(target)) => cover_value(
+            module,
+            *target,
+            path,
+            map,
+            memo,
+            visiting,
+            profile,
+            seen,
+            depth + 1,
+        ),
+        Some(Node::Table { fields }) => {
+            for (key, child) in fields {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                cover_value(
+                    module,
+                    *child,
+                    &child_path,
+                    map,
+                    memo,
+                    visiting,
+                    profile,
+                    seen,
+                    depth + 1,
+                );
+            }
+        }
+        Some(Node::Array { elements }) => {
+            for (index, child) in elements.iter().enumerate() {
+                let child_path = format!("{path}[{index}]");
+                cover_value(
+                    module,
+                    *child,
+                    &child_path,
+                    map,
+                    memo,
+                    visiting,
+                    profile,
+                    seen,
+                    depth + 1,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The deepest merge record that covers `path` (L-P21's attribution
 /// rule: the deepest record decides alone).
 fn deepest_merge<'a>(
@@ -631,9 +791,11 @@ pub fn effect_map(
             }
         }
     }
+    let mut seen: HashSet<(NodeId, String)> = HashSet::new();
     for (id, path) in &paths {
         let mut record = node_effects(module, *id, &mut memo, &mut visiting, profile);
         let base_record = record.clone();
+        map.mark_covered(path);
         // The winner's effects are the value's effects. For a merged
         // path the composed base node may be a loser; resolve the
         // winning profile/base node at this path instead. A profile
@@ -658,15 +820,18 @@ pub fn effect_map(
                                             &mut visiting,
                                             profile,
                                         );
-                                        // A container winner inherits the
-                                        // base table's untouched keys; their
-                                        // effects stay in the merged value.
-                                        if matches!(
-                                            module.get(node),
-                                            Some(Node::Table { .. }) | Some(Node::Array { .. })
-                                        ) {
-                                            record.union(&base_record);
-                                        }
+                                        // A table winner inherits only
+                                        // base keys it does not override;
+                                        // arrays are replaced wholesale.
+                                        let inherited = inherited_table_effects(
+                                            module,
+                                            *id,
+                                            node,
+                                            &mut memo,
+                                            &mut visiting,
+                                            profile,
+                                        );
+                                        record.union(&inherited);
                                         record.set.insert(EffectSet::CAME_FROM_PROFILE);
                                         record
                                             .profiles
@@ -767,6 +932,21 @@ pub fn effect_map(
         }
         map.insert(path, record);
     }
+    // Fill coverage below every base root: aliases (`alias.x`) and
+    // containers that `value_paths` itself does not descend.
+    for (id, path) in &paths {
+        cover_value(
+            module,
+            *id,
+            path,
+            &mut map,
+            &mut memo,
+            &mut visiting,
+            profile,
+            &mut seen,
+            0,
+        );
+    }
     // A profile can introduce a path the base tree does not contain, so
     // it is absent from `value_paths`. The layer map names it; resolve
     // the profile node and record it (an empty set is a positive claim).
@@ -792,6 +972,17 @@ pub fn effect_map(
                     record.set.insert(EffectSet::CONTAINS_SECRET);
                 }
                 map.insert_force(path, record);
+                cover_value(
+                    module,
+                    node,
+                    path,
+                    &mut map,
+                    &mut memo,
+                    &mut visiting,
+                    profile,
+                    &mut seen,
+                    0,
+                );
             }
             None => {
                 map.unknown.insert(path.clone());
@@ -799,17 +990,39 @@ pub fn effect_map(
         }
     }
     // Patch-owned paths override the composed tree node, including an
-    // empty record (a positive claim). Remove/Rename writes are unknown.
+    // empty record (a positive claim). Only an applied directive (the
+    // recorder marks it) prunes the subtree; a skipped W004 directive
+    // leaves the base record alone. A successful Remove/Rename has no
+    // value to record: pruning leaves the path uncovered (unknown),
+    // never a poisoned union.
     for (path, value) in &patch_sets {
+        if !merges.is_none_or(|merges| merges.is_patched(path)) {
+            continue;
+        }
+        map.prune_subtree(path);
         let mut record = node_effects(module, *value, &mut memo, &mut visiting, profile);
         if profile.is_some_and(|profile| profile.path_is_secret(path)) {
             record.set.insert(EffectSet::CONTAINS_SECRET);
         }
         map.insert_force(path, record);
+        cover_value(
+            module,
+            *value,
+            path,
+            &mut map,
+            &mut memo,
+            &mut visiting,
+            profile,
+            &mut seen,
+            0,
+        );
     }
     for path in &patched_paths {
-        if !patch_sets.contains_key(path) {
-            map.unknown.insert(path.clone());
+        if patch_sets.contains_key(path) {
+            continue;
+        }
+        if merges.is_none_or(|merges| merges.is_patched(path)) {
+            map.prune_subtree(path);
         }
     }
     // Losing sides: profile and base losers are walked post-hoc from
@@ -1102,6 +1315,84 @@ mod tests {
             }
             EffectsView::Unknown => panic!("covered"),
         }
+    }
+
+    #[test]
+    fn alias_paths_are_covered() {
+        let map = map_with_env("t = { x = env.H }\nalias = t\n", "H", "hval");
+        match map.view("alias.x") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::READS_ENV));
+                assert!(record.env.contains("H"));
+            }
+            EffectsView::Unknown => panic!("alias.x is covered"),
+        }
+    }
+
+    #[test]
+    fn a_computed_merge_path_is_fail_closed_unknown() {
+        // `value_paths` does not descend a runtime table merge. The path
+        // is not proven covered, so it is unknown, never a positive
+        // empty set that would hide the secret operand.
+        let map = map_with_env(
+            "t = { x = secret(\"merged-secret\") }\nu = { y = 1 }\nmerged = t + u\n",
+            "UNUSED",
+            "unused",
+        );
+        assert!(matches!(map.view("merged.x"), EffectsView::Unknown));
+        assert!(matches!(map.view("not.a.path"), EffectsView::Unknown));
+    }
+
+    #[test]
+    fn a_patch_prunes_the_replaced_subtree() {
+        let map = map_with_env(
+            "a = { x = env.H }\n@patch(\"a\", { x = \"clean\", y = secret(\"new-secret\") })\n",
+            "H",
+            "hval",
+        );
+        match map.view("a.x") {
+            EffectsView::Known(record) => {
+                assert!(
+                    !record.set.contains(EffectSet::READS_ENV),
+                    "the patched clean value must not keep the base env read"
+                );
+            }
+            EffectsView::Unknown => panic!("a.x is covered"),
+        }
+        match map.view("a.y") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
+            }
+            EffectsView::Unknown => panic!("a.y is covered"),
+        }
+    }
+
+    #[test]
+    fn a_profile_table_does_not_inherit_an_overridden_key() {
+        let map = map_with_env(
+            "server = { host = env.H, port = 1 }\nactive_profile = \"prod\"\nprofile \"prod\" { server = { host = \"x\" } }\n",
+            "H",
+            "base.example",
+        );
+        match map.view("server") {
+            EffectsView::Known(record) => {
+                assert!(
+                    !record.set.contains(EffectSet::READS_ENV),
+                    "the overridden host env must not taint the table"
+                );
+            }
+            EffectsView::Unknown => panic!("covered"),
+        }
+    }
+
+    #[test]
+    fn a_missing_remove_does_not_poison_the_union() {
+        let map = map_with_env("a = 1\n@remove(\"missing\")\n", "UNUSED", "unused");
+        assert!(
+            map.union_json().is_object(),
+            "an unapplied remove has no path in the result: {}",
+            map.union_json()
+        );
     }
 
     #[test]

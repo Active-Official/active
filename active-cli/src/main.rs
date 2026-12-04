@@ -2032,7 +2032,10 @@ fn run_inspect(
                         &active_core::effects::EffectsView::Known(record),
                         redacted,
                     )
-                    .map_err(|message| anyhow::anyhow!("E053: {message} at path `{path}`"))?;
+                    .map_err(|message| {
+                        let safe_path = material.redact_path(path);
+                        anyhow::anyhow!("E053: {message} at path `{safe_path}`")
+                    })?;
                 }
             }
             active_core::effects::attach(&mut report, Some(&effects), path);
@@ -2899,6 +2902,10 @@ fn serve_failure_receipt(
     }
     map.insert("budget".into(), receipt_budget(budget));
     map.insert("diagnostics".into(), serde_json::json!(codes));
+    map.insert(
+        "effects".into(),
+        serde_json::Value::String("unknown".to_string()),
+    );
     serde_json::Value::Object(map)
 }
 
@@ -3512,7 +3519,6 @@ fn load_trace_envelope(
         "profile",
         "mode",
         "budget",
-        "effects",
         "include_resolutions",
         "applied",
         "document_clean",
@@ -4837,6 +4843,12 @@ fn write_repair_receipt(
     receipt.insert("diagnostics".into(), serde_json::json!(codes));
     receipt.insert("applied".into(), applied_json);
     receipt.insert("document_clean".into(), serde_json::json!(document_clean));
+    // A repair receipt describes a commit, not an evaluated result; it
+    // carries no effect set and says so explicitly.
+    receipt.insert(
+        "effects".into(),
+        serde_json::Value::String("unknown".to_string()),
+    );
     let payload_out = if committed {
         payload_json
     } else {
@@ -4914,6 +4926,7 @@ fn gate_evidence(
                 "failure_class": failure_class,
                 "capability": capability,
                 "diagnostics": codes,
+                "effects": "unknown",
             }),
         };
     };

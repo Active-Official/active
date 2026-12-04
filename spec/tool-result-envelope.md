@@ -45,10 +45,9 @@ before or after evaluation.
 
 | Authority | Operations |
 |---|---|
-| `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
+| `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, `why` (its effect/loser record), FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
 | `read-secrets` | Any evaluation of a document that can read an environment value or construct a secret. The evaluator pre-scans the arena and refuses with E049 when absent |
 | `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `inspect`, `explain`, `schema`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify`, `debug --trace-replay` and its queries (source-backed `debug` modes evaluate, so they need `evaluate`) |
-| `evaluate` | Evaluation surfaces. `why` evaluates under a bounded budget to derive its effect/loser record, so it needs `evaluate` (and `read-secrets` when the document reads env or a secret); it is no longer inspect-only |
 | `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `debug --trace` (also `evaluate` and `inspect`: it evaluates and the envelope grants inspect), `fetch --out`, `publish` (the registry write)) |
 | `sign` | `sign`, `keygen`, `publish` (the publication signature). Verification is public and needs no authority |
 

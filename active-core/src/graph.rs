@@ -10,6 +10,24 @@ use petgraph::Direction;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+// Test-only count of label-map constructions (SOLID-019). The reproduction
+// asserts one build per query; the negative control restores the per-node
+// call and the count grows with the path length.
+#[cfg(test)]
+thread_local! {
+    static LABEL_MAP_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_label_map_builds() {
+    LABEL_MAP_BUILDS.with(|builds| builds.set(0));
+}
+
+#[cfg(test)]
+fn label_map_builds() -> u64 {
+    LABEL_MAP_BUILDS.with(std::cell::Cell::get)
+}
+
 /// Resolve a user key like the evaluator does: table fields win
 /// ties, single segments also see `let` bindings.
 pub fn resolve_key(module: &Module, key: &str) -> Option<NodeId> {
@@ -42,6 +60,8 @@ pub fn label_map_with(
     module: &Module,
     profile: &crate::secret::SecretProfile,
 ) -> HashMap<NodeId, String> {
+    #[cfg(test)]
+    LABEL_MAP_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut paths: HashMap<NodeId, String> = HashMap::new();
     for (name, binding) in &module.bindings {
         paths.insert(*binding, profile.redact_identity(name));
@@ -176,9 +196,13 @@ pub fn shortest_path(module: &Module, from: NodeId, to: NodeId) -> Option<Vec<St
                 rev.push(*p);
             }
             rev.reverse();
+            // One label map for the whole path: `node_label` per element
+            // rebuilt `value_paths` and made reconstruction O(L·V)
+            // (SOLID-019).
+            let labels = label_map(module);
             return Some(
                 rev.into_iter()
-                    .map(|n| node_label(module, module.graph[n]))
+                    .map(|n| label_or_id(&labels, module.graph[n]))
                     .collect(),
             );
         }
@@ -582,4 +606,63 @@ pub fn to_graph_json(module: &Module) -> serde_json::Value {
         .map(|(from, to)| serde_json::json!({"from": from, "to": to}))
         .collect();
     serde_json::json!({"nodes": nodes, "edges": edges})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module(src: &str) -> Module {
+        crate::parser::parse(src, "graph-perf").expect("parse")
+    }
+
+    #[test]
+    fn renderers_build_one_label_map_per_query() {
+        let m = module("k0 = 1\nk1 = k0\nk2 = k1\n");
+        for render in [
+            to_mermaid as fn(&Module) -> String,
+            to_dot as fn(&Module) -> String,
+        ] {
+            reset_label_map_builds();
+            let _ = render(&m);
+            assert_eq!(label_map_builds(), 1);
+        }
+        reset_label_map_builds();
+        let _ = to_graph_json(&m);
+        assert_eq!(label_map_builds(), 1);
+    }
+
+    #[test]
+    fn shortest_path_builds_one_label_map_for_the_whole_path() {
+        let m = module("k0 = 1\nk1 = k0\nk2 = k1\nk3 = k2\n");
+        let from = resolve_key(&m, "k0").expect("k0");
+        let to = resolve_key(&m, "k3").expect("k3");
+        reset_label_map_builds();
+        let path = shortest_path(&m, from, to).expect("reachable");
+        assert!(path.len() >= 2, "{path:?}");
+        // The path walk itself built no map; the reconstruction built one.
+        assert_eq!(label_map_builds(), 1);
+        // Repeated queries build a fresh map: no stale cache across runs.
+        let _ = shortest_path(&m, from, to).expect("reachable");
+        assert_eq!(label_map_builds(), 2);
+    }
+
+    #[test]
+    fn empty_single_node_and_no_edge_graphs_work() {
+        let empty = module("# empty\n");
+        reset_label_map_builds();
+        assert!(to_mermaid(&empty).starts_with("flowchart TD"));
+        assert_eq!(label_map_builds(), 1);
+
+        let single = module("a = 1\n");
+        let a = resolve_key(&single, "a").expect("a");
+        reset_label_map_builds();
+        assert_eq!(shortest_path(&single, a, a), Some(vec!["a".to_string()]));
+        assert_eq!(label_map_builds(), 1);
+
+        let no_edges = module("a = 1\nb = 2\nc = 3\n");
+        reset_label_map_builds();
+        let _ = to_mermaid(&no_edges);
+        assert_eq!(label_map_builds(), 1);
+    }
 }

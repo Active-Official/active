@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: graph path reconstruction reuses one label map (SOLID-019)
+
+`shortest_path` mapped each reconstructed element through `node_label`,
+rebuilding the O(V) label map per element (O(L·V)); the renderers were
+fixed with SOLID-014. It now builds one map per query and reuses it, so
+the renderers and path reconstruction are O(V + E) / O(V + path). No map
+is cached across queries. A test-only build counter pins one build per
+query; the negative control restored the per-element call and counted
+one build per path element. Normative: `spec/graph.md` §1.
+
 ### Audit: enum dedup keys are unambiguous (SOLID-016)
 
 `OneOf` branch dedup keyed enums by their display label, which joins

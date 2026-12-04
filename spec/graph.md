@@ -18,6 +18,11 @@ language-server methods for agents and dashboards.
   `***SECRET***` marker at construction (`label_map`), so text, JSON,
   Mermaid, DOT, impact, and why agree (SOLID-014). A material node keeps
   its edges; only the label redacts.
+- **Work.** Each query builds one label map and reuses it: renderers
+  (`to_mermaid`/`to_dot`/`to_graph_json`), impact/why paths, and
+  shortest-path reconstruction are O(V + E) (or O(V + path)) rather than
+  rebuilding the O(V) map per node or per path element. No map is cached
+  across queries (SOLID-019).
 - **impact \<key\>** = transitive dependents of the key's node
   (what breaks if this changes), excluding the key itself and
   table nodes: a changed leaf trivially rebuilds its parents,

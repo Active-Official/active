@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: enum dedup keys are unambiguous (SOLID-016)
+
+`OneOf` branch dedup keyed enums by their display label, which joins
+members with `, `; `Enum("a","b")` and `Enum("a, b")` therefore collapsed
+into one branch and the second enum's values were refused. `branch_key`
+now uses a type key that quotes and escapes each enum member, so
+distinct member lists stay distinct while genuinely identical enums
+still dedup. The human-readable label is unchanged. Normative:
+`spec/grammar.md` §2.10.
+
 ### Audit: `expr_signature` terminates on `Ref` cycles (SOLID-015)
 
 Bindings resolve in parse order, so `let a = b` before `let b = a`

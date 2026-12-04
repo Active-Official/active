@@ -481,7 +481,10 @@ same named arguments as a leaf (`default`, `requires`, `description`,
 `media_type`, `max_size`) belong on a branch and are E020 on the
 disjunction. Fewer than two branches is E020; a nested `OneOf` with its
 own `default` is E020 (the default belongs to the outer entry). The
-formatter renders branches in source order.
+formatter renders branches in source order. Identical branches are
+deduplicated by a structural key: each enum member is quoted in that
+key, so `Enum("a", "b")` and `Enum("a, b")` stay distinct even though
+their display labels read the same (SOLID-016).
 
 - `schema` is contextual: a `schema` key with a **table value** parses
   as a schema block; a `schema` key with any other value stays ordinary

@@ -464,3 +464,59 @@ fn duplicate_table_branches_are_one_branch() {
     let src = "schema = { v = OneOf(Table { a = Int }, Table { a = Int }) }\nv = { a = 1 }\n";
     evaluate_strict(src).expect("the duplicate table branches accept once");
 }
+
+fn one_of_branch_count(src: &str) -> usize {
+    let module = parse_ok(src);
+    let schema = module.schema.expect("schema");
+    let fields = match module.get(schema) {
+        Some(active_core::ir::Node::SchemaTable { fields, .. }) => fields,
+        other => panic!("schema root: {other:?}"),
+    };
+    match module.get(fields["v"]) {
+        Some(active_core::ir::Node::SchemaField { field }) => field.one_of.len(),
+        other => panic!("v field: {other:?}"),
+    }
+}
+
+#[test]
+fn distinct_enums_with_the_same_display_label_stay_distinct() {
+    // SOLID-016: the display label joins members with `, `, so
+    // Enum("a","b") and Enum("a, b") both read "Enum(a, b)". The dedup
+    // key quotes members, so both survive.
+    assert_eq!(
+        one_of_branch_count(
+            "schema = { v = OneOf(Enum(\"a\", \"b\"), Enum(\"a, b\")) }\nv = \"a\"\n"
+        ),
+        2
+    );
+    // The second branch's value is accepted, so the collapse is not just
+    // cosmetic: a value valid under the second enum must not be refused.
+    let value = evaluate_strict(
+        "schema = { v = OneOf(Enum(\"a\", \"b\"), Enum(\"a, b\")) }\nv = \"a, b\"\n",
+    )
+    .expect("the second enum branch must accept its own value");
+    assert_eq!(json(&value)["v"], "a, b");
+}
+
+#[test]
+fn identical_enums_still_dedup() {
+    assert_eq!(
+        one_of_branch_count(
+            "schema = { v = OneOf(Enum(\"a\", \"b\"), Enum(\"a\", \"b\")) }\nv = \"a\"\n"
+        ),
+        1
+    );
+}
+
+#[test]
+fn enum_dedup_distinguishes_commas_quotes_and_spaces() {
+    for (left, right) in [
+        ("Enum(\"a,b\")", "Enum(\"a\", \"b\")"),
+        ("Enum(\"a\\\"b\")", "Enum(\"a\", \"b\")"),
+        ("Enum(\" \")", "Enum(\"\", \"\")"),
+        ("Enum(\", \")", "Enum(\",\", \" \")"),
+    ] {
+        let src = format!("schema = {{ v = OneOf({left}, {right}) }}\nv = 1\n");
+        assert_eq!(one_of_branch_count(&src), 2, "{left} vs {right}");
+    }
+}

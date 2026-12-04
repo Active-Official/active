@@ -608,9 +608,29 @@ impl SchemaField {
     /// expression compare equal), falling back to the node id when the
     /// expression is opaque.
     pub fn branch_key(&self, module: &Module) -> String {
-        let mut key = self.type_label(module);
+        let mut key = self.type_key(module);
         key.push_str(&self.arguments_key(module));
         key
+    }
+
+    /// Unambiguous structural type key for dedup (SOLID-016). Identical
+    /// to [`Self::type_label`] except for `Enum`, where each member is
+    /// quoted and escaped: the display form joins with `, `, so
+    /// `Enum("a","b")` and `Enum("a, b")` would share a label and
+    /// collapse. Quoting makes the key injective over distinct member
+    /// lists while genuinely identical lists still compare equal.
+    fn type_key(&self, module: &Module) -> String {
+        if !self.one_of.is_empty() {
+            return self.type_label(module);
+        }
+        match &self.typ {
+            ActiveType::Enum(values) => {
+                let members: Vec<String> =
+                    values.iter().map(|value| format!("{value:?}")).collect();
+                format!("Enum({})", members.join(","))
+            }
+            _ => self.type_label(module),
+        }
     }
 
     /// The constraint-argument part of [`SchemaField::branch_key`], without

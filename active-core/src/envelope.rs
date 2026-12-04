@@ -890,20 +890,34 @@ pub fn check_evaluated(
         ));
     }
     if major != 2 {
-        // v2 added receipts, sender identity, and the granted authority
-        // set (L-P35). A v1 envelope carrying any of them is shape-wrong,
-        // so a patch that rewrites the version cannot shed the v2 rules
-        // (review M1).
-        if major == 1
-            && (fields.contains_key("receipt")
+        if major == 1 {
+            // v2 added receipts, sender identity, and the granted
+            // authority set (L-P35). A v1 envelope carrying any of them
+            // is shape-wrong, so a patch that rewrites the version
+            // cannot shed the v2 rules (review M1).
+            if fields.contains_key("receipt")
                 || fields.contains_key("sender")
-                || fields.contains_key("capabilities"))
-        {
-            return Err(validation_error(
-                "E033",
-                "envelope",
-                "a v1 envelope cannot carry v2 receipt/sender/capabilities fields",
-            ));
+                || fields.contains_key("capabilities")
+            {
+                return Err(validation_error(
+                    "E033",
+                    "envelope",
+                    "a v1 envelope cannot carry v2 receipt/sender/capabilities fields",
+                ));
+            }
+            // A v1 envelope carries no grant, so it can only confer the
+            // receiver's held set. When the source declared a narrower
+            // set, stripping the v2 fields and rewriting the version
+            // would let the next hop re-grant everything the receiver
+            // holds. Refuse it here, with the same code and wording the
+            // v2 path uses when `capabilities` disappears (SOLID-004).
+            if context.granted != context.held {
+                return Err(validation_error(
+                    "E049",
+                    "envelope.capabilities",
+                    "capabilities were removed after evaluation",
+                ));
+            }
         }
         return Ok(());
     }

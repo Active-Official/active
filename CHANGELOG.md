@@ -10,6 +10,32 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: v1 envelope downgrade cannot shed a narrowed grant (SOLID-004)
+
+A Data-mode source that declares a narrower `capabilities` set and then
+patches its evaluated envelope to strip `capabilities`/`receipt`/`sender`
+and rewrite `version` to 1.x is now refused with **E049**
+(`capabilities were removed after evaluation`). A v1 envelope carries no
+grant and can only confer the receiver's held set, so accepting the
+downgrade would re-grant everything the receiver holds at the next hop.
+A v1 envelope whose held set equals the grant is still accepted, and a
+v1 envelope that still carries a v2 field remains **E033** by shape.
+Normative: `spec/tool-result-envelope.md` §1.1b.
+
+### Audit: Oracle patch parity (SOLID-058, SOLID-059)
+
+The reference interpreter now matches the Rust patcher. A `@patch` whose
+path is blocked by a scalar or whose array index is out of bounds warns
+**W004** and leaves the tree unchanged (Rust's staged rollback), instead
+of raising E019. `envelope` is no longer document metadata, so an
+envelope patch is applied and the post-evaluation envelope contract runs
+on the patched tree; the v1 downgrade refuses **E049**, and the result
+hash is bound only for a clean outcome, matching Rust. Conformance
+vectors 0092-0095 cover the downgrade refusal, blocked and valid sets,
+and a valid envelope patch. The Oracle differential agrees on every
+leg (95/95), and the former P37-N3 gap block is retired. Normative:
+`spec/grammar.md` §2.9.
+
 ### L-P64: gas metering (deterministic cost semantics)
 
 `active budget explain` now carries a `gas` object: one DP unit, the

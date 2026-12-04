@@ -1,3 +1,7 @@
 # L-P37 gap-blocked cases. Every entry needs a gap id (see
 # audit-pack/L-P37-DIVERGENCES.md and audit-pack/L-P37-NEW-GAPS.md).
 # Empty means every case is expected to agree.
+#
+# P37-N3 (closed with SOLID-058/059): the oracle now applies `envelope`
+# patches and rechecks the evaluated envelope, so 0092 agrees with the
+# Rust reference. No gap entries are active.

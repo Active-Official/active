@@ -1,0 +1,19 @@
+active_mode = "data"
+envelope = {
+  version = "2.0.0",
+  profile = "agent",
+  capabilities = ["evaluate"],
+  tainted = false,
+  payload = null,
+  receipt = {
+    outcome = "failed",
+    failure_class = "other",
+    mode = "data",
+    attenuation = {
+      from = ["evaluate", "read-secrets", "inspect", "apply", "sign"],
+      to = ["evaluate"],
+      by = "local"
+    }
+  }
+}
+@patch("envelope.receipt.mode", "config")

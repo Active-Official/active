@@ -425,7 +425,9 @@ identifier    = ASCII letter or "_" followed by ASCII alphanumerics or "_"
   before application, so no cycle is possible).
 - `@patch(path, value)` sets the value at path (set semantics, not
   merge). Missing intermediate tables are created silently; the path
-  itself is the declaration.
+  itself is the declaration. A set whose path is blocked by a scalar or
+  whose array index is out of bounds warns (W004) and leaves the tree
+  unchanged (the failed directive has no partial effect).
 - `@remove(path)` deletes the key or array element. A missing target
   warns (W004) and succeeds (idempotent). Array indices must be
   non-negative; out-of-bounds warns (W004).

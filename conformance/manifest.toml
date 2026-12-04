@@ -654,3 +654,36 @@ kind = "refused"
 id = "0091-profile-contract-blame"
 file = "cases/0091-profile-contract-blame.active"
 kind = "refused"
+
+# SOLID-004: a v1 envelope carries no authority set, so it can only confer
+# the receiver's held set. The source narrows to `evaluate`; patches strip
+# the v2 fields and rewrite the version. Accepting the downgrade would let
+# the next hop re-grant the full held set, so the post-evaluation check
+# refuses with the same E049 the v2 path uses when `capabilities` vanishes.
+[[cases]]
+id = "0092-envelope-v1-grant-downgrade"
+file = "cases/0092-envelope-v1-grant-downgrade.active"
+kind = "refused"
+
+# SOLID-058: a set whose path is blocked by a scalar or an array index that
+# does not exist warns W004 and leaves the whole tree unchanged (Rust's
+# staged rollback). Each failed directive warns once; the set view is one
+# W004 code.
+[[cases]]
+id = "0093-patch-set-blocked"
+file = "cases/0093-patch-set-blocked.active"
+kind = "diagnosed"
+
+# A valid set creates missing intermediate tables silently and applies.
+[[cases]]
+id = "0094-patch-set-valid"
+file = "cases/0094-patch-set-valid.active"
+kind = "clean"
+
+# SOLID-059: `envelope` is not document metadata. A patch that keeps the
+# envelope valid lands and the post-evaluation recheck passes; a patch that
+# breaks it is refused with the same diagnostic Rust uses.
+[[cases]]
+id = "0095-envelope-patch-valid"
+file = "cases/0095-envelope-patch-valid.active"
+kind = "clean"

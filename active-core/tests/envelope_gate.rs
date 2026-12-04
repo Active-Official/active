@@ -757,3 +757,163 @@ fn the_value_side_gate_refuses_an_extra_closed_tables_member() {
     .expect_err("an extra member must be refused");
     assert!(codes(&error).contains(&"E042".to_string()), "{error:?}");
 }
+
+// SOLID-004: a v1 envelope carries no authority set, so it can only
+// confer the receiver's held set. The source below grants `evaluate` out
+// of the receiver's full held set; a patch then strips the v2 authority
+// fields and rewrites the version. Before the fix the evaluated envelope
+// was accepted as v1, and the next hop would re-grant the full held set.
+#[test]
+fn a_downgraded_v1_envelope_cannot_shed_a_narrowed_grant() {
+    let src = "active_mode = \"data\"\n\
+        envelope = { version = \"2.0.0\", capabilities = [\"evaluate\"], tainted = false, \
+                     payload = { ok = true }, \
+                     receipt = { outcome = \"failed\", failure_class = \"other\", mode = \"data\", \
+                                 attenuation = { from = [\"evaluate\", \"read-secrets\", \"inspect\", \"apply\", \"sign\"], \
+                                                 to = [\"evaluate\"], by = \"local\" } } }\n\
+        @remove(\"envelope.capabilities\")\n\
+        @remove(\"envelope.receipt\")\n\
+        @patch(\"envelope.version\", \"1.0.0\")\n";
+    let module = parse(src, "solid004").expect("parse");
+    let err = Engine::hermetic()
+        .evaluate(&module)
+        .expect_err("a downgraded envelope must not widen the grant");
+    assert_eq!(codes(&err), ["E049"], "{err:?}");
+    let EvalError::ValidationFailed { diagnostics } = &err else {
+        unreachable!()
+    };
+    assert_eq!(
+        diagnostics[0].message,
+        "capabilities were removed after evaluation"
+    );
+    assert_eq!(
+        diagnostics[0].path.as_deref(),
+        Some("envelope.capabilities")
+    );
+}
+
+// A v1 envelope is still legitimate when it confers exactly the held set
+// (the v1/local bridge). This is the edge the refusal must not break.
+#[test]
+fn a_v1_envelope_with_the_held_grant_is_accepted() {
+    use active_core::Value;
+    use indexmap::IndexMap;
+
+    let module = parse("active_mode = \"data\"\n", "solid004").expect("parse");
+    let table = |pairs: Vec<(&str, Value)>| {
+        Value::Table(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect::<IndexMap<String, Value>>(),
+        )
+    };
+    let value = table(vec![(
+        "envelope",
+        table(vec![
+            ("version", Value::String("1.0.0".into())),
+            ("tainted", Value::Bool(false)),
+            ("payload", table(vec![("ok", Value::Bool(true))])),
+        ]),
+    )]);
+    let granted = active_core::CapabilitySet::parse_list(["evaluate"]).expect("known names");
+    active_core::envelope::check_evaluated(
+        &value,
+        &module,
+        &EnvelopeGate::shipped(),
+        &active_core::envelope::CheckContext {
+            held: granted,
+            granted,
+            budget: &active_core::eval::Budget::default(),
+            profile: None,
+            material: None,
+            trust: None,
+        },
+    )
+    .expect("a v1 envelope conferring exactly the held set is valid");
+}
+
+// The v1 shape rule still wins when the downgraded envelope keeps the v2
+// fields: a v1 envelope carrying capabilities is E033, not a grant check.
+#[test]
+fn a_v1_envelope_carrying_v2_fields_is_still_refused() {
+    use active_core::Value;
+    use indexmap::IndexMap;
+
+    let module = parse("active_mode = \"data\"\n", "solid004").expect("parse");
+    let table = |pairs: Vec<(&str, Value)>| {
+        Value::Table(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect::<IndexMap<String, Value>>(),
+        )
+    };
+    let value = table(vec![(
+        "envelope",
+        table(vec![
+            ("version", Value::String("1.0.0".into())),
+            (
+                "capabilities",
+                Value::Array(vec![Value::String("evaluate".into())]),
+            ),
+            ("tainted", Value::Bool(false)),
+            ("payload", table(vec![("ok", Value::Bool(true))])),
+        ]),
+    )]);
+    let error = active_core::envelope::check_evaluated(
+        &value,
+        &module,
+        &EnvelopeGate::shipped(),
+        &active_core::envelope::CheckContext {
+            held: active_core::CapabilitySet::all(),
+            granted: active_core::CapabilitySet::parse_list(["evaluate"]).expect("known names"),
+            budget: &active_core::eval::Budget::default(),
+            profile: None,
+            material: None,
+            trust: None,
+        },
+    )
+    .expect_err("a v1 envelope cannot carry the v2 authority field");
+    assert_eq!(codes(&error), ["E033"], "{error:?}");
+}
+
+// Downgrading and then re-upgrading must not launder the grant either:
+// a v2 envelope that lost its receipt is refused by the v2 shape rules.
+#[test]
+fn a_downgrade_then_reupgrade_does_not_widen() {
+    let src = "active_mode = \"data\"\n\
+        envelope = { version = \"2.0.0\", capabilities = [\"evaluate\"], tainted = false, \
+                     payload = { ok = true }, \
+                     receipt = { outcome = \"failed\", failure_class = \"other\", mode = \"data\", \
+                                 attenuation = { from = [\"evaluate\", \"read-secrets\", \"inspect\", \"apply\", \"sign\"], \
+                                                 to = [\"evaluate\"], by = \"local\" } } }\n\
+        @remove(\"envelope.capabilities\")\n\
+        @remove(\"envelope.receipt\")\n\
+        @patch(\"envelope.version\", \"1.0.0\")\n\
+        @patch(\"envelope.version\", \"2.0.0\")\n";
+    let module = parse(src, "solid004").expect("parse");
+    let err = Engine::hermetic()
+        .evaluate(&module)
+        .expect_err("a re-upgraded envelope without its receipt is refused");
+    assert_eq!(codes(&err), ["E042"], "{err:?}");
+}
+
+// Stripping the receipt but leaving the capabilities on a downgraded v1
+// envelope is still checked (the shape refusal covers it).
+#[test]
+fn a_downgrade_with_intact_capabilities_is_refused() {
+    let src = "active_mode = \"data\"\n\
+        envelope = { version = \"2.0.0\", capabilities = [\"evaluate\"], tainted = false, \
+                     payload = { ok = true }, \
+                     receipt = { outcome = \"failed\", failure_class = \"other\", mode = \"data\", \
+                                 attenuation = { from = [\"evaluate\", \"read-secrets\", \"inspect\", \"apply\", \"sign\"], \
+                                                 to = [\"evaluate\"], by = \"local\" } } }\n\
+        @remove(\"envelope.receipt\")\n\
+        @patch(\"envelope.version\", \"1.0.0\")\n";
+    let module = parse(src, "solid004").expect("parse");
+    let err = Engine::hermetic()
+        .evaluate(&module)
+        .expect_err("a v1 envelope cannot carry capabilities");
+    assert_eq!(codes(&err), ["E033"], "{err:?}");
+}

@@ -777,6 +777,16 @@ class Evaluator:
                     "a v1 envelope cannot carry v2 receipt/sender fields",
                     path="envelope",
                 )
+            # SOLID-004: a v1 envelope carries no grant, so it can only
+            # confer the held set. When the source declared a narrower
+            # set, stripping the v2 fields and rewriting the version must
+            # not re-widen the chain at the next hop.
+            if self.granted != _HELD_AUTHORITIES:
+                raise EvalError(
+                    "E049",
+                    "capabilities were removed after evaluation",
+                    path="envelope.capabilities",
+                )
         else:
             receipt = envelope.data.get("receipt")
             attenuation = (
@@ -916,7 +926,10 @@ class Evaluator:
                     "envelope taint claim does not match its payload",
                     path="envelope.tainted",
                 )
-        if major == "2":
+        if major == "2" and outcome.data == "clean":
+            # Rust's `check_v2_value` binds the result hash only for a
+            # clean outcome; a failed receipt carries its audit record
+            # without a payload digest (SOLID-059 recheck parity).
             result = envelope.data.get("result")
             receipt_result = (
                 envelope.data["receipt"].data.get("result")
@@ -1714,7 +1727,6 @@ class Evaluator:
             "active_capabilities",
             "active_profile",
             "schema",
-            "envelope",
         )
         for patch in self.module.patches:
             segments = _parse_path(patch.path)
@@ -1768,7 +1780,9 @@ class Evaluator:
                         f"total value size budget exceeded ({charged} > {budget.max_total_value_size})",
                         patch.span,
                     )
-                value = _set_path(value, segments, staged, patch.span)
+                value, _applied = _set_path(
+                    value, segments, staged, patch.path, self.diagnostics, patch.span
+                )
             elif patch.kind == "remove":
                 charged = min(U64_MAX, charged + 1 + len(segments))
                 if (
@@ -2475,26 +2489,69 @@ def _parse_path(path: str) -> list[Any]:
 
 
 def _set_path(
-    value: Value, segments: list[Any], new: Value, span: Span | None
-) -> Value:
+    value: Value,
+    segments: list[Any],
+    new: Value,
+    target: str,
+    diags: list[Diagnostic],
+    span: Span | None,
+) -> tuple[Value, bool]:
+    """Set `new` at `segments`, creating missing intermediate tables.
+
+    A path blocked by a scalar or an array index that does not exist warns
+    W004 and leaves the whole tree unchanged, matching the Rust
+    `patch_set`/`apply_patches` rollback (SOLID-058). Returns the value and
+    whether the set applied, so a failed hop never leaves a partially
+    created intermediate behind in an ancestor.
+    """
     if not segments:
-        return new
+        return new, True
     head, rest = segments[0], segments[1:]
     if isinstance(head, int):
         if value.kind != "array" or head < 0 or head >= len(value.data):
-            raise EvalError("E019", "patch path out of bounds", span)
+            diags.append(
+                Diagnostic(
+                    "W004",
+                    "warning",
+                    f"patch target `{target}` is blocked or out of bounds",
+                    span=span,
+                )
+            )
+            return value, False
         items = list(value.data)
-        items[head] = _set_path(items[head], rest, new, span)
-        return Value.array(items)
+        if rest:
+            updated, applied = _set_path(items[head], rest, new, target, diags, span)
+            if not applied:
+                return value, False
+            items[head] = updated
+        else:
+            items[head] = new
+        return Value.array(items), True
     if value.kind != "table":
-        raise EvalError("E019", "patch descends through a non-container", span)
+        diags.append(
+            Diagnostic(
+                "W004",
+                "warning",
+                f"patch target `{target}` is blocked or out of bounds",
+                span=span,
+            )
+        )
+        return value, False
     fields = dict(value.data)
     if rest:
-        child = fields.get(head, Value.table({}))
-        fields[head] = _set_path(child, rest, new, span)
+        child = fields.get(head)
+        if child is None:
+            # Match Rust's `patch_parent`: the type of the created
+            # intermediate follows the next hop, so `a[0]` creates an
+            # array and `a.b` creates a table.
+            child = Value.array([]) if isinstance(rest[0], int) else Value.table({})
+        updated, applied = _set_path(child, rest, new, target, diags, span)
+        if not applied:
+            return value, False
+        fields[head] = updated
     else:
         fields[head] = new
-    return Value.table(fields)
+    return Value.table(fields), True
 
 
 def _remove_path(

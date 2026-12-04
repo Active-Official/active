@@ -361,6 +361,95 @@ class PatchTests(unittest.TestCase):
         self.assertEqual(outcome.diagnostics, [])
         self.assertEqual(to_json_value(outcome.value), {"a": [[2]]})
 
+    def test_an_out_of_bounds_set_warns_w004_and_retains_the_tree(self) -> None:
+        # SOLID-058: Rust's `patch_set` returns false and rolls back; it
+        # does not raise E019. The oracle must warn W004 and keep the tree.
+        source = 'a = [1, 2]\n@patch("a[5]", 9)\n'
+        outcome = evaluate_source(source, "oob-set")
+        self.assertEqual(records(outcome), [("W004", None)])
+        self.assertEqual(to_json_value(outcome.value), {"a": [1, 2]})
+
+    def test_a_through_scalar_set_warns_w004_and_retains_the_tree(self) -> None:
+        source = 'b = 1\n@patch("b.c", 2)\n'
+        outcome = evaluate_source(source, "scalar-set")
+        self.assertEqual(records(outcome), [("W004", None)])
+        self.assertEqual(to_json_value(outcome.value), {"b": 1})
+
+    def test_a_blocked_set_leaves_no_partial_intermediate(self) -> None:
+        # The failed directive created `c` on the way to the blocked hop;
+        # the whole tree must still be retained (Rust restores its staged
+        # snapshot, so this is the same rule).
+        source = 'x = 1\n@patch("c.d[0]", 2)\n'
+        outcome = evaluate_source(source, "blocked-intermediate")
+        self.assertEqual(records(outcome), [("W004", None)])
+        self.assertEqual(to_json_value(outcome.value), {"x": 1})
+
+    def test_two_blocked_sets_warn_once_each_and_retain_the_tree(self) -> None:
+        source = 'a = [1]\nb = 1\n@patch("a[3]", 2)\n@patch("b.c", 3)\n'
+        outcome = evaluate_source(source, "both-blocked")
+        self.assertEqual(records(outcome), [("W004", None), ("W004", None)])
+        self.assertEqual(to_json_value(outcome.value), {"a": [1], "b": 1})
+
+    def test_a_valid_set_creates_intermediates_without_a_warning(self) -> None:
+        source = 'a = { b = 1 }\n@patch("a.c.d", 2)\n'
+        outcome = evaluate_source(source, "valid-set")
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(to_json_value(outcome.value), {"a": {"b": 1, "c": {"d": 2}}})
+
+    def test_an_envelope_patch_is_applied_then_rechecked(self) -> None:
+        # SOLID-059: `envelope` is not document metadata in Rust; the
+        # patch lands and the post-evaluation envelope contract runs on
+        # the patched tree. A valid payload rewrite passes.
+        source = (
+            'active_mode = "data"\n'
+            'envelope = { version = "2.0.0", profile = "agent", capabilities = ["evaluate"], '
+            "tainted = false, payload = null, "
+            'receipt = { outcome = "failed", failure_class = "other", mode = "data", '
+            'attenuation = { from = ["evaluate", "read-secrets", "inspect", "apply", "sign"], '
+            'to = ["evaluate"], by = "local" } } }\n'
+            '@patch("envelope.receipt.mode", "config")\n'
+        )
+        outcome = evaluate_source(source, "envelope-patch-valid")
+        self.assertEqual(outcome.diagnostics, [])
+        self.assertEqual(
+            to_json_value(outcome.value)["envelope"]["receipt"]["mode"], "config"
+        )
+
+    def test_an_invalid_envelope_patch_is_refused_by_the_recheck(self) -> None:
+        # A patch that widens the evaluated declaration is E049, the same
+        # code and message Rust's `check_attenuation` uses.
+        source = (
+            'active_mode = "data"\n'
+            'envelope = { version = "2.0.0", profile = "agent", capabilities = ["evaluate"], '
+            "tainted = false, payload = null, "
+            'receipt = { outcome = "failed", failure_class = "other", mode = "data", '
+            'attenuation = { from = ["evaluate", "read-secrets", "inspect", "apply", "sign"], '
+            'to = ["evaluate"], by = "local" } } }\n'
+            '@patch("envelope.capabilities", ["evaluate", "apply"])\n'
+        )
+        outcome = evaluate_source(source, "envelope-patch-widened")
+        self.assertEqual(records(outcome), [("E049", "envelope.capabilities")])
+        self.assertIsNone(outcome.value)
+
+    def test_a_downgraded_v1_envelope_cannot_shed_a_narrowed_grant(self) -> None:
+        # SOLID-004/SOLID-059 together: the source narrows to `evaluate`;
+        # stripping the v2 fields and rewriting the version must be
+        # refused after the patch, exactly as the Rust post-check does.
+        source = (
+            'active_mode = "data"\n'
+            'envelope = { version = "2.0.0", capabilities = ["evaluate"], '
+            "tainted = false, payload = { ok = true }, "
+            'receipt = { outcome = "failed", failure_class = "other", mode = "data", '
+            'attenuation = { from = ["evaluate", "read-secrets", "inspect", "apply", "sign"], '
+            'to = ["evaluate"], by = "local" } } }\n'
+            '@remove("envelope.capabilities")\n'
+            '@remove("envelope.receipt")\n'
+            '@patch("envelope.version", "1.0.0")\n'
+        )
+        outcome = evaluate_source(source, "envelope-downgrade")
+        self.assertEqual(records(outcome), [("E049", "envelope.capabilities")])
+        self.assertIsNone(outcome.value)
+
 
 class ProfileAndCheckTests(unittest.TestCase):
     def test_an_unselected_profile_still_evaluates(self) -> None:

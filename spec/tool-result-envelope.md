@@ -67,6 +67,15 @@ binds them. A receiver that needs a chain verifies each link's `from`
 against the prior hop's `to`; the shipped gate enforces the local link
 (`to == capabilities` and `capabilities ⊆ from`).
 
+A v1 envelope carries no grant, so it can confer only the receiver's
+held set. When the source declared a narrower grant, an evaluated
+envelope that strips `capabilities`/`receipt`/`sender` and rewrites the
+version to a 1.x value is refused with **E049** (`capabilities were
+removed after evaluation`), the same code and wording the v2 path uses
+when `capabilities` disappears. A v1 envelope remains valid when the
+held set and the grant agree; this rule does not refuse v1 documents.
+A v1 envelope that still carries a v2 field is **E033** by shape.
+
 ### 1.1 Receipt (v2)
 
 `receipt` carries the same evidence an `--audit-trail` file records, so

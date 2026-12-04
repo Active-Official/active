@@ -3196,4 +3196,56 @@ impl SecretProfile {
         }
         out
     }
+
+    /// Redact a structured identity (a display path, an address, a
+    /// diagnostic message) segment by segment.
+    ///
+    /// A one- to three-byte secret is below the substring floor, so
+    /// `redact_text` alone misses it when it sits between separators.
+    /// Two passes close that: `.`/`/`/`#` delimit path and address
+    /// segments, and every run of alphanumerics/`_` is a whole token
+    /// (so `'ab'`, `(ab)`, and `ab:` match while `banana` does not).
+    /// Both passes exact-match each segment/token against the material
+    /// set. The final whole-string pass catches a secret that spans a
+    /// separator (`a.b`, `s/#0`) or embeds in a longer run at the usual
+    /// four-byte floor. This is the one helper every identity-bearing
+    /// surface uses (L-P51 review 3, SOLID-008).
+    pub fn redact_identity(&self, identity: &str) -> String {
+        let mut segmented = String::with_capacity(identity.len());
+        let mut segment = String::new();
+        for ch in identity.chars() {
+            if matches!(ch, '.' | '/' | '#') {
+                segmented.push_str(&self.redact_path(&segment));
+                segmented.push(ch);
+                segment.clear();
+            } else {
+                segment.push(ch);
+            }
+        }
+        segmented.push_str(&self.redact_path(&segment));
+
+        let mut out = String::with_capacity(segmented.len());
+        let mut token = String::new();
+        for ch in segmented.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                token.push(ch);
+            } else {
+                if !token.is_empty() {
+                    match self.redact_text(&token) {
+                        Some(redacted) => out.push_str(&redacted),
+                        None => out.push_str(&token),
+                    }
+                    token.clear();
+                }
+                out.push(ch);
+            }
+        }
+        if !token.is_empty() {
+            match self.redact_text(&token) {
+                Some(redacted) => out.push_str(&redacted),
+                None => out.push_str(&token),
+            }
+        }
+        self.redact_text(&out).unwrap_or(out)
+    }
 }

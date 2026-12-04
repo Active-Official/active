@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: lint JSON redacts short identities (SOLID-008)
+
+The `lint --format json` report now redacts the structured `path` as well
+as the message, and identity redaction catches one- to three-byte
+material values: `.`, `/`, and `#` delimit segments and alphanumeric runs
+form tokens, each exact-matched at any length, so `'ab'` is redacted
+while `banana` stays intact. The rule lives once in
+`SecretProfile::redact_identity` and the trace renderer uses it too.
+SARIF carries no path field and is unchanged. Normative:
+`spec/secrets.md` §3.
+
 ### Audit: validation reads the post-patch root for `requires` (SOLID-007)
 
 Schema validation's `requires` root fallback now reads the evaluated tree

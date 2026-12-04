@@ -360,28 +360,6 @@ fn trace_source_address(module: &Module) -> Result<String, TraceError> {
 /// the reader would reject.
 pub const MAX_TRACE_VALUE_DEPTH: u64 = 2048;
 
-/// Redact an identity segment by segment. A short material key is
-/// matched exactly as a whole segment even though it is not a substring
-/// of the longer path; `.` separates value path keys, and `/`/`#`
-/// separate structural slots.
-fn redact_identity(material: &crate::secret::SecretProfile, identity: &str) -> String {
-    let mut out = String::with_capacity(identity.len());
-    let mut segment = String::new();
-    for ch in identity.chars() {
-        if matches!(ch, '.' | '/' | '#') {
-            out.push_str(&material.redact_path(&segment));
-            out.push(ch);
-            segment.clear();
-        } else {
-            segment.push(ch);
-        }
-    }
-    out.push_str(&material.redact_path(&segment));
-    // A secret can span a separator (`a.b`, `s/#0`); the whole-string
-    // pass catches it after the exact segment pass.
-    material.redact_text(&out).unwrap_or(out)
-}
-
 /// Nesting depth of a JSON value, iteratively (no recursion limit).
 fn json_depth(value: &serde_json::Value) -> u64 {
     let mut deepest = 1u64;
@@ -460,7 +438,9 @@ pub fn record_trace_with_material(
             .clone()
             .or_else(|| identities.get(&crate::ir::NodeId(step.node)).cloned())
             .ok_or(TraceError::UnindexedStep { node: step.node })?;
-        identities_out.push(redact_identity(material, &raw_identity));
+        // The shared helper owns the segment/token rule, so a trace
+        // identity and a lint report hide the same short secrets.
+        identities_out.push(material.redact_identity(&raw_identity));
     }
     // Redaction can collapse two identities (two keys containing the
     // same secret); keep them unique deterministically in walk order.

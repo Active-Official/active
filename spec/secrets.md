@@ -86,6 +86,16 @@ media/payload, and a budget trip.
   Value paths are redacted segment by segment, so a short material key is
   hidden inside a dotted path too. Envelope taint verification counts a
   material key as payload material.
+- **Identity text (diagnostics, lint reports, traces).** A diagnostic
+  message or structured path is identity text, not document data. It is
+  redacted with the same segment rule: `.`, `/`, and `#` delimit path
+  segments, and every run of alphanumerics/`_` is a whole token, so a
+  one- to three-byte material value is matched exactly at any length
+  (including beside punctuation: `'ab'`, `(ab)`, `ab:`), while an
+  unrelated word such as `banana` is untouched. A final whole-string pass
+  applies the four-byte substring rule for values that span a separator.
+  JSON lint reports redact both the message and the path field; SARIF
+  carries no path field and is unchanged.
 - **Derived scalar material (P37-N2).** A value computed from secret
   operands by equality or comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
   is material for every export path even when the evaluated result is a

@@ -10699,8 +10699,15 @@ fn main() -> anyhow::Result<()> {
                 // analyzed material set here.
                 let material = material_profile(&module)?;
                 for mut d in lint::lint_with(&module, &options) {
-                    if let Some(text) = material.redact_text(&d.message) {
-                        d.message = text;
+                    // SOLID-008: the message and the structured path are
+                    // identity text, not document data. Segment-splitting
+                    // catches a short (1-3 byte) material key that sits
+                    // between separators, where the substring floor
+                    // cannot see it; the whole-string pass still covers
+                    // longer embedded values.
+                    d.message = material.redact_identity(&d.message);
+                    if let Some(path) = d.path.take() {
+                        d.path = Some(material.redact_identity(&path));
                     }
                     if format == LintFormat::Text {
                         report(&d, &name);

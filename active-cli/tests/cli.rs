@@ -2355,6 +2355,37 @@ fn lint_json_and_sarif_are_machine_readable() {
 }
 
 #[test]
+fn lint_json_redacts_short_material_paths_and_messages() {
+    // SOLID-008: a 2-byte secret names the deprecated field, so both the
+    // message and the structured path would carry it. The JSON report
+    // must redact the path too, and catch a short secret below the
+    // four-byte substring floor.
+    let f = fixture(
+        "lint_short_secret.active",
+        "schema = { ab = Int(deprecated = true) }\nab = 1\ns = secret(\"ab\")\n",
+    );
+    let out = active()
+        .args(["lint", "--format", "json"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success(), "findings exit non-zero");
+    let text = String::from_utf8(out.stdout).expect("utf8 json");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("stdout is JSON");
+    let rows = json.as_array().expect("array");
+    let row = rows
+        .iter()
+        .find(|row| row["code"] == "L005")
+        .unwrap_or_else(|| panic!("L005 missing: {json}"));
+    assert_eq!(row["path"], "***SECRET***", "{json}");
+    assert_eq!(
+        row["message"], "deprecated field '***SECRET***' is still used",
+        "{json}"
+    );
+    assert!(!text.contains("\"ab\""), "raw short secret in JSON: {text}");
+}
+
+#[test]
 fn inspect_path_reports_text_and_redacts() {
     let f = fixture(
         "inspect_path.active",

@@ -3086,3 +3086,55 @@ fn secret_values_and_redactors_wipe_their_buffers() {
     assert!(redactor.redact_text("x redactor-wipe-me y").is_some());
     drop(redactor);
 }
+
+#[test]
+fn identity_redaction_catches_one_to_three_byte_secret_tokens() {
+    use active_core::secret::{SecretProfile, MARKER};
+
+    let profile = |secret: &str| {
+        let src = format!("s = secret(\"{secret}\")\n");
+        SecretProfile::analyze(&parse(&src, "identity").expect("parse"))
+    };
+
+    // 1-byte secret: a whole segment, between punctuation, and inside
+    // an unrelated word (which must stay intact).
+    let one = profile("a");
+    assert_eq!(one.redact_identity("a"), MARKER);
+    assert_eq!(
+        one.redact_identity("root.a.tail"),
+        format!("root.{MARKER}.tail")
+    );
+    assert_eq!(
+        one.redact_identity("field 'a' is set"),
+        format!("field '{MARKER}' is set")
+    );
+    assert_eq!(one.redact_identity("banana"), "banana");
+
+    // 2- and 3-byte secrets next to punctuation and as path segments.
+    let two = profile("ab");
+    assert_eq!(two.redact_identity("ab"), MARKER);
+    assert_eq!(two.redact_identity("x.ab"), format!("x.{MARKER}"));
+    assert_eq!(two.redact_identity("(ab)"), format!("({MARKER})"));
+
+    let three = profile("xyz");
+    assert_eq!(three.redact_identity("xyz/0"), format!("{MARKER}/0"));
+    assert_eq!(
+        three.redact_identity("a.xyz#xyz"),
+        format!("a.{MARKER}#{MARKER}")
+    );
+
+    // A path with no material text is unchanged.
+    assert_eq!(three.redact_identity("server.port"), "server.port");
+}
+
+#[test]
+fn identity_redaction_keeps_long_substring_matching() {
+    use active_core::secret::{SecretProfile, MARKER};
+
+    let module = parse("s = secret(\"long-secret\")\n", "identity").expect("parse");
+    let profile = SecretProfile::analyze(&module);
+    assert_eq!(
+        profile.redact_identity("path/long-secret#0"),
+        format!("path/{MARKER}#0")
+    );
+}

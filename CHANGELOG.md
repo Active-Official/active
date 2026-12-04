@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: IR Debug output redacts secret literals (SOLID-013)
+
+`Module`'s `Debug` now collects the static `secret(...)` literals from
+the arena (locator subtrees, `Ref`/`Ident` chains) and renders every
+field through identity redaction, so arena literals, binding and profile
+names, comments, diagnostics, and the authored `source_text` no longer
+reach logs or panic messages verbatim. A document without secrets keeps
+the normal dump; non-material literals still print. `Value::Secret`
+already printed `Secret(***)`. Role-dependent redaction lives at the
+module boundary because a standalone `Node` cannot tell a literal is a
+locator. Normative: `spec/secrets.md` §3.
+
 ### Audit: parse diagnostics redact secret identifiers (SOLID-012)
 
 Parse messages that name an authored identifier (duplicate profile,

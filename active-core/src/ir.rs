@@ -12,7 +12,7 @@ use crate::unify::PendingMerge;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Module {
     pub arena: Vec<Node>,
     pub bindings: HashMap<String, NodeId>,
@@ -144,6 +144,249 @@ pub struct Module {
     /// (`spec/budgets.md` §1c). `0` means the parse was uncapped; the desugar
     /// pass treats that as no limit, mirroring the parse.
     pub parse_node_cap: usize,
+}
+
+/// Formatter that runs a value's usual `Debug` output through identity
+/// redaction. Used only by [`Module`]'s `Debug`; values are rendered
+/// normally and then every material token is replaced, so nested
+/// literals, keys, source text, comments, and paths all redact alike.
+struct RedactedDebug<'a, T: ?Sized> {
+    value: &'a T,
+    redactor: &'a crate::secret::SecretRedactor,
+}
+
+impl<T: std::fmt::Debug + ?Sized> std::fmt::Debug for RedactedDebug<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.redactor.is_empty() {
+            return std::fmt::Debug::fmt(self.value, f);
+        }
+        let rendered = format!("{:?}", self.value);
+        f.write_str(&crate::secret::redact_identity_with(
+            self.redactor,
+            &rendered,
+        ))
+    }
+}
+
+/// Redacting `Debug` for the whole module (SOLID-013): a derived dump
+/// printed `secret("…")` locator literals, binding/profile names, and the
+/// authored `source_text` verbatim into logs and panic messages. The
+/// static secret literals are collected from the arena first, then every
+/// field is rendered through [`RedactedDebug`]. A standalone `Node`
+/// cannot know its role (a plain string literal is only material inside a
+/// `secret(...)` locator), so role-dependent redaction happens here; the
+/// `Value::Secret` form already redacts in its own `Debug`.
+impl std::fmt::Debug for Module {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redactor = self.debug_secret_literals();
+        f.debug_struct("Module")
+            .field(
+                "arena",
+                &RedactedDebug {
+                    value: &self.arena,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "bindings",
+                &RedactedDebug {
+                    value: &self.bindings,
+                    redactor: &redactor,
+                },
+            )
+            .field("graph", &self.graph)
+            .field("node_to_graph", &self.node_to_graph)
+            .field("root", &self.root)
+            .field(
+                "schemas",
+                &RedactedDebug {
+                    value: &self.schemas,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "diagnostics",
+                &RedactedDebug {
+                    value: &self.diagnostics,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "source_name",
+                &RedactedDebug {
+                    value: &self.source_name,
+                    redactor: &redactor,
+                },
+            )
+            .field("source_sha256", &self.source_sha256)
+            .field(
+                "source_text",
+                &RedactedDebug {
+                    value: &self.source_text,
+                    redactor: &redactor,
+                },
+            )
+            .field("node_spans", &self.node_spans)
+            .field(
+                "node_files",
+                &RedactedDebug {
+                    value: &self.node_files,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "healing",
+                &RedactedDebug {
+                    value: &self.healing,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "trivia",
+                &RedactedDebug {
+                    value: &self.trivia,
+                    redactor: &redactor,
+                },
+            )
+            .field("source_style", &self.source_style)
+            .field(
+                "includes",
+                &RedactedDebug {
+                    value: &self.includes,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "include_pins",
+                &RedactedDebug {
+                    value: &self.include_pins,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "include_resolutions",
+                &RedactedDebug {
+                    value: &self.include_resolutions,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "include_sources",
+                &RedactedDebug {
+                    value: &self.include_sources,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "profiles",
+                &RedactedDebug {
+                    value: &self.profiles,
+                    redactor: &redactor,
+                },
+            )
+            .field("patches", &self.patches)
+            .field("schema", &self.schema)
+            .field(
+                "annotations",
+                &RedactedDebug {
+                    value: &self.annotations,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "schema_checks",
+                &RedactedDebug {
+                    value: &self.schema_checks,
+                    redactor: &redactor,
+                },
+            )
+            .field("check_nodes", &self.check_nodes)
+            .field(
+                "merge_pending",
+                &RedactedDebug {
+                    value: &self.merge_pending,
+                    redactor: &redactor,
+                },
+            )
+            .field("repeated_tables", &self.repeated_tables)
+            .field(
+                "body_fields",
+                &RedactedDebug {
+                    value: &self.body_fields,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "replaced_paths",
+                &RedactedDebug {
+                    value: &self.replaced_paths,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "depends_on",
+                &RedactedDebug {
+                    value: &self.depends_on,
+                    redactor: &redactor,
+                },
+            )
+            .field("mode", &self.mode)
+            .field("mode_marker", &self.mode_marker)
+            .field(
+                "capabilities",
+                &RedactedDebug {
+                    value: &self.capabilities,
+                    redactor: &redactor,
+                },
+            )
+            .field("mixed_syntax", &self.mixed_syntax)
+            .field(
+                "origins",
+                &RedactedDebug {
+                    value: &self.origins,
+                    redactor: &redactor,
+                },
+            )
+            .field("parse_node_cap", &self.parse_node_cap)
+            .finish()
+    }
+}
+
+impl Module {
+    /// The static `secret(...)` literal texts reachable from the arena.
+    /// Follows `Ref`/`Ident` chains and walks each locator subtree, so a
+    /// short literal inside an interpolation is included. Runtime env
+    /// values are unknowable and stay out.
+    fn debug_secret_literals(&self) -> crate::secret::SecretRedactor {
+        let mut redactor = crate::secret::SecretRedactor::new();
+        let mut seen = std::collections::HashSet::new();
+        for node in &self.arena {
+            let Node::Secret { locator } = node else {
+                continue;
+            };
+            let mut stack = vec![*locator];
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                match self.get(id) {
+                    Some(Node::Literal(Value::String(text))) => {
+                        redactor.insert(text.clone());
+                    }
+                    Some(Node::Interpolate { parts }) => {
+                        for part in parts {
+                            if let InterpPart::Literal(text) = part {
+                                redactor.insert(text.clone());
+                            }
+                        }
+                    }
+                    Some(other) => stack.extend(crate::secret::node_children(other)),
+                    None => {}
+                }
+            }
+        }
+        redactor
+    }
 }
 
 /// A parsed `# @…` annotation attached to a node (spec/annotations.md).

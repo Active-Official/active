@@ -107,6 +107,14 @@ media/payload, and a budget trip.
   whole document (includes included) with the identity rule above. A
   benign identifier still appears verbatim; a runtime `secret.env(...)`
   value is unknowable at parse time and is not part of this set.
+- **`Debug` output.** A `Module`'s `Debug` collects the static
+  `secret(...)` literals reachable from the arena (locator subtrees,
+  `Ref`/`Ident` chains) and renders every field through identity
+  redaction, so arena literals, binding/profile names, comments, repair
+  text, and the authored source cannot reach a log or panic. A
+  `Value::Secret` prints `Secret(***)` at any depth. A standalone `Node`
+  cannot know whether a plain string literal is a `secret(...)` locator,
+  so role-dependent redaction happens at the module boundary.
 - **Derived scalar material (P37-N2).** A value computed from secret
   operands by equality or comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
   is material for every export path even when the evaluated result is a

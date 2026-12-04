@@ -397,7 +397,10 @@ pub fn render_text(report: &JsonValue) -> String {
                 for name in ["reads-env", "came-from-include", "came-from-profile"] {
                     if let Some(items) = map.get(name).and_then(JsonValue::as_array) {
                         for item in items.iter().filter_map(JsonValue::as_str) {
-                            out.push_str(&format!("  {name}: {item}\n"));
+                            out.push_str(&format!(
+                                "  {name}: {}\n",
+                                crate::unify::escape_text(item)
+                            ));
                         }
                     }
                 }
@@ -409,9 +412,9 @@ pub fn render_text(report: &JsonValue) -> String {
         let source_text = |source: &JsonValue| {
             format!(
                 "{} {} ({}:{})",
-                source["kind"].as_str().unwrap_or("?"),
-                source["label"].as_str().unwrap_or("?"),
-                source["file"].as_str().unwrap_or("-"),
+                crate::unify::escape_text(source["kind"].as_str().unwrap_or("?")),
+                crate::unify::escape_text(source["label"].as_str().unwrap_or("?")),
+                crate::unify::escape_text(source["file"].as_str().unwrap_or("-")),
                 source["line"].as_u64().unwrap_or(0)
             )
         };
@@ -743,4 +746,46 @@ pub fn inspect_path_with_layers_and_merges(
         });
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_text;
+    use serde_json::json;
+
+    #[test]
+    fn text_rendering_escapes_effect_and_merge_labels() {
+        let report = json!({
+            "path": "p",
+            "kind": "String",
+            "tainted": false,
+            "value": "x",
+            "size_bytes": 1,
+            "effects": {
+                "set": ["reads-env"],
+                "reads-env": ["PORT\n#forged"],
+                "contains-secret": [],
+                "came-from-include": [],
+                "came-from-profile": []
+            },
+            "merge": {
+                "winner": {
+                    "kind": "include",
+                    "label": "lib\u{1b}[2J",
+                    "file": "a\nb",
+                    "line": 1
+                },
+                "losers": [],
+                "losers_truncated": false
+            }
+        });
+        let text = render_text(&report);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("#forged")),
+            "{text:?}"
+        );
+        assert!(text.contains("\\n#forged"), "{text:?}");
+        assert!(text.contains("\\u{1b}"), "{text:?}");
+    }
 }

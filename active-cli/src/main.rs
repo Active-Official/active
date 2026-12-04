@@ -7435,7 +7435,7 @@ fn main() -> anyhow::Result<()> {
             let paths = active_core::graph::why_paths(&module, id);
             // L-P45: `why` names the effect sources. A failed evaluation
             // leaves the effects unknown, never empty.
-            let effects = (|| -> Option<active_core::effects::EffectMap> {
+            let evaluated = (|| -> anyhow::Result<active_core::effects::EffectMap> {
                 let mut evaluation_engine = sandboxed_engine(Engine::new());
                 evaluation_engine.budget.max_wall_ms = 60_000;
                 // `why` is an explanatory read: a recoverable merge
@@ -7445,19 +7445,33 @@ fn main() -> anyhow::Result<()> {
                 evaluation_engine.resilient = true;
                 let (_, _, layers, merges, seeds) = evaluation_engine
                     .evaluate_with_layers_merges_and_seeds(&module)
-                    .ok()?;
+                    .map_err(|error| {
+                        anyhow::anyhow!("{}: {error}", error.code())
+                    })?;
                 let material = active_core::secret::SecretProfile::for_engine(
                     &module,
                     &evaluation_engine,
                     &seeds,
                 );
-                Some(active_core::effects::effect_map(
+                Ok(active_core::effects::effect_map(
                     &module,
                     &layers,
                     Some(&merges),
                     Some(&material),
                 ))
             })();
+            // A sandbox refusal (out-of-closure env/include/profile) is
+            // a policy failure and must fail closed. Outside a sandbox a
+            // failed evaluation still leaves the effects `unknown`.
+            let effects = match evaluated {
+                Ok(map) => Some(map),
+                Err(error) => {
+                    if active_sandbox().is_some() {
+                        return Err(error);
+                    }
+                    None
+                }
+            };
             let effects_json = effects
                 .as_ref()
                 .map(|map| map.json_for(&key))
@@ -7494,7 +7508,10 @@ fn main() -> anyhow::Result<()> {
                                     map.get(name).and_then(|value| value.as_array())
                                 {
                                     for item in items.iter().filter_map(|value| value.as_str()) {
-                                        outln!("{name}: {item}");
+                                        outln!(
+                                            "{name}: {}",
+                                            active_core::unify::escape_text(item)
+                                        );
                                     }
                                 }
                             }
@@ -7506,9 +7523,12 @@ fn main() -> anyhow::Result<()> {
                             for loser in losers {
                                 let kind =
                                     loser.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
-                                let label =
-                                    loser.get("label").and_then(|v| v.as_str()).unwrap_or("?");
-                                let file = loser.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                                let label = active_core::unify::escape_text(
+                                    loser.get("label").and_then(|v| v.as_str()).unwrap_or("?"),
+                                );
+                                let file = active_core::unify::escape_text(
+                                    loser.get("file").and_then(|v| v.as_str()).unwrap_or(""),
+                                );
                                 let line = loser.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
                                 match loser.get("effects") {
                                     Some(serde_json::Value::Object(map)) => {
@@ -7535,7 +7555,10 @@ fn main() -> anyhow::Result<()> {
                                                 for item in
                                                     items.iter().filter_map(|v| v.as_str())
                                                 {
-                                                    outln!("  loser {name}: {item}");
+                                                    outln!(
+                                                        "  loser {name}: {}",
+                                                        active_core::unify::escape_text(item)
+                                                    );
                                                 }
                                             }
                                         }

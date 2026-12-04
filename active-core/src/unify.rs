@@ -776,7 +776,7 @@ fn quoted(text: &str) -> String {
     out
 }
 
-fn escape_text(text: &str) -> String {
+pub fn escape_text(text: &str) -> String {
     text.chars()
         .flat_map(|character| character.escape_default())
         .collect()

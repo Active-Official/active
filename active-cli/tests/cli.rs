@@ -10247,7 +10247,7 @@ fn sandboxed_allowlisted_document_commands_work() {
 
 #[test]
 fn evaluating_allowlisted_commands_refuse_an_out_of_closure_env() {
-    // Graph/Impact/Why are parse-only graph queries: they never read env,
+    // Graph/Impact are parse-only graph queries: they never read env,
     // so only the evaluating surfaces can prove the guard here.
     let document = fixture_in("sandbox-refuse", "main.active", "p = env.OTHER\n");
     let manifest = fixture_in(
@@ -10264,6 +10264,7 @@ fn evaluating_allowlisted_commands_refuse_an_out_of_closure_env() {
             "--path".into(),
             "p".into(),
         ],
+        vec!["why".into(), "p".into()],
     ];
     for args in commands.drain(..) {
         let mut cmd = active();

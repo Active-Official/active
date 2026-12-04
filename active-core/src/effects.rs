@@ -673,51 +673,113 @@ fn loser_effects(
 fn cover_value(
     module: &Module,
     id: NodeId,
-    path: &str,
+    store_path: &str,
+    source_path: &str,
+    profile_source: bool,
+    authoritative: bool,
     map: &mut EffectMap,
     memo: &mut HashMap<NodeId, EffectRecord>,
     visiting: &mut HashSet<NodeId>,
     profile: Option<&SecretProfile>,
+    node_paths: &HashMap<NodeId, String>,
+    winner_nodes: &HashMap<String, NodeId>,
     seen: &mut HashSet<(NodeId, String)>,
     depth: usize,
 ) {
-    if depth > 256 || !seen.insert((id, path.to_string())) {
+    if depth > 256 || !seen.insert((id, store_path.to_string())) {
         return;
     }
-    map.mark_covered(path);
-    if !map.records.contains_key(path) {
-        let record = node_effects(module, id, memo, visiting, profile);
-        if !record.is_empty() {
-            map.insert(path, record);
+    let was_covered = map.covered.contains(store_path);
+    map.mark_covered(store_path);
+    if store_path == source_path {
+        // A path the winner-aware pass already covered has an empty
+        // record by definition; do not recompute it from the base node
+        // (that would resurrect a profile-overridden env/secret).
+        if !map.records.contains_key(store_path) && (authoritative || !was_covered) {
+            let mut record = node_effects(module, id, memo, visiting, profile);
+            if profile_source {
+                record.set.insert(EffectSet::CAME_FROM_PROFILE);
+            }
+            if module.include_sources.contains_key(source_path) {
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+            }
+            if profile.is_some_and(|profile| profile.path_is_secret(source_path)) {
+                record.set.insert(EffectSet::CONTAINS_SECRET);
+            }
+            if authoritative {
+                // A patch/profile subtree owns these paths, including
+                // paths whose effect set is empty (a positive claim).
+                map.insert_force(store_path, record);
+            } else if !record.is_empty() {
+                map.insert(store_path, record);
+            }
+        }
+    } else {
+        // An alias path reads the target's winner-aware record. The
+        // target path already carries profile/base/secret attribution;
+        // walking the alias's base node would report the loser.
+        match map.view(source_path) {
+            EffectsView::Known(record) => {
+                if !record.is_empty() {
+                    map.insert(store_path, record);
+                }
+            }
+            EffectsView::Unknown => {
+                map.unknown.insert(store_path.to_string());
+            }
         }
     }
     match module.get(id) {
-        Some(Node::Ref(target)) => cover_value(
-            module,
-            *target,
-            path,
-            map,
-            memo,
-            visiting,
-            profile,
-            seen,
-            depth + 1,
-        ),
+        Some(Node::Ref(target)) => {
+            let next_source = node_paths
+                .get(target)
+                .map(String::as_str)
+                .unwrap_or(source_path);
+            // Walk the effective winner at the target path (a profile
+            // table can carry children the base does not).
+            let next_id = winner_nodes.get(next_source).copied().unwrap_or(*target);
+            cover_value(
+                module,
+                next_id,
+                store_path,
+                next_source,
+                profile_source,
+                authoritative,
+                map,
+                memo,
+                visiting,
+                profile,
+                node_paths,
+                winner_nodes,
+                seen,
+                depth + 1,
+            );
+        }
         Some(Node::Table { fields }) => {
             for (key, child) in fields {
-                let child_path = if path.is_empty() {
+                let child_store = if store_path.is_empty() {
                     key.clone()
                 } else {
-                    format!("{path}.{key}")
+                    format!("{store_path}.{key}")
+                };
+                let child_source = if source_path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{source_path}.{key}")
                 };
                 cover_value(
                     module,
                     *child,
-                    &child_path,
+                    &child_store,
+                    &child_source,
+                    profile_source,
+                    authoritative,
                     map,
                     memo,
                     visiting,
                     profile,
+                    node_paths,
+                    winner_nodes,
                     seen,
                     depth + 1,
                 );
@@ -725,15 +787,21 @@ fn cover_value(
         }
         Some(Node::Array { elements }) => {
             for (index, child) in elements.iter().enumerate() {
-                let child_path = format!("{path}[{index}]");
+                let child_store = format!("{store_path}[{index}]");
+                let child_source = format!("{source_path}[{index}]");
                 cover_value(
                     module,
                     *child,
-                    &child_path,
+                    &child_store,
+                    &child_source,
+                    profile_source,
+                    authoritative,
                     map,
                     memo,
                     visiting,
                     profile,
+                    node_paths,
+                    winner_nodes,
                     seen,
                     depth + 1,
                 );
@@ -792,9 +860,12 @@ pub fn effect_map(
         }
     }
     let mut seen: HashSet<(NodeId, String)> = HashSet::new();
+    let mut winner_nodes: HashMap<String, NodeId> = HashMap::new();
     for (id, path) in &paths {
         let mut record = node_effects(module, *id, &mut memo, &mut visiting, profile);
         let base_record = record.clone();
+        let mut profile_cover: Option<NodeId> = None;
+        let mut winner_node = *id;
         map.mark_covered(path);
         // The winner's effects are the value's effects. For a merged
         // path the composed base node may be a loser; resolve the
@@ -836,6 +907,8 @@ pub fn effect_map(
                                         record
                                             .profiles
                                             .insert(bounded(&redact_label(profile, name)));
+                                        profile_cover = Some(node);
+                                        winner_node = node;
                                     }
                                     None => {
                                         map.unknown.insert(path.clone());
@@ -860,6 +933,7 @@ pub fn effect_map(
                                         &mut visiting,
                                         profile,
                                     );
+                                    winner_node = node;
                                 }
                             }
                             MergePriority::Include => {
@@ -931,29 +1005,30 @@ pub fn effect_map(
             record.set.insert(EffectSet::CONTAINS_SECRET);
         }
         map.insert(path, record);
-    }
-    // Fill coverage below every base root: aliases (`alias.x`) and
-    // containers that `value_paths` itself does not descend.
-    for (id, path) in &paths {
-        cover_value(
-            module,
-            *id,
-            path,
-            &mut map,
-            &mut memo,
-            &mut visiting,
-            profile,
-            &mut seen,
-            0,
-        );
+        winner_nodes.insert(path.clone(), winner_node);
+        if let Some(node) = profile_cover {
+            cover_value(
+                module,
+                node,
+                path,
+                path,
+                true,
+                true,
+                &mut map,
+                &mut memo,
+                &mut visiting,
+                profile,
+                &paths,
+                &winner_nodes,
+                &mut seen,
+                0,
+            );
+        }
     }
     // A profile can introduce a path the base tree does not contain, so
     // it is absent from `value_paths`. The layer map names it; resolve
     // the profile node and record it (an empty set is a positive claim).
     for (path, layer) in layers {
-        if map.records.contains_key(path) {
-            continue;
-        }
         let Some(name) = layer.strip_prefix("profile:") else {
             continue;
         };
@@ -963,29 +1038,87 @@ pub fn effect_map(
             .and_then(|root| resolve_at(module, *root, path));
         match resolved {
             Some(node) => {
-                let mut record = node_effects(module, node, &mut memo, &mut visiting, profile);
-                record.set.insert(EffectSet::CAME_FROM_PROFILE);
-                record
-                    .profiles
-                    .insert(bounded(&redact_label(profile, name)));
-                if profile.is_some_and(|profile| profile.path_is_secret(path)) {
-                    record.set.insert(EffectSet::CONTAINS_SECRET);
+                // A root record may already exist from the main pass;
+                // still cover its profile-only descendants. Do not
+                // overwrite the winner record with a second copy.
+                if !map.records.contains_key(path) {
+                    let mut record = node_effects(module, node, &mut memo, &mut visiting, profile);
+                    record.set.insert(EffectSet::CAME_FROM_PROFILE);
+                    record
+                        .profiles
+                        .insert(bounded(&redact_label(profile, name)));
+                    if profile.is_some_and(|profile| profile.path_is_secret(path)) {
+                        record.set.insert(EffectSet::CONTAINS_SECRET);
+                    }
+                    map.insert_force(path, record);
                 }
-                map.insert_force(path, record);
+                winner_nodes.insert(path.clone(), node);
                 cover_value(
                     module,
                     node,
                     path,
+                    path,
+                    true,
+                    true,
                     &mut map,
                     &mut memo,
                     &mut visiting,
                     profile,
+                    &paths,
+                    &winner_nodes,
                     &mut seen,
                     0,
                 );
             }
             None => {
-                map.unknown.insert(path.clone());
+                if !map.records.contains_key(path) {
+                    map.unknown.insert(path.clone());
+                }
+            }
+        }
+    }
+    // A profile body can introduce a table the base tree lacks, and the
+    // merge/layer map may name only its children. Walk an active
+    // profile's top-level fields when a merge under that field has this
+    // profile as winner, so profile-only descendants are covered.
+    if let Some(merges) = merges {
+        if !merges.truncated() {
+            for (name, root) in &module.profiles {
+                let Some(fields) = table_fields(module, *root) else {
+                    continue;
+                };
+                for (key, child) in fields {
+                    let path = key.clone();
+                    let prefix = format!("{path}.");
+                    let active = layers
+                        .get(&path)
+                        .is_some_and(|layer| layer == &format!("profile:{name}"))
+                        || merges.iter().any(|(record_path, record)| {
+                            let record_path: &str = record_path;
+                            record.winner.priority == MergePriority::Profile
+                                && profile_name(&record.winner.label) == name.as_str()
+                                && (record_path == path.as_str()
+                                    || record_path.starts_with(prefix.as_str()))
+                        });
+                    if active {
+                        cover_value(
+                            module,
+                            *child,
+                            &path,
+                            &path,
+                            true,
+                            true,
+                            &mut map,
+                            &mut memo,
+                            &mut visiting,
+                            profile,
+                            &paths,
+                            &winner_nodes,
+                            &mut seen,
+                            0,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1009,10 +1142,15 @@ pub fn effect_map(
             module,
             *value,
             path,
+            path,
+            false,
+            true,
             &mut map,
             &mut memo,
             &mut visiting,
             profile,
+            &paths,
+            &winner_nodes,
             &mut seen,
             0,
         );
@@ -1024,6 +1162,29 @@ pub fn effect_map(
         if merges.is_none_or(|merges| merges.is_patched(path)) {
             map.prune_subtree(path);
         }
+    }
+    // Fill coverage below every base root last: aliases (`alias.x`) and
+    // containers that `value_paths` itself does not descend. By now the
+    // winner-aware records (including profile-only paths and patches)
+    // exist, so an alias copies the target's record instead of walking
+    // its base node.
+    for (id, path) in &paths {
+        cover_value(
+            module,
+            *id,
+            path,
+            path,
+            false,
+            false,
+            &mut map,
+            &mut memo,
+            &mut visiting,
+            profile,
+            &paths,
+            &winner_nodes,
+            &mut seen,
+            0,
+        );
     }
     // Losing sides: profile and base losers are walked post-hoc from
     // the module graph; include losers are `Unknown` with their source
@@ -1326,6 +1487,32 @@ mod tests {
                 assert!(record.env.contains("H"));
             }
             EffectsView::Unknown => panic!("alias.x is covered"),
+        }
+    }
+
+    #[test]
+    fn alias_descendants_use_the_targets_winner_record() {
+        // A profile overrides `t`: an alias to `t` must read the
+        // profile's clean/secret effects, not the base env loser.
+        let map = map_with_env(
+            "t = { x = env.H }\nalias = t\nactive_profile = \"prod\"\nprofile \"prod\" { t = { x = \"clean\", y = secret(\"alias-secret\") } }\n",
+            "H",
+            "base.example",
+        );
+        match map.view("alias.x") {
+            EffectsView::Known(record) => {
+                assert!(
+                    !record.set.contains(EffectSet::READS_ENV),
+                    "the alias must not report the profile-overridden base env"
+                );
+            }
+            EffectsView::Unknown => panic!("alias.x is covered"),
+        }
+        match map.view("alias.y") {
+            EffectsView::Known(record) => {
+                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
+            }
+            EffectsView::Unknown => panic!("alias.y is covered"),
         }
     }
 

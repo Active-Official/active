@@ -740,6 +740,7 @@ fn parse_recovering_impl(
         line_starts,
         module: Module::new(name),
         errors: Vec::new(),
+        secret_literals: crate::secret::SecretRedactor::new(),
         ident_scopes: Vec::new(),
         binder_occurrences: std::collections::HashSet::new(),
         ref_spellings: std::collections::HashMap::new(),
@@ -830,6 +831,11 @@ fn parse_recovering_impl(
     // Shared diagnostic budget: make any truncation visible in the
     // retained set (LANG-A-001/A-901), after every channel has merged.
     parser.finalize_diagnostics();
+    // SOLID-012: parse messages interpolate authored identifiers (profile,
+    // check, schema-type, tag names). Redact them against the static
+    // secret literals before the caller prints or embeds the diagnostic.
+    parser.collect_secret_literals();
+    parser.redact_parse_diagnostics();
     (parser.module, parser.errors)
 }
 
@@ -1225,6 +1231,11 @@ struct Parser {
     line_starts: Vec<usize>,
     module: Module,
     errors: Vec<Diagnostic>,
+    /// Literal `secret(...)` texts seen by this parse (includes included).
+    /// Parse diagnostics redact their interpolated identifiers against
+    /// this set before a module exists (SOLID-012). A runtime env value
+    /// is unknowable at parse time and stays out.
+    secret_literals: crate::secret::SecretRedactor,
     /// Stack of per-scope (owning key, Ident node id) pairs, used to resolve
     /// sibling-key references (e.g. `can_scale = !is_prod` inside the same
     /// table). The owning key prevents a key's own value from resolving to
@@ -2041,6 +2052,81 @@ impl Parser {
             }
         } else if self.healing_truncated {
             self.module.healing.push(notice());
+        }
+    }
+
+    /// Follow a `secret(...)` locator to a static string. One literal hop
+    /// chain (`Ref`/`Ident`) is enough for authored locators; a computed
+    /// locator stays unknown.
+    fn static_secret_text(&self, mut id: NodeId) -> Option<String> {
+        for _ in 0..64 {
+            match self.module.get(id)? {
+                Node::Literal(Value::String(text)) => return Some(text.clone()),
+                Node::Ref(next) => id = *next,
+                Node::Ident(name) => id = *self.module.bindings.get(name)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Collect every static `secret(...)` literal in the parsed arena.
+    /// Parse diagnostics are minted before a `SecretProfile` exists, so
+    /// this small set is the redaction authority for them (SOLID-012).
+    fn collect_secret_literals(&mut self) {
+        if !self
+            .module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Secret { .. }))
+        {
+            return;
+        }
+        let mut texts = Vec::new();
+        for node in &self.module.arena {
+            if let Node::Secret { locator } = node {
+                if let Some(text) = self.static_secret_text(*locator) {
+                    texts.push(text);
+                }
+            }
+        }
+        for text in texts {
+            self.secret_literals.insert(text);
+        }
+    }
+
+    /// Redact interpolated identifiers in parse diagnostics. A profile
+    /// name, check name, schema type, or tag can be a `secret(...)`
+    /// literal copy; identity redaction hides it at any length while a
+    /// benign identifier still names what is wrong (SOLID-012).
+    fn redact_parse_diagnostics(&mut self) {
+        if self.secret_literals.is_empty() {
+            return;
+        }
+        let Self {
+            errors,
+            module,
+            secret_literals,
+            ..
+        } = self;
+        let redact = |text: &str| crate::secret::redact_identity_with(secret_literals, text);
+        for diagnostic in errors.iter_mut().chain(module.healing.iter_mut()) {
+            diagnostic.message = redact(&diagnostic.message);
+            if let Some(path) = diagnostic.path.as_mut() {
+                *path = redact(path);
+            }
+            if let Some(repair) = diagnostic.repair.as_mut() {
+                repair.original = redact(&repair.original);
+                repair.suggested = redact(&repair.suggested);
+                for path in &mut repair.side_effects {
+                    *path = redact(path);
+                }
+                for step in &mut repair.steps {
+                    step.action = redact(&step.action);
+                    step.target = redact(&step.target);
+                    step.effect = redact(&step.effect);
+                }
+            }
         }
     }
 
@@ -5664,6 +5750,7 @@ impl Parser {
                     starts
                 }),
             errors: Vec::new(),
+            secret_literals: crate::secret::SecretRedactor::new(),
             ident_scopes: self.ident_scopes.clone(),
             binder_occurrences: self.binder_occurrences.clone(),
             ref_spellings: self.ref_spellings.clone(),
@@ -8277,6 +8364,7 @@ impl Parser {
                     starts
                 }),
             errors: Vec::new(),
+            secret_literals: crate::secret::SecretRedactor::new(),
             ident_scopes: std::mem::take(&mut self.ident_scopes),
             binder_occurrences: std::mem::take(&mut self.binder_occurrences),
             ref_spellings: std::mem::take(&mut self.ref_spellings),

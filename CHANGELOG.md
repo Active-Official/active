@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: parse diagnostics redact secret identifiers (SOLID-012)
+
+Parse messages that name an authored identifier (duplicate profile,
+duplicate check, unknown schema type, unknown tag) are now redacted
+against the static `secret(...)` literals collected from the recovered
+document, includes included. The redaction covers the message, path, and
+repair text with the shared identity rule, so a one- to three-byte secret
+identifier is hidden while a benign identifier still names the problem.
+A runtime `secret.env(...)` value is unknowable before evaluation.
+Normative: `spec/secrets.md` §3.
+
 ### Audit: generated defaults redact material keys (SOLID-011)
 
 Schema generators now treat an object default's keys as copies, not just

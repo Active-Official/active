@@ -99,6 +99,14 @@ media/payload, and a budget trip.
   (`convert::schema_inspect`) redacts each entry's `path` and `name` with
   the same rule; `kind`, `type`, and `required` remain structural and
   queryable.
+- **Parse diagnostics.** The parser mints some messages before a module
+  or profile exists, and four of them interpolate an authored identifier
+  (a profile name, check name, schema type, or tag). After parsing
+  recovers, every parse diagnostic's message, path, and repair text is
+  redacted against the static `secret(...)` literals collected from the
+  whole document (includes included) with the identity rule above. A
+  benign identifier still appears verbatim; a runtime `secret.env(...)`
+  value is unknowable at parse time and is not part of this set.
 - **Derived scalar material (P37-N2).** A value computed from secret
   operands by equality or comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
   is material for every export path even when the evaluated result is a

@@ -3196,7 +3196,65 @@ impl SecretProfile {
         }
         out
     }
+}
 
+/// Identity redaction against a plain value set.
+///
+/// `.` delimits path segments and every run of alphanumerics/`_` is a
+/// whole token; each is exact-matched at any length (so a 1-3 byte
+/// secret between punctuation is caught while `banana` is not), and a
+/// final pass applies the four-byte substring rule for text that
+/// spans a separator. [`SecretProfile::redact_identity`] delegates
+/// here; parse diagnostics use it directly because their module is
+/// still being built when the messages are minted (SOLID-012).
+pub fn redact_identity_with(redactor: &SecretRedactor, identity: &str) -> String {
+    if redactor.is_empty() || identity.is_empty() {
+        return identity.to_string();
+    }
+    let redact_piece = |piece: &str| -> String {
+        if redactor.contains_exact(piece) {
+            return MARKER.to_string();
+        }
+        redactor
+            .redact_text_min(piece, MIN_SUBSTRING_BYTES)
+            .unwrap_or_else(|| piece.to_string())
+    };
+
+    // Path segments: a key that is exactly a short secret (including
+    // one with punctuation) is caught here.
+    let mut segmented = String::with_capacity(identity.len());
+    for (index, segment) in identity.split('.').enumerate() {
+        if index > 0 {
+            segmented.push('.');
+        }
+        segmented.push_str(&redact_piece(segment));
+    }
+
+    // Whole tokens: prose and identifiers beside arbitrary
+    // punctuation (`'ab'`, `(ab)`, `ab:`).
+    let mut out = String::with_capacity(segmented.len());
+    let mut token = String::new();
+    for ch in segmented.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else {
+            if !token.is_empty() {
+                out.push_str(&redact_piece(&token));
+                token.clear();
+            }
+            out.push(ch);
+        }
+    }
+    if !token.is_empty() {
+        out.push_str(&redact_piece(&token));
+    }
+
+    // Whole identity: a value that spans a separator or embeds in a
+    // longer run at the usual four-byte floor.
+    redact_piece(&out)
+}
+
+impl SecretProfile {
     /// Redact a structured identity (a display path, an address, a
     /// diagnostic message) segment by segment.
     ///
@@ -3211,41 +3269,6 @@ impl SecretProfile {
     /// four-byte floor. This is the one helper every identity-bearing
     /// surface uses (L-P51 review 3, SOLID-008).
     pub fn redact_identity(&self, identity: &str) -> String {
-        let mut segmented = String::with_capacity(identity.len());
-        let mut segment = String::new();
-        for ch in identity.chars() {
-            if matches!(ch, '.' | '/' | '#') {
-                segmented.push_str(&self.redact_path(&segment));
-                segmented.push(ch);
-                segment.clear();
-            } else {
-                segment.push(ch);
-            }
-        }
-        segmented.push_str(&self.redact_path(&segment));
-
-        let mut out = String::with_capacity(segmented.len());
-        let mut token = String::new();
-        for ch in segmented.chars() {
-            if ch.is_alphanumeric() || ch == '_' {
-                token.push(ch);
-            } else {
-                if !token.is_empty() {
-                    match self.redact_text(&token) {
-                        Some(redacted) => out.push_str(&redacted),
-                        None => out.push_str(&token),
-                    }
-                    token.clear();
-                }
-                out.push(ch);
-            }
-        }
-        if !token.is_empty() {
-            match self.redact_text(&token) {
-                Some(redacted) => out.push_str(&redacted),
-                None => out.push_str(&token),
-            }
-        }
-        self.redact_text(&out).unwrap_or(out)
+        redact_identity_with(&self.exact_literals, identity)
     }
 }

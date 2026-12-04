@@ -48,3 +48,84 @@ fn division_by_zero_names_itself() {
         assert_eq!(err.code(), "T001");
     }
 }
+
+#[test]
+fn parse_messages_redact_a_secret_profile_name() {
+    // SOLID-012: the duplicate-profile message interpolates the name; a
+    // secret literal used as the name must not reach the diagnostic.
+    let src = "s = secret(\"ab\")\nprofile \"ab\" { x = 1 }\nprofile \"ab\" { y = 2 }\n";
+    let diags = parse(src, "secret-profile").expect_err("duplicate profile");
+    let joined = format!("{diags:?}");
+    assert!(
+        !joined.contains("ab"),
+        "secret profile name leaked: {joined}"
+    );
+    assert!(joined.contains("***SECRET***"), "{joined}");
+    assert!(diags.iter().any(|d| d.code == "E018"), "{diags:?}");
+}
+
+#[test]
+fn parse_messages_redact_a_secret_declared_after_the_error() {
+    // The literal is collected from the whole recovered arena, not only
+    // from text before the error.
+    let src = "profile \"ab\" { x = 1 }\nprofile \"ab\" { y = 2 }\ns = secret(\"ab\")\n";
+    let diags = parse(src, "secret-after").expect_err("duplicate profile");
+    let joined = format!("{diags:?}");
+    assert!(
+        !joined.contains("ab"),
+        "secret profile name leaked: {joined}"
+    );
+    assert!(joined.contains("***SECRET***"), "{joined}");
+}
+
+#[test]
+fn parse_messages_redact_a_secret_check_name() {
+    let src = "s = secret(\"ab\")\nschema { check { ab = true, ab = port > 0 } }\nport = 1\n";
+    let diags = parse(src, "secret-check").expect_err("duplicate check");
+    let joined = format!("{diags:?}");
+    assert!(!joined.contains("ab"), "secret check name leaked: {joined}");
+    assert!(joined.contains("***SECRET***"), "{joined}");
+}
+
+#[test]
+fn parse_messages_redact_a_secret_schema_type() {
+    let src = "s = secret(\"Abc\")\nschema = { x = Abc }\nx = 1\n";
+    let diags = parse(src, "secret-type").expect_err("unknown schema type");
+    let joined = format!("{diags:?}");
+    assert!(
+        !joined.contains("Abc"),
+        "secret schema type leaked: {joined}"
+    );
+    assert!(joined.contains("***SECRET***"), "{joined}");
+}
+
+#[test]
+fn parse_messages_keep_a_benign_identifier() {
+    let src = "profile \"p\" { x = 1 }\nprofile \"p\" { y = 2 }\n";
+    let diags = parse(src, "benign-profile").expect_err("duplicate profile");
+    let joined = format!("{diags:?}");
+    assert!(
+        joined.contains('p'),
+        "benign name must stay diagnosable: {joined}"
+    );
+    assert!(!joined.contains("***SECRET***"), "{joined}");
+}
+
+#[test]
+fn parse_messages_redact_a_secret_embedded_in_an_identifier() {
+    // A longer material value inside the name redacts in place.
+    let src = "s = secret(\"abcd\")\nprofile \"xabcdx\" { a = 1 }\nprofile \"xabcdx\" { b = 2 }\n";
+    let diags = parse(src, "substring-profile").expect_err("duplicate profile");
+    let joined = format!("{diags:?}");
+    assert!(!joined.contains("abcd"), "embedded secret leaked: {joined}");
+    assert!(joined.contains("***SECRET***"), "{joined}");
+}
+
+#[test]
+fn parse_messages_redact_a_secret_tag_name() {
+    let src = "s = secret(\"ab\")\n@ab x = 1\n";
+    let diags = parse(src, "secret-tag").expect_err("unknown tag");
+    let joined = format!("{diags:?}");
+    assert!(!joined.contains("`@ab`"), "secret tag leaked: {joined}");
+    assert!(joined.contains("***SECRET***"), "{joined}");
+}

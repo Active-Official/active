@@ -833,23 +833,40 @@ fn parse_recovering_impl(
     (parser.module, parser.errors)
 }
 
-/// Position-vector read with sentinel substitution: marked entries inherit
-/// the nearest preceding real position, because marks must never reach
-/// line/column arithmetic. `fallback` covers missing entries, as before.
-fn pos_entry(pos: &[(u32, u32)], k: usize, fallback: (u32, u32)) -> (u32, u32) {
-    let mut j = k;
-    loop {
-        match pos.get(j) {
-            Some(&e) if e != SENTINEL_POS => return e,
-            Some(_) => {
-                if j == 0 {
-                    return fallback;
-                }
-                j -= 1;
-            }
-            None => return fallback,
+/// Test-only step counter for the sentinel position resolution
+/// (SOLID-002). The reproduction proves the resolution is linear; the
+/// negative control swaps in the old backward scan and the count blows
+/// up quadratically.
+#[cfg(test)]
+static POS_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn reset_pos_steps() {
+    POS_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn pos_steps() -> u64 {
+    POS_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resolve sentinel entries once, in one linear pass: a marked entry
+/// inherits the nearest preceding real position (`None` before the
+/// first), because marks must never reach line/column arithmetic. The
+/// old per-character backward scan was O(n) per lookup and O(n²) over an
+/// all-sentinel string (SOLID-002); callers now resolve once and index.
+fn resolve_positions(pos: &[(u32, u32)]) -> Vec<Option<(u32, u32)>> {
+    let mut resolved = Vec::with_capacity(pos.len());
+    let mut last = None;
+    for &entry in pos {
+        #[cfg(test)]
+        POS_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if entry != SENTINEL_POS {
+            last = Some(entry);
         }
+        resolved.push(last);
     }
+    resolved
 }
 
 /// Compute each comment's normative attachment (spec/dual-syntax.md §7.2)
@@ -6471,11 +6488,27 @@ fn linemap_from_charmap(text: &str, tok_line: u32, charmap: &[(u32, u32)]) -> Ve
         }
     }
     lines.push((start, chars.len()));
+    let resolved = resolve_positions(charmap);
     lines
         .iter()
         .map(|&(s, e)| {
-            let src_line = tok_line + pos_entry(charmap, s, (0, 0)).0;
-            let src_cols = (s..e).map(|k| pos_entry(charmap, k, (0, 0)).1).collect();
+            let src_line = tok_line
+                + resolved
+                    .get(s)
+                    .copied()
+                    .flatten()
+                    .map(|entry| entry.0)
+                    .unwrap_or(0);
+            let src_cols = (s..e)
+                .map(|k| {
+                    resolved
+                        .get(k)
+                        .copied()
+                        .flatten()
+                        .map(|entry| entry.1)
+                        .unwrap_or(0)
+                })
+                .collect();
             MlLineMap { src_line, src_cols }
         })
         .collect()
@@ -6551,14 +6584,20 @@ fn strip_common_indent_mapped(
     }
     let line_start_for =
         |raw_idx: usize| -> usize { line_start.get(raw_idx).copied().unwrap_or(0) };
+    // Resolve the sentinel positions once, not once per character.
+    let resolved_pos = src_pos.map(resolve_positions);
     for (j, l) in lines.iter().enumerate() {
         let raw_idx = kept[j];
         let decoded_start = line_start_for(raw_idx);
         let at = |k: usize| -> (u32, u32) {
-            match src_pos {
+            match &resolved_pos {
                 // Marked sentinel entries inherit a real position: marks
                 // must never reach line/column arithmetic.
-                Some(p) => pos_entry(p, k, (raw_idx as u32, k as u32)),
+                Some(resolved) => resolved
+                    .get(k)
+                    .copied()
+                    .flatten()
+                    .unwrap_or((raw_idx as u32, k as u32)),
                 None => (raw_idx as u32, k as u32),
             }
         };
@@ -9015,5 +9054,55 @@ impl Parser {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod solid002_tests {
+    use super::*;
+
+    #[test]
+    fn solid_002_resolve_positions_is_linear_on_all_sentinels() {
+        let n = 20_000;
+        let pos = vec![SENTINEL_POS; n];
+        reset_pos_steps();
+        let resolved = resolve_positions(&pos);
+        assert_eq!(resolved.len(), n);
+        assert!(resolved.iter().all(Option::is_none));
+        assert!(
+            pos_steps() <= n as u64 + 1,
+            "steps {} for {n} sentinels",
+            pos_steps()
+        );
+    }
+
+    #[test]
+    fn solid_002_resolve_positions_preserves_semantics() {
+        assert!(resolve_positions(&[]).is_empty());
+        let none = vec![(3, 4), (5, 6)];
+        assert_eq!(resolve_positions(&none), vec![Some((3, 4)), Some((5, 6))]);
+        let start = vec![SENTINEL_POS, (2, 7), (9, 9)];
+        assert_eq!(
+            resolve_positions(&start),
+            vec![None, Some((2, 7)), Some((9, 9))]
+        );
+        let end = vec![(1, 1), SENTINEL_POS];
+        assert_eq!(resolve_positions(&end), vec![Some((1, 1)), Some((1, 1))]);
+        let run = vec![(1, 1), SENTINEL_POS, SENTINEL_POS, (2, 2)];
+        assert_eq!(
+            resolve_positions(&run),
+            vec![Some((1, 1)), Some((1, 1)), Some((1, 1)), Some((2, 2))]
+        );
+    }
+
+    #[test]
+    fn solid_002_all_sentinel_multiline_parse_is_bounded() {
+        let n = 10_000;
+        let source = format!("s = \"\"\"{}\"\"\"\n", "\\$".repeat(n));
+        reset_pos_steps();
+        let module = crate::parse(&source, "solid-002").expect("parse");
+        let steps = pos_steps();
+        assert!(steps <= (n as u64) * 8, "steps {steps} for {n} sentinels");
+        assert!(module.root.is_some());
     }
 }

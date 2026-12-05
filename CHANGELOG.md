@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: sandbox determinism qualified by the wall budget (SOLID-034)
+
+`spec/sandbox.md` said a sandboxed evaluation reads no clock and promised
+byte-identical results, but the caller's wall budget still applies, so
+under load the same closure/config can be refused with X002. The opening
+now says the ambient clock is not a value input while the wall budget is
+the only clock use; §3 promises byte-identical value bytes, diagnostics,
+and content hash for a run that is not wall-refused and states that the
+refusal decision is timing-dependent; §4 notes X002 under load, the zero
+→ shipped-default rule, and the `UNLIMITED` sentinel.
+
 ### Docs: audit-trail fatal-attempt rule and replay inputs corrected (SOLID-033, SOLID-120)
 
 `spec/audit-trail.md` said both that every evaluation attempt is audited

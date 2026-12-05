@@ -2,7 +2,10 @@
 
 **Status:** normative. A sandboxed evaluation is a pure function of an
 explicit `InputClosure`; it reads no ambient environment, filesystem,
-network, clock, or host fallback. The refusal code is **E048**.
+network, or host fallback. The ambient clock is not a value input: the
+only clock use is the caller's wall-clock budget (§4), so a run can be
+refused with **X002** under load even though the value it would produce
+is fixed. The closure refusal code is **E048**.
 
 ## 1. The closure
 
@@ -130,19 +133,26 @@ subcase, not a new code.
 
 ## 3. Determinism
 
-For the same closure and engine configuration, a sandboxed run produces
-the same value bytes, diagnostics (codes, paths, spans, order), and
-content hash as an unsandboxed run with the same env/include/profile
-inputs. Host paths in include metadata are normalized to closure
-identities; diagnostics use the closure source name.
+For the same closure and engine configuration, a sandboxed run that is
+**not refused on the wall budget** produces the same value bytes,
+diagnostics (codes, paths, spans, order), and content hash as an
+unsandboxed run with the same env/include/profile inputs. Host paths in
+include metadata are normalized to closure identities; diagnostics use
+the closure source name. The wall-refusal decision itself is
+timing-dependent: the same closure/config can complete on an idle host
+and be refused with X002 under load, so the byte-identical promise covers
+the produced value, not whether the run completed.
 
 ## 4. Budgets and platforms
 
 Budgets are engine configuration, not closure input; the sandbox
-neither raises nor lowers them. On wasm32 and Miri there is no wall
-clock, so the sandbox claims only the deterministic count/depth/size
-bounds plus host termination; it never claims a wall bound it cannot
-enforce.
+neither raises nor lowers them. A run can therefore be refused with
+**X002** when the wall budget trips under load. A zero `max_wall_ms` on a
+direct `Budget` resolves to the shipped default (spec/budgets.md §2b);
+`eval::UNLIMITED` is the explicit disable sentinel on platforms that
+enforce a wall bound. On wasm32 and Miri there is no wall clock, so the
+sandbox claims only the deterministic count/depth/size bounds plus host
+termination; it never claims a wall bound it cannot enforce.
 
 ## 5. Config axes outside the closure
 

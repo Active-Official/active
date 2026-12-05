@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: make L014 ordering total and name the scope (SOLID-124)
+
+`depends_on` is keyed by a `HashMap`, and L014 sorted only by line, so
+two scopes on the same line (typically in different included files)
+ordered differently between parses. The sort is now
+(file, line, column, NodeId), which is total, and the finding carries
+the scope's `path` and `file` instead of nulls. The test parses a
+two-include document 24 times and requires one byte-identical order;
+the old sort fails it within a few parses.
+
 ### Fix: path inspection reports a table entry as required (SOLID-123)
 
 `schema_inspect` already reported a table entry as required, but

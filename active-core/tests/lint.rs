@@ -741,6 +741,58 @@ fn canonical_order_flags_depends_on_after_keys() {
 }
 
 #[test]
+fn l014_order_is_deterministic_across_included_files() {
+    // `depends_on` is keyed by a HashMap, and both included scopes sit on
+    // line 3 column 14 of their own files. Sorting by line alone left the
+    // tie to the HashMap seed, so separate parses could order these two
+    // findings differently. (file, line, column, NodeId) is total.
+    let dir = std::env::temp_dir().join(format!("active_l014_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(
+        dir.join("a.active"),
+        "[a]\nport = 1\ndepends_on = [\"b\"]\n",
+    )
+    .expect("write a");
+    std::fs::write(
+        dir.join("b.active"),
+        "[b]\nurl = \"x\"\ndepends_on = [\"a\"]\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("main.active"),
+        "include \"a.active\"\ninclude \"b.active\"\n",
+    )
+    .expect("write main");
+
+    let mut seen: Option<Vec<String>> = None;
+    for round in 0..24 {
+        let module = active_core::parse_file(
+            &dir.join("main.active"),
+            active_core::ParseOptions::default(),
+        )
+        .unwrap_or_else(|diags| panic!("parse failed: {diags:?}"));
+        let rows: Vec<String> = lint(&module)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == "L014")
+            .map(|diagnostic| {
+                let file = diagnostic.file.expect("the finding names its file");
+                let path = diagnostic.path.expect("the finding names its scope");
+                let line = diagnostic.span.map(|span| span.line).unwrap_or_default();
+                format!("{file}|{path}|{line}")
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "round {round}: {rows:?}");
+        assert!(rows[0].contains("a.active"), "round {round}: {rows:?}");
+        assert!(rows[1].contains("b.active"), "round {round}: {rows:?}");
+        match &seen {
+            None => seen = Some(rows),
+            Some(first) => assert_eq!(&rows, first, "round {round} changed the order"),
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn mixed_syntax_flags_only_when_both_block_styles_appear() {
     let mixed = "a {\n  x = 1\n}\n\nb:\n  y = 2\n";
     assert!(lint_codes(mixed).contains(&"L015".to_string()));

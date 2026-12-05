@@ -782,8 +782,21 @@ fn ambiguous_repair(module: &Module) -> Vec<Diagnostic> {
 /// a declaration buried in the table is easy to miss.
 fn canonical_order(module: &Module) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    let paths = module.value_paths();
     let mut scopes: Vec<(&NodeId, &crate::ir::DependsOn)> = module.depends_on.iter().collect();
-    scopes.sort_by_key(|a| a.1.span.line);
+    // `depends_on` is keyed by a HashMap, so iteration is unordered.
+    // Equal line numbers (scopes in different files, or two scopes on
+    // one brace line) would otherwise tie and the output would vary
+    // between runs. (file, line, column, NodeId) is total: the NodeId
+    // is unique.
+    scopes.sort_by_key(|(scope, declaration)| {
+        (
+            module.node_files.get(*scope).cloned().unwrap_or_default(),
+            declaration.span.line,
+            declaration.span.column,
+            scope.0,
+        )
+    });
     for (scope, declaration) in scopes {
         let Some(Node::Table { fields }) = module.get(*scope) else {
             continue;
@@ -806,11 +819,11 @@ fn canonical_order(module: &Module) -> Vec<Diagnostic> {
                     "`depends_on` should precede keys (found after '{name}'); \
                      canonical position is after `schema`"
                 ),
-                path: None,
+                path: paths.get(scope).filter(|path| !path.is_empty()).cloned(),
                 span: Some(declaration.span.clone()),
                 repair: None,
                 confidence: 1.0,
-                file: None,
+                file: module.node_files.get(scope).cloned(),
             });
         }
     }

@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: underscores are refused in the fractional part (SOLID-070)
+
+The lexer stripped `_` anywhere in a numeric token, so `1.2_3` parsed as
+1.23 even though `spec/grammar.md` §1.5 allows separators only in the
+integer part. The lexer now accepts them in the integer part and emits
+E002 at an underscore in the fraction; `1_2.3` stays valid, while
+`1._3` (the dot is the operator) is still refused as syntax. Tests
+cover both.
+
 ### Fix: every format path shares the "never heal" gate (SOLID-069)
 
 `try_format` checked output stability but not whether the input only

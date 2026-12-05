@@ -972,9 +972,39 @@ impl Lexer {
                     let mut is_float = false;
 
                     while let Some(ch) = self.peek() {
-                        if ch.is_ascii_digit() || ch == '_' {
+                        if ch.is_ascii_digit() {
                             s.push(ch);
                             self.bump();
+                        } else if ch == '_' {
+                            if is_float {
+                                // Grammar §1.5: `float = integer "." digit
+                                // { digit }` - separators live in the
+                                // integer part only (SOLID-070).
+                                let (el, ecol) = (self.line, self.col);
+                                push_lex_error(
+                                    &mut errors,
+                                    &mut self.errors_truncated,
+                                    Diagnostic {
+                                        severity: Severity::Error,
+                                        code: "E002".into(),
+                                        message: "underscores are not allowed in the fractional part (spec/grammar.md §1.5)".into(),
+                                        path: None,
+                                        span: Some(Span {
+                                            line: el,
+                                            column: ecol,
+                                            end_line: el,
+                                            end_column: ecol + 1,
+                                        }),
+                                        repair: None,
+                                        confidence: 0.0,
+                                        file: None,
+                                    },
+                                );
+                                self.bump();
+                            } else {
+                                s.push(ch);
+                                self.bump();
+                            }
                         } else if ch == '.' && !is_float {
                             if let Some(next) = self.peek_ahead(1) {
                                 if next.is_ascii_digit() {

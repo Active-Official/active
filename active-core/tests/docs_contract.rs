@@ -125,6 +125,85 @@ fn the_interop_checker_tests_the_recorded_codec() {
     assert!(found, "the checker lockfile has no active-infinity entry");
 }
 
+/// Every file name in the repository, excluding build and VCS trees.
+fn repo_file_names() -> std::collections::HashSet<String> {
+    fn walk(dir: &Path, names: &mut std::collections::HashSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !matches!(name.as_str(), "target" | ".git" | "node_modules") {
+                    walk(&path, names);
+                }
+            } else {
+                names.insert(name);
+            }
+        }
+    }
+    let mut names = std::collections::HashSet::new();
+    walk(&repo(), &mut names);
+    names
+}
+
+/// Backticked tokens in a Markdown document.
+fn backticked(doc: &str) -> Vec<&str> {
+    doc.split('`').skip(1).step_by(2).collect()
+}
+
+#[test]
+fn the_spec_test_matrix_covers_every_chapter() {
+    let matrix = read("docs/spec-test-matrix.md");
+    let spec_dir = repo().join("spec");
+    let mut chapters: Vec<String> = std::fs::read_dir(&spec_dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", spec_dir.display()))
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".md"))
+        .collect();
+    chapters.sort();
+    assert!(!chapters.is_empty(), "spec/ holds no chapters");
+
+    let stated = matrix
+        .split("(all ")
+        .nth(1)
+        .and_then(|rest| rest.split(" files)").next())
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            panic!("docs/spec-test-matrix.md must state the chapter count as `(all N files)`")
+        });
+    assert_eq!(
+        stated,
+        chapters.len(),
+        "docs/spec-test-matrix.md says {stated} chapters but spec/ holds {}",
+        chapters.len()
+    );
+
+    for chapter in &chapters {
+        assert!(
+            matrix.contains(&format!("`{chapter}`")),
+            "docs/spec-test-matrix.md has no row for spec/{chapter}"
+        );
+    }
+
+    let names = repo_file_names();
+    for token in backticked(&matrix) {
+        let is_target = ["rs", "js", "py", "toml", "json"]
+            .iter()
+            .any(|ext| token.ends_with(&format!(".{ext}")));
+        if !is_target || token.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let base = token.rsplit('/').next().unwrap_or(token);
+        assert!(
+            names.contains(base),
+            "docs/spec-test-matrix.md names `{token}` but no file {base} exists"
+        );
+    }
+}
+
 #[test]
 fn the_release_checklist_points_at_the_record() {
     let checklist = read("docs/release-checklist.md");

@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: map every spec chapter to its tests (SOLID-113)
+
+`docs/spec-test-matrix.md` claimed that no chapter lacked an entry while
+twenty chapters (agent interchange through viz) had none. All 40
+`spec/*.md` files now have a row naming the test targets that pin them,
+every named target is verified to exist, and the header states the
+count and the one deliberate meta row. `docs_contract.rs` now fails
+when a chapter is missing a row, when the stated count drifts, or when
+a named target does not resolve.
+
 ### Docs: annotate the disjunction keyword correction (SOLID-114)
 
 Two [0.1.0] entries disagreed: one said disjunctions emit `anyOf`, a

@@ -1,9 +1,11 @@
 # Spec → test matrix (test-supremacy goal)
 
-Every `spec/*.md` chapter mapped to the test targets that pin it. A chapter
-with no entry is a gap — there are none; gaps closed by this goal are marked
-★. Oracles (`conformance.rs` declaration pin, `governance.rs` advisory pin)
-are never edited to match changes.
+Every `spec/*.md` chapter (all 40 files) is mapped below to the test targets
+that pin it. `★` marks coverage added by this goal. `readiness-1.0.md` is a
+meta record, so its row names the full gate instead of a test target. A new
+chapter lands with its row in the same change. Oracles (`conformance.rs`
+declaration pin, `governance.rs` advisory pin) are never edited to match
+changes.
 
 // markdownlint-disable MD013
 
@@ -35,6 +37,26 @@ are never edited to match changes.
 | `schema-library.md` | `schema_library.rs`, `tests/schemas_lib/` good/bad/bare/vendored |
 | `readiness-1.0.md` | meta (C-090 record); exercised via the full gate, not unit-tested |
 | diagnostics catalog (`docs/diagnostics.md`) | `diagnostics_spans.rs`, per-code tests above |
+| `agent-interchange-profile.md` | `agent_interchange.rs` (shipped examples, handshake, redaction), `interop_vectors.rs` |
+| `audit-trail.md` | `active-cli/tests/cli.rs` (`--audit-trail` success/failure/replay), `closed_tables.rs` (receipt `closed_tables`), `debug.rs` (replay) |
+| `blob.md` | `blob.rs`, `blob_identity.rs` |
+| `debug.md` | `debug.rs`, `trace_buffer.rs` |
+| `effects.md` | `active-core/src/effects.rs` unit tests, `envelope_gate.rs`, `agent_interchange.rs` |
+| `mode.md` | `mode.rs`, `agent_interchange.rs` |
+| `observability.md` | `debug.rs` (trace), `trace_buffer.rs`, `viz.rs` |
+| `partial-eval.md` | `partial.rs`, `demand_fallback.rs`, `requires_resolution.rs`, conformance 0075-0077 |
+| `playground.md` | `playground_examples.rs`, `playground/test-snippets.js` (release wasm) |
+| `propose-verify.md` | `active-cli/tests/cli.rs` (propose/generator authority and rounds), `lp62_vectors.rs` |
+| `registry.md` | `active-core/src/registry.rs` unit tests, `sign.rs` |
+| `repair.md` | `repair.rs`, `active-cli/tests/cli.rs` (repair plan/receipt) |
+| `repair-ui.md` | `repair.rs` (browser model), `active-cli/tests/cli.rs` (`--format`) |
+| `rpc-interop.md` | `interop_vectors.rs`, `interop_wire.rs` |
+| `sandbox.md` | `sandbox.rs`, `purity.rs` |
+| `schema-evolution.md` | `compat.rs`, `removed_in.rs`, `reader_floor.rs` |
+| `schema-extensions.md` | `requires_resolution.rs`, `disjunction.rs`, `closed_tables.rs` |
+| `serve.md` | `active-cli/tests/cli.rs` (serve frames, caps, torn input) |
+| `tool-result-envelope.md` | `envelope_gate.rs`, `agent_interchange.rs`, `authority.rs` |
+| `viz.md` | `viz.rs`, `redaction_paths.rs` |
 
 ## Ported-corpus coverage (this goal)
 

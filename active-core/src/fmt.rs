@@ -2163,6 +2163,20 @@ fn escape_ml_literal(s: &str) -> String {
     escape_interp_literal(s)
 }
 
+/// Escape a rendered sub-expression for embedding inside a double-quoted
+/// interpolation: the outer lexer must see the original expression text.
+fn escape_embedded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod convergence_tests {
     use super::*;
@@ -2177,18 +2191,4 @@ mod convergence_tests {
         assert_eq!(failure, Some(FormatError::DidNotConverge));
         assert!(try_format(&module, Style::Indent).is_ok());
     }
-}
-
-/// Escape a rendered sub-expression for embedding inside a double-quoted
-/// interpolation: the outer lexer must see the original expression text.
-fn escape_embedded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }

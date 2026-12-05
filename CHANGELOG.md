@@ -10,6 +10,22 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: include merge compares composites structurally; alias binds the root (SOLID-055, SOLID-056)
+
+The Oracle compared two includes' values with a literal-only helper, so
+equal arrays raised a false E046 (a scalar, array, or shape
+disagreement is the real conflict rule). It now compares arrays
+element-wise and tables key-wise; a secret or computed node stays
+unequal, so material cannot become an include-merge oracle. An
+`include ... as alias` bound the identifier to a wrapper table, so
+`alias.field` was unresolved while `alias.alias.field` existed; the
+binding now reaches the included root (the exported tree still nests
+the root under the alias key, and a local table of the same name is the
+merge target). Conformance cases 0099/0100 and Oracle tests cover one
+alias, two aliases, a local-table collision, and equal/different
+arrays, tables, and durations. The included-schema first-wins rule was
+checked against Rust and is correct.
+
 ### Fix: schema argument expressions resolve against the root (SOLID-054)
 
 The Oracle propagated the document root scope only to `check`

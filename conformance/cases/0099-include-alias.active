@@ -1,0 +1,3 @@
+include "include_alias_lib.active" as lib
+out = lib.x
+n = lib.nested.y

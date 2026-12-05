@@ -883,6 +883,90 @@ class IncludeModuleTests(unittest.TestCase):
         outcome = evaluate_file(str(root / "main.active"))
         self.assertIn(("T002", "a"), records(outcome))
 
+    def test_equal_composites_in_two_includes_do_not_conflict(self) -> None:
+        # SOLID-055: structural equality, not literal-only comparison.
+        root = self._project(
+            {
+                "a.active": "arr = [1, 2]\nt = { x = 1 }\nd = 1500ms\n",
+                "b.active": "arr = [1, 2]\nt = { x = 1 }\nd = 1500ms\n",
+                "main.active": 'include "a.active"\ninclude "b.active"\n',
+            }
+        )
+        outcome = evaluate_file(str(root / "main.active"))
+        self.assertEqual(outcome.diagnostics, [])
+        value = to_json_value(outcome.value)
+        self.assertEqual(value["arr"], [1, 2])
+        self.assertEqual(value["t"], {"x": 1})
+
+    def test_different_composites_in_two_includes_conflict(self) -> None:
+        root = self._project(
+            {
+                "a.active": "arr = [1, 2]\nd = 1500ms\n",
+                "b.active": "arr = [1, 3]\nd = 2500ms\n",
+                "main.active": 'include "a.active"\ninclude "b.active"\n',
+            }
+        )
+        outcome = evaluate_file(str(root / "main.active"))
+        codes = records(outcome)
+        self.assertIn(("E046", "arr"), codes)
+        self.assertIn(("E046", "d"), codes)
+
+    def test_aliased_include_binds_the_root_directly(self) -> None:
+        # SOLID-056: `alias.field` reaches the included field; the export
+        # still nests the root under the alias key.
+        root = self._project(
+            {
+                "lib.active": "x = 1\nnested = { y = 2 }\n",
+                "main.active": (
+                    'include "lib.active" as lib\nout = lib.x\nn = lib.nested.y\n'
+                ),
+            }
+        )
+        outcome = evaluate_file(str(root / "main.active"))
+        self.assertEqual(outcome.diagnostics, [])
+        value = to_json_value(outcome.value)
+        self.assertEqual(value["out"], 1)
+        self.assertEqual(value["n"], 2)
+        self.assertEqual(value["lib"], {"x": 1, "nested": {"y": 2}})
+
+    def test_two_aliases_for_one_include_resolve_independently(self) -> None:
+        root = self._project(
+            {
+                "lib.active": "x = 1\n",
+                "main.active": (
+                    'include "lib.active" as a\n'
+                    'include "lib.active" as b\n'
+                    "first = a.x\nsecond = b.x\n"
+                ),
+            }
+        )
+        outcome = evaluate_file(str(root / "main.active"))
+        self.assertEqual(outcome.diagnostics, [])
+        value = to_json_value(outcome.value)
+        self.assertEqual((value["first"], value["second"]), (1, 1))
+        self.assertEqual(value["a"], {"x": 1})
+        self.assertEqual(value["b"], {"x": 1})
+
+    def test_an_alias_merges_with_a_local_table(self) -> None:
+        # Rust parses `lib = { y = 9 }` as the merge target: local `y`
+        # wins, the included `x`/`nested` are added, and `lib.x` resolves.
+        root = self._project(
+            {
+                "lib.active": "x = 1\nnested = { y = 2 }\n",
+                "main.active": (
+                    'include "lib.active" as lib\n'
+                    "lib = { y = 9 }\n"
+                    "out = lib.y\nextra = lib.x\n"
+                ),
+            }
+        )
+        outcome = evaluate_file(str(root / "main.active"))
+        self.assertEqual(outcome.diagnostics, [])
+        value = to_json_value(outcome.value)
+        self.assertEqual(value["out"], 9)
+        self.assertEqual(value["extra"], 1)
+        self.assertEqual(value["lib"], {"y": 9, "x": 1, "nested": {"y": 2}})
+
     def test_included_patch_applies(self) -> None:
         root = self._project(
             {

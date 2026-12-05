@@ -170,8 +170,14 @@ def resolve_includes(
                 module.bindings.pop(meta, None)
                 included_fields.pop(meta, None)
         if stmt.alias:
+            # The alias binding reaches the included ROOT directly, so
+            # `alias.field` resolves. The wrapper table is only the value
+            # merged under the alias key for the exported tree; binding it
+            # as well double-nested the identifier (`alias.alias.field`,
+            # SOLID-056). A local value of the same name wins and is the
+            # merge target, matching Rust.
             alias = module.add(Node("table", fields={stmt.alias: root}))
-            module.bindings.setdefault(stmt.alias, alias)
+            module.bindings.setdefault(stmt.alias, root)
             if included.schema is not None:
                 for name, field in included.schema.fields.items():
                     if name in included_fields or not _field_required(field):
@@ -290,6 +296,25 @@ def _field_required(field: SchemaField) -> bool:
     return field.typ.kind != "Null" and "default" not in field.args
 
 
+def _resolve_binding_path(module: Module, name: str) -> int | None:
+    """Resolve a possibly dotted identifier through the shared bindings.
+
+    `lib.x` reads `x` from the table `lib`; the include pass must follow
+    dotted segments exactly as the parser's identifier resolver does
+    (SOLID-056), not only look up the whole name.
+    """
+    segments = name.split(".")
+    target = module.bindings.get(segments[0])
+    if target is None:
+        return None
+    for segment in segments[1:]:
+        node = module.get(target)
+        if node.kind != "table" or segment not in node.fields:
+            return None
+        target = node.fields[segment]
+    return target
+
+
 def _resolve_after_includes(module: Module) -> None:
     """Bind identifiers that an include made referenceable.
 
@@ -303,7 +328,7 @@ def _resolve_after_includes(module: Module) -> None:
     for node_id, node in enumerate(module.nodes):
         if node.kind != "ident" or node_id in module.ident_target:
             continue
-        target = module.bindings.get(node.name)
+        target = _resolve_binding_path(module, node.name)
         if target is not None:
             module.ident_target[node_id] = target
             changed.add(node.name)
@@ -390,9 +415,31 @@ def _join_path(prefix: str, key: str) -> str:
 
 
 def _literal_equal(main: Module, a: int, b: int) -> bool:
+    """Structural equality of two include operands (SOLID-055).
+
+    Equal arrays and tables must agree instead of raising a false E046;
+    a secret or any computed node is never equal, so material cannot
+    become an equality oracle through an include merge.
+    """
     na = main.get(a)
     nb = main.get(b)
-    return na.kind == "literal" and nb.kind == "literal" and na.value == nb.value
+    if na.kind != nb.kind:
+        return False
+    if na.kind == "literal":
+        va, vb = na.value, nb.value
+        return va.kind == vb.kind and va.data == vb.data and va.unit == vb.unit
+    if na.kind == "array":
+        return len(na.children) == len(nb.children) and all(
+            _literal_equal(main, left, right)
+            for left, right in zip(na.children, nb.children)
+        )
+    if na.kind == "table":
+        return na.fields.keys() == nb.fields.keys() and all(
+            _literal_equal(main, na.fields[key], nb.fields[key]) for key in na.fields
+        )
+    # A secret, reference, or computed expression is not a proven equal
+    # constant; report the conflict rather than guess.
+    return False
 
 
 def _merge_into(

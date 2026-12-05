@@ -713,3 +713,26 @@ kind = "refused"
 id = "0098-schema-arg-root-scope"
 file = "cases/0098-schema-arg-root-scope.active"
 kind = "clean"
+
+# SOLID-056: `include ... as alias` binds the included root directly, so
+# `alias.field` resolves; the exported tree still nests the root under
+# the alias key.
+[[cases]]
+id = "0099-include-alias"
+file = "cases/0099-include-alias.active"
+kind = "clean"
+
+# SOLID-055: two includes with equal arrays agree (structural equality,
+# not literal-only); a difference is E046.
+[[cases]]
+id = "0100-include-equal-arrays"
+file = "cases/0100-include-equal-arrays.active"
+kind = "clean"
+
+[[pins]]
+id = "0099-include-alias"
+reason = "include-loader callback absent from shim v1 (F-016 native only)"
+
+[[pins]]
+id = "0100-include-equal-arrays"
+reason = "include-loader callback absent from shim v1 (F-016 native only)"

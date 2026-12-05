@@ -202,9 +202,11 @@ including document metadata keys (`active_mode`, `active_capabilities`,
 recursively by UTF-8 bytes (which preserves code-point order); secrets
 are the literal `***SECRET***`; blobs are identity-only (`hash`, `size`,
 `media_type`, `tainted`) with retained payloads stripped; floats follow
-G13. The v2 `bound_content_hash` is length-prefixed over the fixed tuple
-`(payload, schema_version, profile, resolved budget, mode, capability)`
-in that order, matching `envelope::bound_content_hash`.
+G13. The v2 `bound_content_hash` is SHA-256 over the canonical
+key-sorted JSON object `{active.envelope: 2, tainted, mode,
+budget{seven limits}, schema_version?, profile?, capability?, value}`,
+matching `envelope::bound_content_hash`; length-prefixing belongs to the
+sender signature tuple (`sender_message`), not to this hash.
 
 The same hash is the config's registry address (`spec/registry.md`):
 `active publish` stores the canonical redacted payload-free bytes under

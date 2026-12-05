@@ -238,7 +238,7 @@ schema {
 
 envelope = {
   version = "2.0.0",
-  capability = "strict",
+  profile = "strict",
   tainted = false,
   payload = { ok = true, port = 8080, service = "api" },
   receipt = {
@@ -264,11 +264,15 @@ envelope = {
 
 A clean receipt carries the bound result plus the audit fields the bound
 hash covers: `mode`, the resolved `budget` (all seven limits), and
-`schema_version`/`profile` whenever the evaluated document declares them
-(each must match the document). An interchange document never selects a
-document profile (E036), so `receipt.profile` is absent here; a receiver
-that selects one records it. `diagnostics` is part of the audit record
-and is empty for a clean outcome.
+`schema_version`/`profile` when the evaluated document supplies them —
+each must match, and each is absent otherwise (a present value that
+cannot match is E042). An interchange document cannot *declare* a
+profile (a profile block is E036); a root `active_profile` key still
+selects one by name, so when it is present `receipt.profile` must equal
+it (an undeclared selector warns W002). This fixture carries neither, so
+`receipt.profile` is absent; a receiver evaluating with `--profile` must
+see a receipt that records the same selector, or E042. `diagnostics` is
+part of the audit record and is empty for a clean outcome.
 
 A secret-bearing variant is exercised by
 `active-core/tests/agent_interchange.rs` and must evaluate with

@@ -245,7 +245,21 @@ fn the_v2_example_carries_a_real_bound_hash() {
     }
     let schema_version = text(receipt.get("schema_version"));
     let profile = text(receipt.get("profile"));
-    let capability = text(envelope.get("capability"));
+    // v2 writes the budget profile as `profile`; the legacy `capability`
+    // spelling is still accepted by the engine but must not be the shape a
+    // shipped v2 example teaches.
+    let capability = text(envelope.get("profile"));
+    assert!(
+        capability.is_some() && envelope.get("capability").is_none(),
+        "{name}: a v2 example writes `profile`, not the legacy `capability` alias"
+    );
+    let Some(Value::Array(diagnostics)) = receipt.get("diagnostics") else {
+        panic!("{name}: a clean receipt carries its diagnostics array")
+    };
+    assert!(
+        diagnostics.is_empty(),
+        "{name}: a clean receipt has no diagnostics"
+    );
     let Some(Value::Bool(tainted)) = envelope.get("tainted") else {
         panic!("{name}: tainted claim")
     };

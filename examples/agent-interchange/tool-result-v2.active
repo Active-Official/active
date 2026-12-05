@@ -1,11 +1,12 @@
 # Tool-result envelope v2 (spec/tool-result-envelope.md), Data Mode.
 # `result` is the v2 bound hash: payload + schema version + profile +
 # resolved budget + mode + capability (spec/tool-result-envelope.md §1).
-# A clean receipt must repeat every bound field; the four fields shown
-# here (diagnostics, schema_version, mode, resolved budget) are the ones a
-# clean outcome carries beyond the bound hash itself. `profile` appears
-# only when the receiver evaluates under a document profile; an
-# interchange document never selects one (E036). Pinned by
+# A clean receipt carries the bound result plus the audit fields not
+# already on the envelope: diagnostics, mode, the resolved seven-limit
+# budget, and schema_version/profile when the document supplies them.
+# `profile` is absent here because the document selects none; an
+# interchange document cannot declare a profile (E036), and a selector
+# it carries must be repeated in the receipt. Pinned by
 # agent_interchange.rs.
 active_mode = "data"
 active_capabilities = ["check", "eval"]
@@ -16,7 +17,7 @@ schema {
 
 envelope = {
   version = "2.0.0",
-  capability = "strict",
+  profile = "strict",
   tainted = false,
   payload = { ok = true, port = 8080, service = "api" },
   receipt = {

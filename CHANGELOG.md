@@ -48,7 +48,11 @@ only outcome/result/mode; it now carries the full clean receipt
 explains that `profile` appears when the receiver selects a document
 profile, and is pinned as `examples/agent-interchange/tool-result-v2.active`
 by `agent_interchange.rs` (including a recomputation of the bound hash).
-The hash algorithm (SHA-256 for `result`) and the typed duration/quantity
+A review round corrected the selector story: an interchange document
+cannot *declare* a profile (E036), while a root `active_profile` selects
+one and must be repeated in the receipt; the example writes the v2
+`profile` spelling, and the test pins the clean diagnostics array. The
+hash algorithm (SHA-256 for `result`) and the typed duration/quantity
 wrappers are unchanged.
 
 ### Fix: `==`/`!=` are structural for arrays and tables (SOLID-038, SOLID-049)

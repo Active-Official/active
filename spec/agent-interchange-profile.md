@@ -62,10 +62,10 @@ envelope = {
 - `sender` — v2 optional identity `{ id, key?, signature? }`; a present
   key/signature pair is Ed25519 over the bound result hash plus the
   canonical receipt digest.
-- `result` — content hash of the redacted payload. In v1 it binds the
+- `result` — the bound content hash. In v1 it covers the redacted
   payload value tree only, so receipt comparison must compare the
   audit-trail fields (schema version, profile, budget, mode) alongside
-  it (LANG-F-009). In v2 it binds payload + schema version + profile +
+  it (LANG-F-009). In v2 it covers payload + schema version + profile +
   resolved budget + mode + capability (`envelope::bound_content_hash`);
   a clean v2 result is required and must equal `receipt.result`.
 - `diagnostics` — stable codes and paths; never values.

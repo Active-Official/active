@@ -10,6 +10,22 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: cap Oracle check diagnostics at 1,024 with W019 (SOLID-060)
+
+The Oracle emitted every failed check's T009, while Rust caps the list
+at 1,024 and appends one W019. The Oracle now matches: 1,024 T009
+records, then a single W019 at the truncating rule's span; exactly
+1,024 failures emit no notice. Oracle tests cover 1,024 and 1,025.
+
+### Fix: a v1 envelope's capability set is E042 on both gates (SOLID-062)
+
+The source gate refused a v1 envelope carrying `capabilities` with
+E042, while the post-evaluation gate used E033; the Oracle matched the
+source gate. The post-evaluation gate now splits the v1 rule: a
+capability set is E042 (the capability-shape defect the catalog assigns
+to E042 on both sides of the walk), while receipt/sender remain E033.
+Conformance 0102 and the envelope-gate tests pin both.
+
 ### Fix: a material profile selector is refused (SOLID-057)
 
 The Oracle accepted a secret-derived `active_profile` selector and used

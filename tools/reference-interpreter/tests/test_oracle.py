@@ -267,6 +267,23 @@ class EnvelopeModeTests(unittest.TestCase):
         )
         self.assertEqual(records(data), [("E036", None)])
 
+    def test_a_v1_envelope_with_capabilities_is_e042(self) -> None:
+        # SOLID-062: a capability set on a v1 envelope is the same
+        # capability-shape defect the source gate reports (E042).
+        source = (
+            'active_mode = "data"\n'
+            'envelope = { version = "1.0.0", capabilities = ["evaluate"], '
+            "tainted = false, payload = {} }\n"
+        )
+        outcome = evaluate_source(source, "v1-caps")
+        self.assertEqual(records(outcome), [("E042", "envelope.capabilities")])
+        clean = (
+            'active_mode = "data"\n'
+            'envelope = { version = "1.0.0", tainted = false, payload = {} }\n'
+        )
+        outcome = evaluate_source(clean, "v1-clean")
+        self.assertEqual(outcome.diagnostics, [])
+
     def test_envelope_refusals_are_fatal(self) -> None:
         outcome = evaluate_source(
             'active_mode = "data"\nactive_capabilities = [1]\n', "e025"
@@ -514,6 +531,22 @@ class ProfileAndCheckTests(unittest.TestCase):
         )
         outcome = evaluate_source(source, "check-final")
         self.assertEqual(records(outcome), [("T009", None)])
+
+    def test_check_diagnostics_are_capped_with_w019(self) -> None:
+        # SOLID-060: 1,024 T009 records, then one W019, matching Rust.
+        rules = "".join(f"r{i} = false\n" for i in range(1025))
+        source = f"schema {{ check {{\n{rules}}} }}\n"
+        outcome = evaluate_source(source, "check-cap")
+        codes = [diagnostic.code for diagnostic in outcome.diagnostics]
+        self.assertEqual(codes.count("T009"), 1024)
+        self.assertEqual(codes.count("W019"), 1)
+        self.assertEqual(codes[-1], "W019")
+        exact = "".join(f"r{i} = false\n" for i in range(1024))
+        source = f"schema {{ check {{\n{exact}}} }}\n"
+        outcome = evaluate_source(source, "check-exact")
+        codes = [diagnostic.code for diagnostic in outcome.diagnostics]
+        self.assertEqual(codes.count("T009"), 1024)
+        self.assertNotIn("W019", codes)
 
     def test_constraints_use_value_and_root_keys(self) -> None:
         failing = evaluate_source(

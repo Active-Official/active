@@ -743,3 +743,10 @@ reason = "include-loader callback absent from shim v1 (F-016 native only)"
 id = "0101-material-profile-selector"
 file = "cases/0101-material-profile-selector.active"
 kind = "refused"
+
+# SOLID-062: a v1 envelope cannot carry the v2 capability set. The defect
+# is a version/semantics mismatch, so both implementations use E033.
+[[cases]]
+id = "0102-v1-envelope-capabilities"
+file = "cases/0102-v1-envelope-capabilities.active"
+kind = "refused"

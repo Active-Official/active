@@ -895,14 +895,21 @@ pub fn check_evaluated(
             // authority set (L-P35). A v1 envelope carrying any of them
             // is shape-wrong, so a patch that rewrites the version
             // cannot shed the v2 rules (review M1).
-            if fields.contains_key("receipt")
-                || fields.contains_key("sender")
-                || fields.contains_key("capabilities")
-            {
+            // A capability set is a capability-shape defect, so it uses
+            // the same E042 the source gate reports for it; receipt and
+            // sender are version-shape defects (E033 at both gates).
+            if fields.contains_key("capabilities") {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.capabilities",
+                    "a v1 envelope cannot carry capabilities",
+                ));
+            }
+            if fields.contains_key("receipt") || fields.contains_key("sender") {
                 return Err(validation_error(
                     "E033",
                     "envelope",
-                    "a v1 envelope cannot carry v2 receipt/sender/capabilities fields",
+                    "a v1 envelope cannot carry v2 receipt/sender fields",
                 ));
             }
             // A v1 envelope carries no grant, so it can only confer the

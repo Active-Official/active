@@ -27,6 +27,10 @@ from .units import (
     same_dimension,
 )
 
+# Rust's root-schema check diagnostic cap (validate.rs): 1,024 T009
+# records, then one W019 notice (SOLID-060).
+MAX_CHECK_DIAGNOSTICS = 1024
+
 
 class EvalError(Exception):
     def __init__(
@@ -257,37 +261,43 @@ class Evaluator:
                 node_id = root_fields.get(key)
                 if node_id is not None:
                     self.values[node_id] = final
+        emitted = 0
+
+        def report(message: str, span: object) -> bool:
+            """Append one T009, or W019 once the 1,024 cap is reached.
+
+            Returns False when the cap stops the walk, matching Rust's
+            `MAX_CHECK_DIAGNOSTICS` (SOLID-060).
+            """
+            nonlocal emitted
+            if emitted >= MAX_CHECK_DIAGNOSTICS:
+                self.diagnostics.append(
+                    Diagnostic(
+                        "W019",
+                        "warning",
+                        "check diagnostics truncated at 1024",
+                        span=span,
+                    )
+                )
+                return False
+            self.diagnostics.append(Diagnostic("T009", "error", message, span=span))
+            emitted += 1
+            return True
+
         for name, expr in self.module.schema.checks:
+            span = self.module.check_spans.get(expr)
             try:
                 result = self.eval_node(expr)
             except EvalError:
-                self.diagnostics.append(
-                    Diagnostic(
-                        "T009",
-                        "error",
-                        f"check '{name}' could not be evaluated",
-                        span=self.module.check_spans.get(expr),
-                    )
-                )
+                if not report(f"check '{name}' could not be evaluated", span):
+                    return value
                 continue
             if result.kind != "bool":
-                self.diagnostics.append(
-                    Diagnostic(
-                        "T009",
-                        "error",
-                        f"check '{name}' must evaluate to a boolean",
-                        span=self.module.check_spans.get(expr),
-                    )
-                )
+                if not report(f"check '{name}' must evaluate to a boolean", span):
+                    return value
             elif not result.data:
-                self.diagnostics.append(
-                    Diagnostic(
-                        "T009",
-                        "error",
-                        f"check '{name}' failed",
-                        span=self.module.check_spans.get(expr),
-                    )
-                )
+                if not report(f"check '{name}' failed", span):
+                    return value
         return value
 
     def _payload_material(self, value: Value) -> bool:
@@ -449,6 +459,10 @@ class Evaluator:
         if version is not None and version.kind == "string":
             major = version.data.split(".")[0]
             if major == "1":
+                # The source gate (and the catalog's "shape defects use
+                # E042 on both sides of the walk") makes a capability set
+                # on a v1 envelope an E042 capability-shape defect
+                # (SOLID-062). Receipt/sender stay E033 at the source gate.
                 raise EvalError(
                     "E042",
                     "a v1 envelope cannot carry capabilities",

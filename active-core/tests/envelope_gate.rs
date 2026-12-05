@@ -834,7 +834,8 @@ fn a_v1_envelope_with_the_held_grant_is_accepted() {
 }
 
 // The v1 shape rule still wins when the downgraded envelope keeps the v2
-// fields: a v1 envelope carrying capabilities is E033, not a grant check.
+// fields: a v1 envelope carrying capabilities is the capability-shape
+// defect E042 (matching the source gate), not a grant check.
 #[test]
 fn a_v1_envelope_carrying_v2_fields_is_still_refused() {
     use active_core::Value;
@@ -875,7 +876,7 @@ fn a_v1_envelope_carrying_v2_fields_is_still_refused() {
         },
     )
     .expect_err("a v1 envelope cannot carry the v2 authority field");
-    assert_eq!(codes(&error), ["E033"], "{error:?}");
+    assert_eq!(codes(&error), ["E042"], "{error:?}");
 }
 
 // Downgrading and then re-upgrading must not launder the grant either:
@@ -900,7 +901,8 @@ fn a_downgrade_then_reupgrade_does_not_widen() {
 }
 
 // Stripping the receipt but leaving the capabilities on a downgraded v1
-// envelope is still checked (the shape refusal covers it).
+// envelope is still checked: the capability shape is E042, matching the
+// source gate (SOLID-062).
 #[test]
 fn a_downgrade_with_intact_capabilities_is_refused() {
     let src = "active_mode = \"data\"\n\
@@ -915,5 +917,5 @@ fn a_downgrade_with_intact_capabilities_is_refused() {
     let err = Engine::hermetic()
         .evaluate(&module)
         .expect_err("a v1 envelope cannot carry capabilities");
-    assert_eq!(codes(&err), ["E033"], "{err:?}");
+    assert_eq!(codes(&err), ["E042"], "{err:?}");
 }

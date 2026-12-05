@@ -6154,8 +6154,11 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         // L-P35 review H1: a proposal's receipt is a workspace write like
         // its output (`spec/tool-result-envelope.md` §51, the apply row).
         Commands::Propose {
-            output, receipt, ..
-        } => (output.is_some() || receipt.is_some())
+            output,
+            receipt,
+            generator,
+            ..
+        } => (output.is_some() || receipt.is_some() || generator.is_some())
             .then_some(Capability::Apply)
             .or(Some(Capability::Inspect)),
         // L-P35 review H1: `lock --store` writes the include store.
@@ -6198,8 +6201,9 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
             store,
             envelope,
             audit_trail,
+            cache,
             ..
-        } => (store.is_some() || envelope.is_some() || audit_trail.is_some())
+        } => (store.is_some() || envelope.is_some() || audit_trail.is_some() || cache.is_some())
             .then_some(Capability::Apply),
         // Tree- and document-reading surfaces.
         Commands::Graph { .. }

@@ -10445,6 +10445,7 @@ fn the_eval_cache_is_keyed_by_held_authority() {
     let doc = dir.join("main.active");
     std::fs::write(&doc, "p = env.SECRET\n").expect("write");
     let cache = dir.join("cache");
+    let _ = std::fs::remove_dir_all(&cache);
     std::fs::create_dir_all(&cache).expect("cache dir");
     let full = cached(&dir)
         .env("SECRET", "x")
@@ -10454,18 +10455,82 @@ fn the_eval_cache_is_keyed_by_held_authority() {
         .output()
         .expect("run active");
     assert!(full.status.success(), "{full:?}");
+    // Caching is a workspace write, so the narrowed run must still hold
+    // `apply`; with a smaller held set than the full run it must write
+    // its own entry rather than read the full-authority one (SOLID-048).
     let narrowed = cached(&dir)
         .env("SECRET", "x")
         .args(["eval", "--cache"])
         .arg(&cache)
-        .args(["--capability", "evaluate"])
+        .args([
+            "--capability",
+            "apply",
+            "--capability",
+            "evaluate",
+            "--capability",
+            "read-secrets",
+        ])
         .arg(&doc)
         .output()
         .expect("run active");
-    assert!(!narrowed.status.success(), "{narrowed:?}");
+    assert!(narrowed.status.success(), "{narrowed:?}");
+    let entries = std::fs::read_dir(&cache)
+        .expect("cache dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(
+        entries, 2,
+        "a different held set must not read the full-authority entry"
+    );
+}
+
+#[test]
+fn eval_cache_and_propose_generator_need_apply_authority() {
+    // SOLID-047/048: a cache write and a generator spawn are mutations,
+    // so Inspect-only (or Evaluate-only) authority must refuse before
+    // either happens.
+    let dir = pin_dir("authority-writes");
+    let doc = dir.join("main.active");
+    std::fs::write(&doc, "p = 1\n").expect("write");
+    let cache = dir.join("cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    let cached_run = active()
+        .args(["eval", "--cache"])
+        .arg(&cache)
+        .arg(&doc)
+        .args(["--capability", "evaluate"])
+        .output()
+        .expect("run active");
+    assert!(!cached_run.status.success(), "{cached_run:?}");
     assert!(
-        String::from_utf8_lossy(&narrowed.stderr).contains("E049"),
-        "{narrowed:?}"
+        String::from_utf8_lossy(&cached_run.stderr).contains("E049"),
+        "{cached_run:?}"
+    );
+    assert!(
+        !cache.exists(),
+        "no cache directory may be created without apply authority"
+    );
+
+    let generated = active()
+        .args([
+            "propose",
+            "--request",
+            "p",
+            "--generator",
+            "echo should-not-run",
+        ])
+        .args(["--capability", "evaluate", "--capability", "inspect"])
+        .output()
+        .expect("run active");
+    assert!(!generated.status.success(), "{generated:?}");
+    assert!(
+        String::from_utf8_lossy(&generated.stderr).contains("E049"),
+        "{generated:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&generated.stdout).contains("should-not-run"),
+        "the generator must not run without apply authority"
     );
 }
 

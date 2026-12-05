@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: cache writes and generator execution require `apply` (SOLID-047, SOLID-048)
+
+The command-to-authority table granted `apply` for a proposal's
+output/receipt and for eval's store/envelope/audit-trail, but not for
+`propose --generator` (which spawns a shell) or `eval --cache` (which
+writes cache entries and a key file). Both now require `apply`;
+Inspect-only or Evaluate-only authority is refused with E049 before any
+generator runs or cache directory is created. The cache-key test now
+holds `apply` and proves that a narrower held set writes its own entry.
+
 ### Fix: cap Oracle check diagnostics at 1,024 with W019 (SOLID-060)
 
 The Oracle emitted every failed check's T009, while Rust caps the list

@@ -15,4 +15,6 @@ the override only changes which profile merges. Automation should
 read values, not that key (the lockfile records the effective
 profile separately).
 Genuine conflicts (same key, incompatible types across overlays)
-report `W003` diagnostics instead of silently picking one.
+resolve as the Profile layer without a warning; the provenance record
+names the winner, so `inspect` and the layer report show which overlay
+supplied the value.

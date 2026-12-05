@@ -10,6 +10,14 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: correct the error catalog's retired and auto-applied entries (SOLID-110)
+
+`secret.env` is shown with its one-string-literal form; the retired W003
+row is gone (the profile layer resolves the conflict without a warning);
+H003 now says the repair is auto-applied at 0.90 confidence with a
+warning; H005 now says resilient mode renames the key while strict only
+suggests. The multi-region cookbook no longer claims a W003 diagnostic.
+
 ### Docs: match the README to the shipped behavior (SOLID-109)
 
 The determinism claim now lists its inputs (environment values read,

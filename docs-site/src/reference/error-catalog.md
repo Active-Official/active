@@ -145,7 +145,7 @@ Immutable means no patch path may touch it, however well-intentioned.
 |---|---|---|
 | E001 | A required token is missing (unclosed bracket, block, or brace) | Close the construct; the span points at the gap |
 | E002 | A token appears where no production accepts it | Remove or rewrite the token; dotted keys do not exist |
-| E003 | Malformed `secret.env` form | Use `secret.env("NAME")` or `secret.env("NAME", "default")` exactly |
+| E003 | Malformed `secret.env` form | Use `secret.env("NAME")` exactly (one string-literal argument) |
 | E004 | Expression nesting exceeds the parser budget | Flatten, or raise `--max-depth` deliberately |
 | E005 | A character no lexical rule accepts; never silently skipped | Remove the character; the lexer guesses nothing |
 | E006 | Indentation is spaces only | Replace tabs with spaces |
@@ -178,7 +178,6 @@ Immutable means no patch path may touch it, however well-intentioned.
 | T006 | `@constraint` predicate fails | Satisfy the predicate or revise it |
 | W001 | Unresolved identifier; value becomes `null` | Spell a real sibling/`let` name, or quote the word |
 | W002 | Unknown profile name; no profile merges | Spell a defined profile |
-| W003 | Profile value wins over a different-typed base | Align the types or accept the documented win |
 | W004 | Patch target missing; succeeds idempotently | Create the target or accept the no-op |
 | W005 | Resilient mode filled a schema default | Informational: the fill is validated like written values |
 | W006 | TOML export skips null keys | Informational per key; restructure if nulls must travel |
@@ -190,9 +189,9 @@ Immutable means no patch path may touch it, however well-intentioned.
 | W012 | JSON Schema construct skipped or tightened on import | Read the path; the mapping table is in converters §4 |
 | H001 | Syntactic repair applied as Info | Informational; strict still exits non-zero on warnings |
 | H002 | Syntactic repair applied as Info | Informational; see H001 |
-| H003 | Repair proposed at 0.90 confidence | Accept explicitly or rewrite; strict only suggests |
+| H003 | Repair auto-applied at 0.90 confidence with a warning | Review the repaired text or rewrite it; the repair is applied, not merely suggested |
 | H004 | Repair context for an E001 error | Fix the underlying syntax first |
-| H005 | Key-typo suggestion, never an auto-rename | Fix the key spelling yourself |
+| H005 | Key-typo repair: an automatic rename under resilient mode, a suggestion under strict | Resilient mode renames the key (warning); strict only suggests the spelling |
 | H007 | Coercion noted under resilient mode | Pass `--resilient` to apply, or fix the type |
 | X001 | Node count past `max-nodes` | Shrink the document or raise the budget deliberately |
 | X002 | Wall-clock past `max-wall-ms` (excluded from determinism) | Raise the budget or split the evaluation; no-op on wasm32 (see budgets §6) |

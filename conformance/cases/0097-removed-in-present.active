@@ -1,0 +1,7 @@
+schema {
+  version = "1.2.0"
+  old = String(removed_in = "1.1.0")
+  current = String
+}
+old = "still on the wire"
+current = "ok"

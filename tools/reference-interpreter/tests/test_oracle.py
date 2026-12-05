@@ -780,13 +780,57 @@ class SchemaMetadataTests(unittest.TestCase):
         outcome = evaluate_source(source, "floor", Engine(reader_version="1.4.0"))
         self.assertEqual(records(outcome), [("T007", None)])
 
-    def test_removed_in_requires_a_version_string(self) -> None:
-        valid = 'schema {\na = Int(removed_in = "1.0.0")\n}\na = 1\n'
-        outcome = evaluate_source(valid, "removed", Engine(reader_version="1.4.0"))
-        self.assertEqual(records(outcome), [("T008", "a.a")])
+    def test_removed_in_uses_the_document_version_and_presence(self) -> None:
+        # SOLID-053: the DOCUMENT schema version governs, and actual
+        # presence is what triggers T008; the reader version never does.
+        expired = (
+            'schema {\nversion = "2.0.0"\na = Int(removed_in = "1.0.0")\n}\na = 1\n'
+        )
+        self.assertEqual(
+            records(
+                evaluate_source(expired, "removed", Engine(reader_version="1.4.0"))
+            ),
+            [("T008", "a")],
+        )
+        future = (
+            'schema {\nversion = "1.0.0"\na = Int(removed_in = "2.0.0")\n}\na = 1\n'
+        )
+        self.assertEqual(records(evaluate_source(future, "removed-future")), [])
+        absent = (
+            'schema {\nversion = "2.0.0"\n'
+            'a = Int(default = 1, deprecated = true, removed_in = "1.0.0")\n'
+            "b = Int\n}\nb = 1\n"
+        )
+        self.assertEqual(
+            records(evaluate_source(absent, "removed-absent", Engine(resilient=False))),
+            [],
+        )
+        no_version = 'schema {\na = Int(removed_in = "1.0.0")\n}\na = 1\n'
+        self.assertEqual(records(evaluate_source(no_version, "removed-no-version")), [])
+        self.assertEqual(
+            records(
+                evaluate_source(
+                    no_version, "removed-reader-only", Engine(reader_version="9.0.0")
+                )
+            ),
+            [],
+        )
         malformed = 'schema {\na = Int(removed_in = "1.x")\n}\na = 1\n'
-        outcome = evaluate_source(malformed, "removed-bad")
-        self.assertEqual(records(outcome), [("E020", None)])
+        self.assertEqual(
+            records(evaluate_source(malformed, "removed-bad")), [("E020", None)]
+        )
+
+    def test_removed_in_checks_nested_and_array_fields(self) -> None:
+        source = (
+            'schema {\nversion = "2.0.0"\n'
+            't = Table { a = Int(removed_in = "1.0.0") }\n'
+            'arr = Array<Table { a = Int(removed_in = "1.0.0") }>\n}\n'
+            "t = { a = 1 }\narr = [{ a = 2 }]\n"
+        )
+        self.assertEqual(
+            records(evaluate_source(source, "removed-nested")),
+            [("T008", "t.a"), ("T008", "arr[0].a")],
+        )
 
 
 class IncludeModuleTests(unittest.TestCase):

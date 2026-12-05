@@ -1238,9 +1238,10 @@ impl<'a> Validator<'a> {
                                 .as_deref()
                                 .is_some_and(|v| crate::eval::version_at_least(v, removed));
                             if expired {
-                                segments.push(PathSeg::Key(name.clone()));
+                                // `segments` already ends with this field
+                                // (pushed at the top of the loop), so the
+                                // diagnostic path is the field path itself.
                                 let path = render_path(segments);
-                                segments.pop();
                                 let span = self.module.node_spans.get(field_id).cloned();
                                 self.push(
                                     "T008",

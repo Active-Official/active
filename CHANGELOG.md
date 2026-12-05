@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: `removed_in` uses the document version and actual presence (SOLID-053)
+
+The Oracle's T008 used the reader version and refused every schema
+field with an expired `removed_in` whether or not it was on the wire;
+Rust rendered the field path twice (`old.old`). Both now follow
+`spec/schema-evolution.md` §1: the DOCUMENT schema version governs,
+only a present field is refused, and the diagnostic names the field
+path. Conformance case 0097 and Rust/Oracle edge tests cover a future
+removal, an absent field, a document with no version, nested and array
+paths, and a patch-inserted field. The Oracle's schema parser also
+accepts the `<`/`>` brackets of `Array<T>` (its lexer classifies them
+as comparison operators), which the nested vector needs.
+
 ### Fix: material operands never compare (SOLID-049 review)
 
 Structural equality made a composite comparison over a plaintext copy of

@@ -9,7 +9,7 @@ gap-blocked rather than silently accepted.
 from __future__ import annotations
 
 from .diag import Diagnostic, Span, error
-from .eval import Evaluator
+from .eval import Evaluator, _version_at_least
 from .model import SchemaField, SchemaTable, Value
 
 try:
@@ -79,6 +79,23 @@ class Validator:
         for name, field in schema.fields.items():
             child_path = _join(path, name)
             if name in fields:
+                # LANG-F-008: a present field whose `removed_in` is at or
+                # below the DOCUMENT schema version is T008. Presence is
+                # the post-transform tree's, and the reader version never
+                # governs this rule (spec/schema-evolution.md §1).
+                version = getattr(self.ev.module, "schema_version", None)
+                if (
+                    field.removed_in
+                    and version is not None
+                    and _version_at_least(version, field.removed_in)
+                ):
+                    self._fail(
+                        "T008",
+                        child_path,
+                        f"field '{child_path}' was removed in schema "
+                        f"{field.removed_in} and is still present",
+                        field.span,
+                    )
                 fields[name] = self._field(fields[name], field, child_path)
             else:
                 if "default" in field.args:

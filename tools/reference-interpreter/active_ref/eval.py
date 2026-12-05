@@ -242,18 +242,9 @@ class Evaluator:
         floor = getattr(self.module, "schema_min_reader", None)
         if floor and not _version_at_least(reader, floor):
             raise EvalError("T007", f"document requires reader {floor}")
-        if self.module.schema is not None:
-            for name, field in self.module.schema.fields.items():
-                if field.removed_in and _version_at_least(reader, field.removed_in):
-                    self.diagnostics.append(
-                        Diagnostic(
-                            "T008",
-                            "error",
-                            f"field '{name}' was removed in {field.removed_in}",
-                            path=f"{name}.{name}",
-                            span=field.span,
-                        )
-                    )
+        # `removed_in` is checked against the DOCUMENT schema version and
+        # actual presence during validation (spec/schema-evolution.md §1);
+        # the reader version governs only the reader floor above.
 
     def _checks(self, value: Value) -> Value:
         if self.module.schema is None:

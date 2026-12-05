@@ -86,6 +86,16 @@ class Cursor:
             raise self.fail("E001", f"expected `{value}`", self.peek())
         return self.next()
 
+    def expect_angle(self, value: str) -> T.Token:
+        """`<`/`>` are comparison operators to the lexer, not punctuation.
+
+        The schema grammar reuses them as brackets (`Array<T>`), so the
+        type parser accepts either token kind.
+        """
+        if self.at_punct(value) or self.at_op(value):
+            return self.next()
+        raise self.fail("E001", f"expected `{value}`", self.peek())
+
     def expect(self, kind: str, value: object = None, code: str = "E001") -> T.Token:
         if not self.at(kind, value):
             raise self.fail(code, f"expected {kind}", self.peek())
@@ -784,9 +794,9 @@ class Parser:
         name = self.cur.next().value
         field = SchemaField(SchemaType(name), span=tok.span)
         if name == "Array":
-            self.cur.expect_punct("<")
+            self.cur.expect_angle("<")
             inner = self._schema_type()
-            self.cur.expect_punct(">")
+            self.cur.expect_angle(">")
             field.typ = SchemaType("Array", element=inner.typ)
             return field
         if name in ("Table", "OneOf", "Enum"):

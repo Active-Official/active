@@ -696,3 +696,13 @@ kind = "clean"
 id = "0096-composite-equality"
 file = "cases/0096-composite-equality.active"
 kind = "clean"
+
+# SOLID-053: a present field whose `removed_in` is at or below the
+# DOCUMENT schema's version is T008 on the evaluation path, not only in
+# `active compatibility`. The Oracle and Rust must agree: the document
+# version governs (never the reader version), and actual presence is
+# what triggers the refusal.
+[[cases]]
+id = "0097-removed-in-present"
+file = "cases/0097-removed-in-present.active"
+kind = "refused"

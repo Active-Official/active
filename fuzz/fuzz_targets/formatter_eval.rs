@@ -21,6 +21,12 @@ fuzz_target!(|data: &[u8]| {
     let Ok(module) = parse(&src, "fuzz-fmt-eval") else {
         return;
     };
+    // The writing contract refuses healed input (spec/formatter.md §2,
+    // SOLID-069); the display form is not required to preserve meaning
+    // for a document the formatter would never write.
+    if !module.healing.is_empty() {
+        return;
+    }
     let formatted = fmt::format(&module, Style::Indent);
     let Ok(reparsed) = parse(&formatted, "fuzz-fmt-eval") else {
         panic!("formatted output must re-parse:\n{formatted}");

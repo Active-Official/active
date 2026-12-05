@@ -20,6 +20,11 @@ fn check(src: &str) -> Result<(), String> {
     let Ok(module) = parse(src, "search") else {
         return Ok(());
     };
+    if !module.healing.is_empty() {
+        // The writing contract refuses healed input; the display form is
+        // not meaning-preserving for a document it would never write.
+        return Ok(());
+    }
     for style in [Style::Brace, Style::Indent] {
         let once = fmt::format(&module, style);
         let Ok(reparsed) = parse(&once, "search") else {

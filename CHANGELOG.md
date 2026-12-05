@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: the formatter evaluation target skips healed input (fuzz)
+
+The official fuzz smoke found an input the parser heals (H001
+unterminated string, W011 duplicate `let`); the display formatter
+canonicalised it into text that evaluated, while the original failed.
+Writing surfaces refuse healed input by design (SOLID-069), so the
+`formatter_eval` target and the deterministic search now skip a module
+with healing diagnostics instead of comparing the display form. The
+artifact is in `fuzz/corpus/formatter/`.
+
 ### Docs: correct the L010 scope and content-addressing modes (SOLID-107)
 
 `spec/linter.md` and `docs/lint-rules.md` said L010 fires for evolution

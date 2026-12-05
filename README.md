@@ -52,7 +52,7 @@ Evaluate it and you get exactly what you wrote:
 
 ## What it accomplishes
 
-One file, one meaning, every time. Active evaluates deterministically: the same file always produces the same result, on every machine, in every pipeline. No locale quirks, no version dependent parsing, no works on my machine. The evaluator walks a dependency graph in topological order, so references resolve correctly no matter what order you wrote them in, and cycles are reported as errors instead of hanging your deploy.
+One file, one meaning, every time. Active evaluates deterministically: the same file with the same inputs - the environment values it reads, the selected profile, the evaluator build, and the budgets - produces the same value bytes and the same `content_hash`, on every machine, in every pipeline. A different environment or build is a different input and can change the result (`spec/reproducibility.md`). No locale quirks, no version dependent parsing, no works on my machine. The evaluator walks a dependency graph in topological order, so references resolve correctly no matter what order you wrote them in, and cycles are reported as errors instead of hanging your deploy.
 
 ## Two modes, one language: Config and Data
 
@@ -69,7 +69,7 @@ timeout = 5s + 512MiB
 ```
 
 ```
-[T001] type error: unsupported binary op Add on DurationMs(5000) and 536870912
+[T001] type error: dimension mismatch: Add combines time (duration) and scalar (number)
 ```
 
 Five seconds plus 512 megabytes is not a thing, so Active refuses to pretend it is. Every error carries a code (`T001`) and a file, line, and column span. Humans read the message. Agents match the code. Both find the problem in seconds.
@@ -211,7 +211,7 @@ flowchart LR
 | `42%` | ratio, 100% = 1.0, never clamped | no implicit base |
 | `2.4GHz`, `500Mbps` | frequency, data rate | case sensitive SI |
 | `220V`, `13A`, `90W` | electrical, cross dimension refused | refused |
-| `101kPa`, `14.7psi` | pressure | converts, then checks |
+| `101Pa`, `14.7psi` | pressure | converts, then checks |
 | `25Cel`, `300K` | temperature, kelvin canonical | affine rules hold |
 | `tokens`, `FLOPS`, `tok/s` | AI age quantities | first class citizens |
 

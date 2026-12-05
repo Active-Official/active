@@ -10,6 +10,14 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: match the README to the shipped behavior (SOLID-109)
+
+The determinism claim now lists its inputs (environment values read,
+selected profile, evaluator build, budgets); the T001 example shows the
+actual dimension-mismatch message instead of values; and the pressure
+example uses `101Pa` (the admitted suffix) instead of `101kPa`. The
+`tokens`/`FLOPS` row was already correct and stays.
+
 ### Docs: qualify the p99 and universal parse-clock claims (SOLID-108)
 
 The performance note asserted "p99 < 50 ms" from a criterion run that

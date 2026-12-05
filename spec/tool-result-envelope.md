@@ -224,25 +224,51 @@ The mapping loses no taint, hash, budget, receipt, or sender metadata.
 ## 4. Example
 
 `examples/agent-interchange/tool-result.active` is a conforming v1
-envelope. A v2 envelope adds the required receipt, the bound result, and
-an optional sender identity:
+envelope. `examples/agent-interchange/tool-result-v2.active` is a
+conforming v2 envelope; the block below is that file. A v2 envelope adds
+the required receipt, the bound result, and an optional sender identity:
 
 ```active
 active_mode = "data"
+active_capabilities = ["check", "eval"]
+
+schema {
+  version = "1.0.0"
+}
+
 envelope = {
   version = "2.0.0",
-  capability = "agent",
+  capability = "strict",
   tainted = false,
-  payload = { ok = true, port = 8080 },
+  payload = { ok = true, port = 8080, service = "api" },
   receipt = {
     outcome = "clean",
-    result = "sha256:<bound hash>",
-    mode = "data"
+    diagnostics = [],
+    result = "sha256:db0538bec507a7e1fa49d4b79bf9103a548ac6db1a35b3b21fd4a2581099981f",
+    schema_version = "1.0.0",
+    mode = "data",
+    budget = {
+      nodes = 100000,
+      depth = 256,
+      array_len = 100000,
+      keys = 100000,
+      wall_ms = 100,
+      value_size = 10000000,
+      total_size = 100000000
+    }
   },
   sender = { id = "agent://build-17" },
-  result = "sha256:<bound hash>"
+  result = "sha256:db0538bec507a7e1fa49d4b79bf9103a548ac6db1a35b3b21fd4a2581099981f"
 }
 ```
+
+A clean receipt carries the bound result plus the audit fields the bound
+hash covers: `mode`, the resolved `budget` (all seven limits), and
+`schema_version`/`profile` whenever the evaluated document declares them
+(each must match the document). An interchange document never selects a
+document profile (E036), so `receipt.profile` is absent here; a receiver
+that selects one records it. `diagnostics` is part of the audit record
+and is empty for a clean outcome.
 
 A secret-bearing variant is exercised by
 `active-core/tests/agent_interchange.rs` and must evaluate with

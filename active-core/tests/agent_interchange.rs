@@ -200,3 +200,92 @@ fn every_shipped_envelope_carries_a_real_payload_hash() {
         );
     }
 }
+
+#[test]
+fn the_v2_example_carries_a_real_bound_hash() {
+    // LANG-F-009: a v2 `result` binds payload + schema version + profile +
+    // resolved budget + mode + capability, not the payload alone. The
+    // shipped example must carry that computed hash in both places so an
+    // implementer cannot copy a placeholder.
+    use active_core::envelope::bound_content_hash;
+    use active_core::{Budget, Engine, Value};
+    let name = "tool-result-v2.active";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("examples")
+        .join("agent-interchange")
+        .join(name);
+    let src = std::fs::read_to_string(&path).expect("read example");
+    assert!(
+        src.contains("v2 bound hash"),
+        "{name}: the header states which hash `result` carries"
+    );
+    let module = parse_with(&src, name, parse_opts()).expect("parse example");
+    let (value, diags) = Engine::hermetic()
+        .evaluate(&module)
+        .expect("example evaluates");
+    assert!(diags.is_empty(), "{name}: {diags:?}");
+    let Value::Table(map) = value else {
+        panic!("{name}: root is a table")
+    };
+    let Some(Value::Table(envelope)) = map.get("envelope") else {
+        panic!("{name}: envelope table")
+    };
+    let Some(payload) = envelope.get("payload") else {
+        panic!("{name}: payload")
+    };
+    let Some(Value::Table(receipt)) = envelope.get("receipt") else {
+        panic!("{name}: receipt table")
+    };
+    fn text(value: Option<&Value>) -> Option<&str> {
+        match value {
+            Some(Value::String(text)) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+    let schema_version = text(receipt.get("schema_version"));
+    let profile = text(receipt.get("profile"));
+    let capability = text(envelope.get("capability"));
+    let Some(Value::Bool(tainted)) = envelope.get("tainted") else {
+        panic!("{name}: tainted claim")
+    };
+    let Some(Value::Table(limits)) = receipt.get("budget") else {
+        panic!("{name}: receipt budget")
+    };
+    let limit = |key: &str| match limits.get(key) {
+        Some(Value::Int(value)) if *value > 0 => *value as u64,
+        other => panic!("{name}: budget.{key} must be a positive Int, got {other:?}"),
+    };
+    let budget = Budget {
+        max_nodes: limit("nodes"),
+        max_depth: limit("depth"),
+        max_array_len: limit("array_len"),
+        max_keys: limit("keys"),
+        max_wall_ms: limit("wall_ms"),
+        max_value_size: limit("value_size"),
+        max_total_value_size: limit("total_size"),
+    };
+    let expected = bound_content_hash(
+        payload,
+        schema_version,
+        profile,
+        &budget,
+        module.mode,
+        capability,
+        *tainted,
+    );
+    let Some(Value::String(claimed)) = envelope.get("result") else {
+        panic!("{name}: result string")
+    };
+    let Some(Value::String(receipt_claimed)) = receipt.get("result") else {
+        panic!("{name}: receipt.result string")
+    };
+    assert_eq!(
+        claimed, &expected,
+        "{name}: envelope.result must equal the bound hash {expected}; update the fixture"
+    );
+    assert_eq!(
+        receipt_claimed, &expected,
+        "{name}: receipt.result must equal the bound hash {expected}; update the fixture"
+    );
+}

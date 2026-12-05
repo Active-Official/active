@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: one v1/v2 result-binding and receipt story (SOLID-040)
+
+`spec/rpc-interop.md` stated the v1 payload-only `result` rule as if it
+were universal. It now scopes the rule to v1 and states the v2 binding
+(payload + schema version + profile + resolved budget + mode +
+capability, `envelope::bound_content_hash`), matching the interchange
+profile. The v2 example receipt in `spec/tool-result-envelope.md` showed
+only outcome/result/mode; it now carries the full clean receipt
+(diagnostics, schema version, mode, all seven resolved budget limits),
+explains that `profile` appears when the receiver selects a document
+profile, and is pinned as `examples/agent-interchange/tool-result-v2.active`
+by `agent_interchange.rs` (including a recomputation of the bound hash).
+The hash algorithm (SHA-256 for `result`) and the typed duration/quantity
+wrappers are unchanged.
+
 ### Fix: `==`/`!=` are structural for arrays and tables (SOLID-038, SOLID-049)
 
 `value_eq` had no `Array`/`Table` arms, so every composite compared false

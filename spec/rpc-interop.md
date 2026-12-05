@@ -58,7 +58,7 @@ Consequences, stated so they are not rediscovered:
 | `tainted` (structural-taint claim) | (none) | Verified by the receiver against the evaluated payload (`E035`). Transport must not set, clear, or infer it. |
 | `payload` | ARP1 payload body | The payload is opaque bytes to ARP1. Active semantics (units, secrets, blobs) live inside it. |
 | `budget` (observed usage/headroom report) | ARP1 lane budgets | Different objects: the document `budget` is a REPORT of what evaluation used; ARP1 lane budgets are transport-side ceilings. A receiver's ceilings come from its own profile, never from either field (LANG-F-005). |
-| `result` (payload content hash) | ARP1/observability correlation ids | Different identities: `result` identifies the payload value tree (and only that, LANG-F-009); correlation ids identify the request in transport traces. A receipt needs both. |
+| `result` (v1: payload content hash; v2: bound content hash) | ARP1/observability correlation ids | Different identities: in v1 `result` identifies the payload value tree only (LANG-F-009); in v2 it binds payload + schema version + profile + resolved budget + mode + capability (`envelope::bound_content_hash`), and a clean v2 result must equal `receipt.result`. Correlation ids identify the request in transport traces. A receipt needs both. |
 | `diagnostics` | ARP1 error channel | Language diagnostics (`E…`/`T…`/`W…`/`X…` codes) stay inside the DocumentEnvelope; ARP1 errors describe transport failures. A bridge must not map a document diagnostic to an ARP1 error code, because codes are stable API. |
 
 ## 3b. Three capability layers, three names (LANG-F-012)

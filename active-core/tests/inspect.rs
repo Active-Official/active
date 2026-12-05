@@ -106,6 +106,42 @@ fn inspect_covers_array_elements() {
 }
 
 #[test]
+fn path_inspection_reports_a_table_entry_as_required() {
+    let src = r#"schema = {
+  server = Table { host = String },
+  items = Array<Table { name = String }>,
+}
+server = { host = "x" }
+items = [{ name = "a" }]
+"#;
+    let module = parse(src, "table-required").expect("parse");
+    let (value, _) = Engine::new().evaluate(&module).expect("evaluate");
+    for path in ["server", "items[0]"] {
+        let inspected = active_core::convert::inspect_path(&module, &value, path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(inspected["schema"]["type"], "Table", "{path}: {inspected}");
+        assert_eq!(
+            inspected["schema"]["required"], true,
+            "a table entry has no default, so it is required: {path}: {inspected}"
+        );
+    }
+
+    // The schema view and the path view agree on the table entries.
+    let schema = schema_inspect(&module).expect("schema inspect");
+    for path in ["server", "items[]"] {
+        let field = by_path(&schema, path);
+        assert_eq!(field["required"], true, "{path}: {schema}");
+    }
+
+    // A defaulted scalar stays optional, so the flag is not globally true.
+    let optional = "schema = { host = String(default = \"x\") }\nhost = \"y\"\n";
+    let module = parse(optional, "optional").expect("parse");
+    let (value, _) = Engine::new().evaluate(&module).expect("evaluate");
+    let host = active_core::convert::inspect_path(&module, &value, "host").expect("host");
+    assert_eq!(host["schema"]["required"], false, "{host}");
+}
+
+#[test]
 fn inspect_entries_share_one_shape() {
     let doc = fields();
     let keys = [

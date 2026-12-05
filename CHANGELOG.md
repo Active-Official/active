@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: path inspection reports a table entry as required (SOLID-123)
+
+`schema_inspect` already reported a table entry as required, but
+`inspect_path`'s schema contract hardcoded `required: false`. A table
+entry has no default and no `Null` alternative, and the validator's
+missing-key path requires it. Both inspection surfaces now agree; the
+test covers a top-level table, an array element table, the schema view,
+and a defaulted scalar that stays optional. Reverting the flag fails
+the path assertions.
+
 ### Fix: the repair browser evaluates with the plan's strict engine (SOLID-122)
 
 A resilient library caller's plan is strict (the loop needs raw

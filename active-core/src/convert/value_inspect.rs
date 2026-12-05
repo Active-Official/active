@@ -533,7 +533,11 @@ fn schema_for_path(module: &Module, profile: &SecretProfile, path: &str) -> Opti
         Some(Node::SchemaField { field }) => Some(schema_field_json(module, profile, field)),
         Some(Node::SchemaTable { closed, .. }) => Some(json!({
             "type": if *closed { "Table(closed)" } else { "Table" },
-            "required": false,
+            // A table entry carries no default and no Null alternative
+            // (the parser returns the table node directly), so the
+            // validator's missing-key path requires it. The schema view
+            // (`schema_inspect`) reports the same thing.
+            "required": true,
             "constraints": [],
         })),
         _ => None,

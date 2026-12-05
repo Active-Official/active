@@ -15,8 +15,10 @@ active import -f yaml migration/kit-a-before.yaml
 The import succeeds, and that is the point: the YAML parses fine while
 meaning three wrong things. YAML 1.1 reads `country_enabled: NO` as boolean
 `false` (verified against PyYAML); `timeout: 30` carries no unit; and
-`db_password` travels in cleartext through every log and export. The Active
-import keeps `NO` a string and warns W001 instead of folding it.
+`db_password` travels in cleartext through every log and export. The import
+preserves that boolean, so write `false` (or `"NO"` when you mean the text)
+deliberately. In Active source itself, a bare unresolved identifier
+evaluates to `null` with a W001 warning, never a string.
 
 ## Step 2: evaluate the after file
 
@@ -26,7 +28,8 @@ active eval migration/kit-a-after.active
 ```
 
 `check` exits 0. `eval` prints the value tree with `timeout` normalized to
-`{"ms": 30000}` and `db_password` rendered as `***SECRET***`. Host, port,
+the duration wrapper `{"$active.duration": {"ms": 30000}}` and
+`db_password` rendered as `***SECRET***`. Host, port,
 and pool fall back through `env.HOST ?:`, `env.PORT ?:`, `env.POOL ?:`, so
 the file evaluates identically with an empty environment (twelve-factor
 defaults, not accidents).
@@ -48,7 +51,7 @@ Each diagnostic names the exact line and column. Fix the value, re-run
 
 | Before (silent) | After (explicit) |
 |---|---|
-| `NO` reads as `false` (YAML 1.1) | `NO` warns W001; write `false` or `"NO"` |
+| `NO` reads as `false` (YAML 1.1) | choose `false` or `"NO"` explicitly; a bare Active identifier is `null` + W001 |
 | `timeout: 30` unitless | `timeout = 30s` with `Duration` schema |
 | Password in cleartext | `secret(...)` with `***SECRET***` exports |
 | Missing env means crash or empty | `env.VAR ?: default` with schema minimums |

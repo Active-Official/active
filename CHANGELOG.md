@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: correct the Kit A identifier and duration claims (SOLID-112)
+
+The migration guide said a bare unresolved identifier stays a string
+with W001; it evaluates to `null` with W001. The guide now says so, and
+explains that YAML 1.1 reads `NO` as boolean `false`, which the import
+preserves (write `false` or `"NO"` deliberately). The duration example
+now uses the `$active.duration` wrapper instead of the retired bare
+`{"ms": ...}` shape.
+
 ### Fix: the Kit C example is a closed schema with enum tools (SOLID-111)
 
 `kit-c-after.active` promised a closed schema and an enum tool

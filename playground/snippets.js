@@ -7,6 +7,9 @@
  * link (`#blake3:<64 hex>`) resolves from the bounded local cache and is
  * re-verified on every read. Nothing here fetches from a network: the
  * content-addressed registry (L-P31) is a later, separate design.
+ *
+ * `verify`, `cachePut`, and `cacheGet` are async: the hash function is the
+ * Worker request (SOLID-028), so callers await them.
  */
 ((root, factory) => {
 	if (typeof module === "object" && module.exports) module.exports = factory();
@@ -177,10 +180,10 @@
 		return diff === 0;
 	}
 
-	function verify(source, hashHex, hashSource) {
+	async function verify(source, hashHex, hashSource) {
 		if (!isHash(hashHex) || typeof hashSource !== "function") return false;
 		try {
-			return sameHex(hashSource(source), hashHex);
+			return sameHex(await hashSource(source), hashHex);
 		} catch (e) {
 			return false;
 		}
@@ -190,11 +193,11 @@
 		return CACHE_PREFIX + hashHex;
 	}
 
-	function cachePut(storage, hashHex, source, hashSource, at) {
+	async function cachePut(storage, hashHex, source, hashSource, at) {
 		if (!storage || !isHash(hashHex) || typeof source !== "string")
 			return false;
 		if (utf8(source).length > MAX_SOURCE_BYTES) return false;
-		if (!verify(source, hashHex, hashSource)) return false;
+		if (!(await verify(source, hashHex, hashSource))) return false;
 		var stamp = String(at === undefined ? Date.now() : at);
 		var stampKey = cacheKey(hashHex) + ".at";
 		if (!storageSet(storage, cacheKey(hashHex), source)) return false;
@@ -209,7 +212,7 @@
 		return true;
 	}
 
-	function cacheGet(storage, hashHex, hashSource) {
+	async function cacheGet(storage, hashHex, hashSource) {
 		if (!storage || !isHash(hashHex)) return null;
 		var source = storageGet(storage, cacheKey(hashHex));
 		if (source === null) return null;
@@ -219,7 +222,7 @@
 			storageRemove(storage, cacheKey(hashHex) + ".at");
 			return null;
 		}
-		if (!verify(source, hashHex, hashSource)) {
+		if (!(await verify(source, hashHex, hashSource))) {
 			// A tampered or corrupt entry is refused and removed; it must
 			// never be shown or evaluated.
 			storageRemove(storage, cacheKey(hashHex));

@@ -147,6 +147,47 @@ const { load } = require("./active.js");
 		load("/nonexistent/active_wasm.wasm"),
 		/ACTIVE_WASM_PATH/,
 	);
+
+	// SOLID-029: the shim must load where only `self` exists (a Worker),
+	// where only `window` exists (a page), and in CommonJS. A page that
+	// has both targets must export through `window`.
+	const fs = require("fs");
+	const vm = require("vm");
+	const nodePath = require("path");
+	const shimSource = fs.readFileSync(
+		nodePath.join(__dirname, "..", "..", "active-wasm", "js", "active-shim.js"),
+		"utf8",
+	);
+	const workerSandbox = { self: {} };
+	vm.createContext(workerSandbox);
+	vm.runInContext(shimSource, workerSandbox);
+	assert.strictEqual(
+		typeof workerSandbox.self.ActiveShim.load,
+		"function",
+		"Worker self export",
+	);
+	const pageSandbox = { window: {} };
+	vm.createContext(pageSandbox);
+	vm.runInContext(shimSource, pageSandbox);
+	assert.strictEqual(
+		typeof pageSandbox.window.ActiveShim.load,
+		"function",
+		"page window export",
+	);
+	const bothSandbox = { window: {}, self: {} };
+	vm.createContext(bothSandbox);
+	vm.runInContext(shimSource, bothSandbox);
+	assert.strictEqual(
+		typeof bothSandbox.window.ActiveShim.load,
+		"function",
+		"page target wins",
+	);
+	assert.strictEqual(
+		bothSandbox.self.ActiveShim,
+		undefined,
+		"worker target unused on a page",
+	);
+	assert.strictEqual(typeof load, "function", "CommonJS export");
 	console.log("js-ok");
 })().catch((e) => {
 	console.error("js-FAIL:", e.message);

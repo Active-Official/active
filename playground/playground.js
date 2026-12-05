@@ -27,6 +27,16 @@
 	var LINK_LIMIT = 12000;
 	var refused = false;
 
+	// SOLID-028: evaluation and hashing run in a Worker, never on the UI
+	// thread. One request map keyed by id; a newer Evaluate supersedes an
+	// older render (the Worker still finishes the older call).
+	var evalButton = document.getElementById("eval");
+	var worker = null;
+	var pending = new Map();
+	var nextRequest = 1;
+	var evalSeq = 0;
+	var EVAL_TIMEOUT_MS = 15000;
+
 	// A sandboxed or privacy-blocked iframe can throw on the getter itself;
 	// the cache is optional, so a null store simply means "no cache".
 	function localStore() {
@@ -322,42 +332,130 @@
 		diagBox.textContent = res.diagnostics;
 	}
 
-	function engineHash(text) {
-		if (!window.ActiveAPI || typeof window.ActiveAPI.hash !== "function") {
-			throw new Error("this engine predates L-P47 (no hash export)");
+	function rejectPending(error) {
+		for (const [, entry] of pending) {
+			clearTimeout(entry.timer);
+			entry.reject(error);
 		}
-		return window.ActiveAPI.hash(text);
+		pending.clear();
 	}
 
-	function evaluate() {
+	function ensureWorker() {
+		if (worker) return worker;
+		try {
+			worker = new Worker("worker.js");
+		} catch (e) {
+			worker = null;
+			throw new Error("the evaluation Worker could not start: " + e.message);
+		}
+		worker.onmessage = (event) => {
+			var msg = event.data || {};
+			var entry = pending.get(msg.id);
+			if (!entry) return;
+			pending.delete(msg.id);
+			clearTimeout(entry.timer);
+			if (msg.ok) entry.resolve(msg.result);
+			else entry.reject(new Error(msg.error || "evaluation failed"));
+		};
+		worker.onerror = (event) => {
+			// A Worker that cannot load (or dies outside a message) must
+			// surface a clear error, never hang the page.
+			var error = new Error(
+				event.message || "the evaluation Worker failed to load",
+			);
+			rejectPending(error);
+			try {
+				worker.terminate();
+			} catch (e) {}
+			worker = null;
+		};
+		return worker;
+	}
+
+	function requestWorker(kind, text) {
+		return new Promise((resolve, reject) => {
+			var w;
+			try {
+				w = ensureWorker();
+			} catch (e) {
+				reject(e);
+				return;
+			}
+			var id = nextRequest++;
+			var timer = setTimeout(() => {
+				pending.delete(id);
+				reject(
+					new Error(
+						"evaluation timed out after " +
+							EVAL_TIMEOUT_MS / 1000 +
+							" s; the Worker was restarted",
+					),
+				);
+				// A synchronous native evaluation cannot be interrupted;
+				// terminate the Worker and let the next run start fresh.
+				rejectPending(new Error("evaluation was cancelled by a timeout"));
+				if (worker) {
+					try {
+						worker.terminate();
+					} catch (e) {}
+					worker = null;
+				}
+			}, EVAL_TIMEOUT_MS);
+			pending.set(id, { resolve, reject, timer });
+			w.postMessage({ id: id, kind: kind, text: text });
+		});
+	}
+
+	function hashSource(text) {
+		return requestWorker("hash", text);
+	}
+
+	function evaluateInWorker(text) {
+		return requestWorker("evaluate", text);
+	}
+
+	function setBusy(busy) {
+		if (evalButton) evalButton.disabled = busy;
+		if (busy) setStatus("evaluating...", "");
+	}
+
+	async function evaluate() {
 		if (!window.ActiveAPI) {
 			diagBox.textContent = "Engine not loaded.";
 			return;
 		}
 		refused = false;
+		var seq = ++evalSeq;
+		setBusy(true);
 		try {
 			var text = source.value;
 			var hashHex = null;
 			try {
-				hashHex = engineHash(text);
+				hashHex = await hashSource(text);
 			} catch (e) {
 				hashHex = null;
 			}
 			var results = resultCacheFor(window.ActiveAPI);
 			if (hashHex && results && results.has(hashHex)) {
-				renderResult(results.get(hashHex));
+				if (seq === evalSeq) renderResult(results.get(hashHex));
 				return;
 			}
-			var res = window.ActiveAPI.evaluate(text);
+			var res = await evaluateInWorker(text);
 			if (hashHex && results) results.put(hashHex, res);
-			renderResult(res);
-			// Keep the legacy auto-share, but never replace a hash-addressed
-			// link with a legacy one: the hash is the point of that link.
-			if (res.ok && !location.hash.startsWith("#blake3:")) {
-				shareSource(text);
+			// Only the newest run may render: two quick clicks must show
+			// the second document's result, never the first's late reply.
+			if (seq === evalSeq) {
+				renderResult(res);
+				// Keep the legacy auto-share, but never replace a
+				// hash-addressed link with a legacy one.
+				if (res.ok && !location.hash.startsWith("#blake3:")) {
+					shareSource(text);
+				}
 			}
 		} catch (e) {
-			setStatus("Host error: " + e.message, "err");
+			if (seq === evalSeq) setStatus(e.message, "err");
+		} finally {
+			if (seq === evalSeq) setBusy(false);
 		}
 	}
 
@@ -368,7 +466,7 @@
 		diagBox.textContent = message;
 	}
 
-	function applyHashAddressed() {
+	async function applyHashAddressed() {
 		if (!snippets || !window.ActiveAPI) return;
 		var parsed = snippets.parse(location.hash);
 		if (!parsed) {
@@ -383,18 +481,27 @@
 				);
 				return;
 			}
-			if (!snippets.verify(text, parsed.hash, engineHash)) {
+			var hashHex = null;
+			try {
+				hashHex = await hashSource(text);
+			} catch (e) {
+				hashHex = null;
+			}
+			var verified = () => hashHex;
+			if (!(await snippets.verify(text, parsed.hash, verified))) {
 				refuse(
 					"Hash link refused: the snippet does not match its address. Nothing was executed.",
 				);
 				return;
 			}
-			snippets.cachePut(localStore(), parsed.hash, text, engineHash);
+			await snippets.cachePut(localStore(), parsed.hash, text, verified);
 			source.value = text;
 			evaluate();
 			return;
 		}
-		var cached = snippets.cacheGet(localStore(), parsed.hash, engineHash);
+		// `cacheGet` re-hashes the stored text through the Worker, so a
+		// tampered entry is refused here too.
+		var cached = await snippets.cacheGet(localStore(), parsed.hash, hashSource);
 		if (cached === null) {
 			refuse(
 				"This snippet is not available in this browser. Ask the sender for a self-contained #blake3 link.",
@@ -405,7 +512,7 @@
 		evaluate();
 	}
 
-	function shareByHash() {
+	async function shareByHash() {
 		if (!snippets) {
 			diagBox.textContent = "snippets.js is not loaded.";
 			return;
@@ -429,11 +536,17 @@
 					"Snippet is over 8 KiB of UTF-8; use Download instead of a hash link.";
 				return;
 			}
-			var hashHex = engineHash(text);
+			var hashHex = await hashSource(text);
+			var fixedHash = () => hashHex;
 			// A self-contained link carries its own content, so a refused
 			// cache write (private mode, quota) must not block sharing.
 			// It only means the hash-only form will not reopen here.
-			var cached = snippets.cachePut(localStore(), hashHex, text, engineHash);
+			var cached = await snippets.cachePut(
+				localStore(),
+				hashHex,
+				text,
+				fixedHash,
+			);
 			var link = snippets.buildSelfContained(text, hashHex);
 			if (!link) {
 				diagBox.textContent = "Could not build a hash link.";

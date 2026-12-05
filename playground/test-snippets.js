@@ -124,7 +124,7 @@ async function main() {
 	ok(parsed.hash === digest, "parse hash");
 	const decoded = snippets.decodeSource(parsed.payload);
 	ok(decoded === source, "payload round-trips exactly");
-	ok(snippets.verify(decoded, parsed.hash, hash), "matching bytes verify");
+	ok(await snippets.verify(decoded, parsed.hash, hash), "matching bytes verify");
 
 	// An empty source has no self-contained form: the payload would be
 	// empty and `parse` refuses it as malformed, so never build one.
@@ -157,7 +157,7 @@ async function main() {
 
 	// 3. A mismatch is a refusal, never a pass.
 	ok(
-		!snippets.verify(decoded + "x", parsed.hash, hash),
+		!(await snippets.verify(decoded + "x", parsed.hash, hash)),
 		"wrong bytes do not verify",
 	);
 	const other = hash("port = 9090\n");
@@ -165,11 +165,11 @@ async function main() {
 	const forgedParsed = snippets.parse(forged);
 	ok(
 		forgedParsed &&
-			!snippets.verify(
+			!(await snippets.verify(
 				snippets.decodeSource(forgedParsed.payload),
 				forgedParsed.hash,
 				hash,
-			),
+			)),
 		"a forged hash refuses",
 	);
 
@@ -219,16 +219,16 @@ async function main() {
 	// 6. Cache: verified hit, tampered entry refused and removed.
 	const storage = fakeStorage();
 	ok(
-		snippets.cachePut(storage, digest, source, hash, 1),
+		await snippets.cachePut(storage, digest, source, hash, 1),
 		"cache put verifies and stores",
 	);
 	ok(
-		snippets.cacheGet(storage, digest, hash) === source,
+		(await snippets.cacheGet(storage, digest, hash)) === source,
 		"cache hit returns the source",
 	);
 	storage.setItem(snippets.cacheKey(digest), source + "// tampered\n");
 	ok(
-		snippets.cacheGet(storage, digest, hash) === null,
+		(await snippets.cacheGet(storage, digest, hash)) === null,
 		"tampered cache entry refuses",
 	);
 	ok(
@@ -247,7 +247,7 @@ async function main() {
 		realSet(key, value);
 	};
 	ok(
-		!snippets.cachePut(failing, digest, source, hash, 1),
+		!(await snippets.cachePut(failing, digest, source, hash, 1)),
 		"a failed timestamp write refuses the put",
 	);
 	ok(
@@ -260,7 +260,7 @@ async function main() {
 	for (let i = 0; i < snippets.CACHE_LIMIT + 8; i += 1) {
 		const text = "v = " + i + "\n";
 		ok(
-			snippets.cachePut(bounded, hash(text), text, hash, 100 + i),
+			await snippets.cachePut(bounded, hash(text), text, hash, 100 + i),
 			"cache insert " + i,
 		);
 	}
@@ -270,12 +270,12 @@ async function main() {
 	);
 	const first = "v = 0\n";
 	ok(
-		snippets.cacheGet(bounded, hash(first), hash) === null,
+		(await snippets.cacheGet(bounded, hash(first), hash)) === null,
 		"the oldest entry was evicted",
 	);
 	const last = "v = " + (snippets.CACHE_LIMIT + 7) + "\n";
 	ok(
-		snippets.cacheGet(bounded, hash(last), hash) === last,
+		(await snippets.cacheGet(bounded, hash(last), hash)) === last,
 		"the newest entry survives",
 	);
 	snippets.cacheClear(bounded);
@@ -287,7 +287,7 @@ async function main() {
 	junk.setItem("active.snippet.junk", "x".repeat(4096));
 	ok(snippets.cacheCount(junk) === 0, "a non-hash cache key is ignored");
 	ok(
-		snippets.cachePut(junk, digest, source, hash, 1),
+		await snippets.cachePut(junk, digest, source, hash, 1),
 		"a real entry still caches beside junk",
 	);
 	ok(snippets.cacheCount(junk) === 1, "only the real entry counts");
@@ -437,11 +437,11 @@ async function main() {
 		},
 	};
 	ok(
-		!snippets.cachePut(throwing, digest, source, hash, 1),
+		!(await snippets.cachePut(throwing, digest, source, hash, 1)),
 		"throwing storage put is false",
 	);
 	ok(
-		snippets.cacheGet(throwing, digest, hash) === null,
+		(await snippets.cacheGet(throwing, digest, hash)) === null,
 		"throwing storage get is a miss",
 	);
 	ok(snippets.cacheCount(throwing) === 0, "throwing storage counts nothing");
@@ -454,7 +454,7 @@ async function main() {
 	const planted = fakeStorage();
 	planted.setItem(snippets.cacheKey(oversizeHash), oversize);
 	ok(
-		snippets.cacheGet(planted, oversizeHash, hash) === null,
+		(await snippets.cacheGet(planted, oversizeHash, hash)) === null,
 		"oversize cache entry refuses",
 	);
 	ok(

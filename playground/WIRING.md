@@ -3,6 +3,18 @@
 `playground.js` talks ONLY to `window.ActiveAPI`. The active-wasm JS/TS shim
 must provide exactly this shape; no evaluation logic may live in page JS.
 
+## Evaluation runs in a Worker (SOLID-028/029)
+
+The page never calls `evaluate` or `hash` on the UI thread. `worker.js`
+loads the shim (which exports onto `self` in a Worker) and its own engine
+instance, then answers `{id, kind, text}` messages. `playground.js` keeps
+one pending-request map, disables the Evaluate button while a run is in
+flight, ignores late replies from a superseded run, and terminates the
+Worker on a 15 s timeout with a clear message; the next run starts a fresh
+Worker. `window.ActiveAPI` on the page is the engine-ready signal and the
+result-cache namespace; evaluation and hashing always go through the
+Worker.
+
 ```ts
 window.ActiveAPI = {
   // Evaluate Active source. Never throws for language errors: they come

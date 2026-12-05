@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: playground evaluates in a Worker with a timeout (SOLID-028, SOLID-029)
+
+The shim exported only through CommonJS or `window`, so it could not load
+in a Worker; it now also exports onto `self` (Worker first-class, page
+`window` wins when both exist). The playground moved evaluation and hashing
+into `worker.js`: requests carry ids, the Evaluate button is disabled while
+a run is in flight, only the latest run renders, a 15 s timeout terminates
+the Worker with a clear message, and a Worker load failure surfaces instead
+of hanging. Hash-addressed share links verify through the Worker too.
+Browser-verified with Playwright: fast/failing/two-quick evaluations, UI
+timer firing during a 1 s heavy run, Worker-load failure, share-link
+reopen, and tampered-link refusal.
+
 ### Audit: Elixir NIF routes handles through an owner-thread broker (SOLID-027)
 
 The Elixir NIF created a shareable resource and called `active_check` /

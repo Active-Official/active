@@ -1,8 +1,10 @@
-/* active-wasm JS shim (W-002): implements window.ActiveAPI over the raw
+/* active-wasm JS shim (W-002): implements the ActiveAPI over the raw
  * module exports (alloc/write/eval/read/free). Zero dependencies, no
  * bundler, no generated glue: the .wasm has no imports, so plain
- * WebAssembly.instantiate suffices in browsers, Node, Deno, and Bun.
- * TypeScript declarations live beside this file (active-shim.d.ts).
+ * WebAssembly.instantiate suffices in browsers, Workers, Node, Deno, and
+ * Bun. Exports through CommonJS, `window` (page), or `self` (Worker), in
+ * that order (SOLID-029). TypeScript declarations live beside this file
+ * (active-shim.d.ts).
  *
  * Wall-clock note (G-003): in-module wall budgets degrade to disabled on
  * wasm32 (Budget.wall_supported() is false). Hosts needing hard timeouts
@@ -276,10 +278,19 @@
 			abiVersion: 1,
 		});
 		if (typeof window !== "undefined") window.ActiveAPI = api;
+		else if (typeof self !== "undefined") self.ActiveAPI = api;
 		return api;
 	}
 
 	if (typeof module !== "undefined" && module.exports)
 		module.exports = { load };
-	else window.ActiveShim = { load };
+	else if (typeof window !== "undefined")
+		// A classic page: `self` is the same global here, but `window` is
+		// the documented target and some hosts freeze `self` first.
+		window.ActiveShim = { load };
+	else if (typeof self !== "undefined")
+		// A classic or module Worker (SOLID-029): neither `window` nor
+		// `module` exists; `self` is the worker global.
+		self.ActiveShim = { load };
+	else globalThis.ActiveShim = { load };
 })();

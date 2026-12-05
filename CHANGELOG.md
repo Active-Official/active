@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: ship the license files with the active crate (SOLID-126)
+
+`active/README.md` linked `LICENSE-APACHE` and `LICENSE-MIT` relative
+to the crate directory, but the files existed only at the repository
+root, so the links broke inside `active/` and in a packaged crate. The
+crate now ships byte-identical copies (verified by
+`cargo package -p active --list`), and `docs_contract.rs` pins the
+links and the copy equality.
+
 ### Fix: emit W015 once per statement (SOLID-125)
 
 The grammar specifies one W015 per statement at the first trailing

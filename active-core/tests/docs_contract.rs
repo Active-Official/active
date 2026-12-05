@@ -281,6 +281,26 @@ fn the_threat_model_states_the_document_trust_split() {
 }
 
 #[test]
+fn the_active_crate_ships_reachable_license_links() {
+    // The `active` crate README links the two license files relatively.
+    // Root copies alone leave the link broken inside the crate directory
+    // and in the packaged crate; the crate ships its own copies, and this
+    // test keeps them byte-identical to the repository copies.
+    let readme = read("active/README.md");
+    for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
+        assert!(
+            readme.contains(&format!("]({name})")),
+            "active/README.md must link {name} relatively"
+        );
+        assert_eq!(
+            read(&format!("active/{name}")),
+            read(name),
+            "active/{name} must match the repository's {name}"
+        );
+    }
+}
+
+#[test]
 fn the_release_checklist_points_at_the_record() {
     let checklist = read("docs/release-checklist.md");
     assert!(

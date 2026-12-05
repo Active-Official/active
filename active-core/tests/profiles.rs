@@ -10,6 +10,16 @@
 use active_core::{parse_file, Engine, ParseOptions};
 use std::path::{Path, PathBuf};
 
+/// Fixture parses are not wall-budget tests; a loaded macOS runner could
+/// exceed the 100 ms default (CI flake, SOLID batch 2026-12-05). The
+/// structural budget keeps the assertion about content, not speed.
+fn parse_opts() -> ParseOptions {
+    ParseOptions {
+        max_wall_ms: 60_000,
+        ..Default::default()
+    }
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -22,7 +32,7 @@ fn eval_with(
     name: &str,
     profile_override: Option<String>,
 ) -> (serde_json::Value, Vec<active_core::Diagnostic>) {
-    let module = parse_file(&fixture(name), ParseOptions::default())
+    let module = parse_file(&fixture(name), parse_opts())
         .unwrap_or_else(|diags| panic!("{name}: parse failed: {diags:?}"));
     let mut engine = Engine::new();
     engine.profile_override = profile_override;
@@ -75,7 +85,7 @@ fn profiles_reference_base_keys_and_lets() {
 #[test]
 fn unknown_profile_warns_w002_without_merge() {
     let module =
-        parse_file(&fixture("main_unknown.active"), ParseOptions::default()).expect("must parse");
+        parse_file(&fixture("main_unknown.active"), parse_opts()).expect("must parse");
     let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
     assert!(diags.iter().any(|d| d.code == "W002"), "{diags:?}");
     let json = active_core::convert::value_to_pretty_json(&value);
@@ -86,7 +96,7 @@ fn unknown_profile_warns_w002_without_merge() {
 #[test]
 fn type_mismatch_override_wins_without_a_warning() {
     let module =
-        parse_file(&fixture("main_mismatch.active"), ParseOptions::default()).expect("must parse");
+        parse_file(&fixture("main_mismatch.active"), parse_opts()).expect("must parse");
     let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
     assert!(
         diags.iter().all(|d| d.code != "W003"),
@@ -102,7 +112,7 @@ fn broken_inactive_profile_still_fails() {
     // Strictness: an unselected profile's errors fail the run.
     let module = parse_file(
         &fixture("main_broken_inactive.active"),
-        ParseOptions::default(),
+        parse_opts(),
     )
     .expect("must parse");
     assert!(
@@ -113,7 +123,7 @@ fn broken_inactive_profile_still_fails() {
 
 #[test]
 fn duplicate_profile_is_e018() {
-    let codes: Vec<String> = parse_file(&fixture("main_duplicate.active"), ParseOptions::default())
+    let codes: Vec<String> = parse_file(&fixture("main_duplicate.active"), parse_opts())
         .expect_err("duplicate profile must fail")
         .iter()
         .map(|d| d.code.clone())
@@ -123,7 +133,7 @@ fn duplicate_profile_is_e018() {
 
 #[test]
 fn nested_profile_is_e018() {
-    let codes: Vec<String> = parse_file(&fixture("main_nested.active"), ParseOptions::default())
+    let codes: Vec<String> = parse_file(&fixture("main_nested.active"), parse_opts())
         .expect_err("nested profile must fail")
         .iter()
         .map(|d| d.code.clone())
@@ -144,7 +154,7 @@ fn override_with_no_profiles_warns_about_override() {
     // profile (the override takes precedence over the absent key).
     let module = parse_file(
         &fixture("main_unknown_noprofiles.active"),
-        ParseOptions::default(),
+        parse_opts(),
     )
     .expect("must parse");
     let mut engine = Engine::new();
@@ -186,7 +196,7 @@ fn profile_key_shadowing_base_key_resolves_to_base() {
 fn unknown_selector_warns_even_without_profiles() {
     let module = parse_file(
         &fixture("main_unknown_noprofiles.active"),
-        ParseOptions::default(),
+        parse_opts(),
     )
     .expect("must parse");
     let (_, diags) = Engine::new().evaluate(&module).expect("must evaluate");
@@ -215,7 +225,7 @@ fn no_profile_override_takes_precedence_over_invalid_root_selector() {
 fn null_to_value_override_wins_without_a_warning() {
     let module = parse_file(
         &fixture("main_null_override.active"),
-        ParseOptions::default(),
+        parse_opts(),
     )
     .expect("must parse");
     let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
@@ -352,7 +362,7 @@ fn formatter_escapes_profile_names_that_look_like_interpolation() {
 #[test]
 fn profile_blocks_round_trip_through_fmt() {
     for style in [active_core::Style::Brace, active_core::Style::Indent] {
-        let module = parse_file(&fixture("main_select.active"), ParseOptions::default())
+        let module = parse_file(&fixture("main_select.active"), parse_opts())
             .expect("must parse");
         let out = active_core::fmt::format(&module, style);
         assert!(out.contains("profile"), "profile blocks survive fmt: {out}");

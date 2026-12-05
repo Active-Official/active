@@ -483,6 +483,24 @@ class ProfileAndCheckTests(unittest.TestCase):
         self.assertEqual(records(outcome), [("T001", None)])
         self.assertIsNone(outcome.value)
 
+    def test_a_material_profile_selector_is_refused(self) -> None:
+        # SOLID-057: a secret selector must not choose a configuration.
+        source = 'a = secret("p")\nprofile "p" { x = 1 }\nactive_profile = a\n'
+        outcome = evaluate_source(source, "material-selector")
+        self.assertEqual(records(outcome), [("E027", None)])
+        self.assertIsNone(outcome.value)
+
+    def test_a_plain_copy_selector_is_allowed_and_redacted(self) -> None:
+        # Rust's refusal is node/path-based: a plain string equal to a
+        # secret is not material at this path. The export still redacts
+        # the selector text.
+        source = 'k = secret("p")\nprofile "p" { x = 1 }\nactive_profile = "p"\n'
+        outcome = evaluate_source(source, "copy-selector")
+        self.assertEqual(outcome.diagnostics, [])
+        value = to_json_value(outcome.value, seeds=outcome.seeds)
+        self.assertEqual(value["x"], 1)
+        self.assertEqual(value["active_profile"], "***SECRET***")
+
     def test_checks_see_the_patched_final_tree(self) -> None:
         source = (
             "schema {\n"

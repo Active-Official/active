@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: a material profile selector is refused (SOLID-057)
+
+The Oracle accepted a secret-derived `active_profile` selector and used
+it to choose a configuration, while Rust refuses with E027. The
+profile application and the bound-hash selector now refuse a selector
+that is a Secret or lies in a secret locator's reach, at the selector
+value node (the same span and message Rust uses). A plain string equal
+to a secret is not material at this path in Rust: it stays selectable
+and is redacted on export, and the Oracle now matches. Conformance case
+0101 and Oracle tests cover both forms.
+
 ### Fix: include merge compares composites structurally; alias binds the root (SOLID-055, SOLID-056)
 
 The Oracle compared two includes' values with a literal-only helper, so

@@ -736,3 +736,10 @@ reason = "include-loader callback absent from shim v1 (F-016 native only)"
 [[pins]]
 id = "0100-include-equal-arrays"
 reason = "include-loader callback absent from shim v1 (F-016 native only)"
+
+# SOLID-057: a material (secret-derived) `active_profile` selector must
+# not choose a configuration; both Rust and the Oracle refuse with E027.
+[[cases]]
+id = "0101-material-profile-selector"
+file = "cases/0101-material-profile-selector.active"
+kind = "refused"

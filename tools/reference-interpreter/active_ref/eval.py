@@ -407,6 +407,14 @@ class Evaluator:
             )
             if selector is not None:
                 selected = self.values.get(selector)
+                if selected is not None and self._selector_is_material(
+                    selected, selector
+                ):
+                    raise EvalError(
+                        "E027",
+                        "active_profile selector is material; refusing to choose a profile",
+                        self.module.get(selector).span,
+                    )
                 if selected is not None and selected.kind == "string":
                     profile = selected.data
         if profile is not None:
@@ -1703,6 +1711,19 @@ class Evaluator:
         raise EvalError("T001", f"cannot interpolate {type_name(value)}")
 
     # -- profiles and patches ---------------------------------------------
+    def _selector_is_material(self, value: Value, node_id: int | None = None) -> bool:
+        """A profile selector is material by node or by value.
+
+        Matches Rust's `node_is_secret`/`path_is_secret` refusal
+        (SOLID-057): a secret or a value in a secret locator's reach must
+        not choose a profile. A plain string that merely equals a secret
+        is not material at this path in Rust (the export redacts it by
+        text, but selection is allowed), so no text check here.
+        """
+        if value.kind == "secret" or value.material:
+            return True
+        return node_id is not None and node_id in self._material_nodes()
+
     def _apply_profile(self, root: Value) -> Value:
         if root.kind != "table":
             return root
@@ -1711,6 +1732,26 @@ class Evaluator:
             selection = self.engine.profile_override
         elif "active_profile" in root.data:
             chosen = root.data["active_profile"]
+            root_node = self.module.get(self.module.root)
+            selector_id = (
+                root_node.fields.get("active_profile")
+                if root_node.kind == "table"
+                else None
+            )
+            if self._selector_is_material(chosen, selector_id):
+                # SOLID-057: a material selector would reveal information
+                # about a secret through the chosen configuration; Rust
+                # refuses it with E027 at the selector value node.
+                selector_span = (
+                    self.module.get(selector_id).span
+                    if selector_id is not None
+                    else chosen.span
+                )
+                raise EvalError(
+                    "E027",
+                    "active_profile selector is material; refusing to choose a profile",
+                    selector_span,
+                )
             if chosen.kind == "string":
                 selection = chosen.data
             else:

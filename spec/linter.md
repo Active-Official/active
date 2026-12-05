@@ -26,6 +26,7 @@ is a separate check tool that exits 1 when any enabled rule fires.
 | `canonical-order` (L014) | `depends_on` out of position | A `depends_on` declaration appears after an ordinary key in its scope (canonical position is after `schema`, before keys) | Warning |
 | `mixed-syntax` (L015) | Mixed block styles | The root document declares at least one brace-style and one indentation-style table (both are legal; mixing them is a readability hazard) | Warning |
 | `include-hygiene` (L016) | Unsafe or redundant include | An include path is absolute, escapes with `..`, does not end in `.active`, or repeats an earlier target (alias included) | Warning |
+| `interchange-self-contained` (L017) | Non-self-contained interchange document | A Data Mode document carrying an `envelope` reads `env.*`, includes a file, or declares a profile; those resolve against the receiver, so the sender must pin the values | Warning |
 
 An implementation note for L011/L015: `requires` targets are schema
 paths, so the diagnostic can name the field path; the literal target

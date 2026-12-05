@@ -50,7 +50,8 @@ fn rule_ids_are_stable_and_complete() {
             "ambiguous-repair",
             "canonical-order",
             "mixed-syntax",
-            "include-hygiene"
+            "include-hygiene",
+            "interchange-self-contained"
         ]
     );
     // The code table stays in the same order as the rule list, so a
@@ -386,6 +387,37 @@ fn depends_on_blocks_round_trip_through_the_formatter() {
         let module = parse(&out, "lint").expect("reparse");
         assert!(module.depends_on.values().any(|d| d.paths == ["db"]));
     }
+}
+
+#[test]
+fn l017_is_disableable_and_severity_configurable() {
+    // SOLID-102: L017 ran by default but was absent from the registries,
+    // so configuration could not name it.
+    let src = "active_mode = \"data\"\nenvelope = { version = \"1.0.0\", tainted = false, payload = {} }\nx = env.Y\n";
+    let module = parse_ok(src);
+    let default = lint_with(&module, &LintOptions::default());
+    assert!(default.iter().any(|d| d.code == "L017"), "{default:?}");
+    let disabled = LintOptions::with_disabled(&["interchange-self-contained".to_string()])
+        .expect("L017 is a known rule");
+    assert!(
+        lint_with(&module, &disabled)
+            .iter()
+            .all(|d| d.code != "L017"),
+        "a disabled L017 must not fire"
+    );
+    let mut severity = LintOptions::default();
+    severity.severity.insert(
+        "interchange-self-contained".to_string(),
+        Some(active_core::Severity::Warning),
+    );
+    let findings = lint_with(&module, &severity);
+    assert!(
+        findings
+            .iter()
+            .any(|d| d.code == "L017" && d.severity == active_core::Severity::Warning),
+        "{findings:?}"
+    );
+    assert!(LintOptions::with_disabled(&["nope".to_string()]).is_err());
 }
 
 #[test]

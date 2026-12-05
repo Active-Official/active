@@ -25,6 +25,7 @@ disableable and emits a stable `L0xx` code at Warning severity
 | L014 | `canonical-order` | Style | `depends_on` appears after ordinary keys in its scope (canonical position: after `schema`, before keys) | None |
 | L015 | `mixed-syntax` | Style | One document declares both brace-style and indentation-style tables | None |
 | L016 | `include-hygiene` | Style | An include is absolute, escapes its directory with `..`, does not end in `.active`, or repeats a target | None |
+| L017 | `interchange-self-contained` | Safety | A Data Mode document carrying an `envelope` reads `env.*`, includes a file, or declares a profile; those resolve against the receiver, so the sender must pin the values | None |
 
 ## Examples
 

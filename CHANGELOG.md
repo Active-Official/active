@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: L017 is a configurable lint rule (SOLID-102)
+
+L017 (`interchange-self-contained`) ran by default but was missing from
+`ALL_RULES` and `RULE_CODES`, so the config machinery could not name it:
+`disable` and `[severity]` refused the rule. It is now registered after
+L016 (the numeric order), documented in `docs/lint-rules.md` and
+`spec/linter.md`, and tested for the default, disabled, warning-severity,
+and unknown-name cases.
+
 ### Fix: the formatter refuses host-built values beyond a depth guard (SOLID-101)
 
 `render_expr` recursed without a depth limit, so a host-built arena (not

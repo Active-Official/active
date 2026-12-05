@@ -48,6 +48,7 @@ pub const ALL_RULES: &[&str] = &[
     RULE_CANONICAL_ORDER,
     RULE_MIXED_SYNTAX,
     RULE_INCLUDE_HYGIENE,
+    RULE_INTERCHANGE_SELF_CONTAINED,
 ];
 
 /// Stable diagnostic code ↔ rule ID, in rule order. Reports carry
@@ -70,6 +71,7 @@ pub const RULE_CODES: &[(&str, &str)] = &[
     (RULE_CANONICAL_ORDER, "L014"),
     (RULE_MIXED_SYNTAX, "L015"),
     (RULE_INCLUDE_HYGIENE, "L016"),
+    (RULE_INTERCHANGE_SELF_CONTAINED, "L017"),
 ];
 
 /// Rule ID for a stable `L0xx` diagnostic code.

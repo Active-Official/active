@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: audit-trail fatal-attempt rule and replay inputs corrected (SOLID-033, SOLID-120)
+
+`spec/audit-trail.md` said both that every evaluation attempt is audited
+(parse/budget included) and that fatal engine errors carry no audit trail.
+The code audits them (`write_failed_parse_audit` for parse failures,
+`write_audit_trail` with `failure_class = "budget"`/`"other"` on the eval
+error path), so the exempting sentence is replaced with the actual rule:
+a fatal attempt writes the audit with its code(s), failure class,
+`result = null`, and no payload. The replay recipe now lists every
+determinism input — source, budget, profile, mode, parse flags,
+environment, evaluator build, and engine configuration — and states that a
+different environment or build is not guaranteed to reproduce the hash.
+
 ### Docs: partial-eval and interchange agree on indexed demand paths (SOLID-032)
 
 `spec/partial-eval.md` §1 said `--path` used the dotted/index path language

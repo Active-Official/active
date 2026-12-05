@@ -92,9 +92,13 @@ audit = {
   "failed"` and `result = null`. `null` is a valid Active value, so the
   audit stays re-validatable; consumers must treat `null` as "no value
   was produced" and never as an empty document hash.
-- **Fatal engine errors** (parse failures, budget trips, and any error
-  that produces neither a value nor validation diagnostics) carry no
-  audit trail.
+- **Fatal attempts are audited too.** A parse failure, a budget trip, and
+  any engine error that produces neither a value nor validation
+  diagnostics still write the audit when `--audit-trail` was requested:
+  the record carries the failing code(s), the matching `failure_class`
+  (`parse`, `budget`, or `other`), `result = null`, and no payload. This
+  is the same "every attempt" rule as §1; there is no fatal-error
+  exemption.
 
 **Commit receipts are a separate artifact (L-P41).** An audit trail
 records an evaluation. A document commit (`active apply` of a plan, or
@@ -110,8 +114,10 @@ substitutes for an evaluation audit.
 ## 3. Agent use
 
 Agents archive one audit file per consequential evaluation for
-replay and review: same source + budget + profile + mode + parse flags
-⇒ same content hash. The fingerprint memo (PE.003) and the audit record
-agree by construction (same redaction, same canonical form).
+replay and review: same source + budget + profile + mode + parse flags +
+environment + evaluator build + engine configuration ⇒ same content hash.
+A replay with a different environment or evaluator build is not
+guaranteed to reproduce the hash. The fingerprint memo (PE.003) and the
+audit record agree by construction (same redaction, same canonical form).
 
 **End of audit-trail.md — AUD.001 complete.**

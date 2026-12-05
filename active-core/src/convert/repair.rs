@@ -527,6 +527,13 @@ pub fn browser_model_with(
     file_ctx: Option<&std::path::Path>,
     allow_parent_escapes: bool,
 ) -> serde_json::Value {
+    // The plan forces strict planning (the loop needs raw diagnostics).
+    // The browser describes that same evaluation, so it must use the
+    // strict clone too: a resilient caller would otherwise read
+    // resilient warnings for a plan that was made in strict mode.
+    let mut strict = engine.clone();
+    strict.resilient = false;
+    let engine = &strict;
     let outcome = repair_with_engine_and_options(
         source,
         goal,

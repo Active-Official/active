@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: the repair browser evaluates with the plan's strict engine (SOLID-122)
+
+A resilient library caller's plan is strict (the loop needs raw
+diagnostics), but the browser evaluated the original document with the
+caller's resilient engine, so it showed W005 fills where the plan
+repaired T004. `browser_model_with` now clones the caller's engine once,
+forces strict, and uses that clone for both the plan and the browser
+diagnostics. The test covers strict and resilient callers and asserts
+the strict code set; reverting the clone brings W005 back and fails it.
+
 ### Fix: resolve the budget before the cost model sizes nodes (SOLID-121)
 
 A direct library caller passing an all-zero `Budget` hit the

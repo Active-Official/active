@@ -217,6 +217,44 @@ fn browser_model_pairs_diagnostics_and_plan() {
 }
 
 #[test]
+fn the_browser_describes_the_plan_strict_evaluation() {
+    // A resilient caller's plan is still strict (the loop needs raw
+    // diagnostics), so the browser must not show the resilient view: a
+    // missing defaulted key is T004, the diagnostic the plan repairs,
+    // not the W005 fill resilient evaluation reports. There is no
+    // resilient-mode plan: every caller's plan forces strict, and the
+    // browser follows that one strict engine.
+    let src = "schema = { port = Int(default = 8080) }\n";
+    for resilient in [false, true] {
+        let mut engine = active_core::Engine::new();
+        engine.resilient = resilient;
+        let model = active_core::convert::repair::browser_model_with(
+            src,
+            active_core::diag::RepairGoal::Validate,
+            &[],
+            8,
+            &engine,
+            None,
+            false,
+        );
+        let diagnostics = model["diagnostics"].as_array().expect("diagnostics");
+        assert!(
+            diagnostics.iter().any(|d| d["code"] == "T004"),
+            "the browser must use the plan's strict engine (resilient={resilient}): {model}"
+        );
+        assert!(
+            !diagnostics.iter().any(|d| d["code"] == "W005"),
+            "the resilient fill must not appear in a strict plan's browser \
+             (resilient={resilient}): {model}"
+        );
+        assert!(
+            !model["plan"]["steps"].as_array().expect("steps").is_empty(),
+            "the plan repairs the strict diagnostic: {model}"
+        );
+    }
+}
+
+#[test]
 fn apply_selected_honors_index_and_prefix() {
     let src = "schema = { port = Int(default = 8080), host = String(default = \"x\") }\n";
     let outcome =

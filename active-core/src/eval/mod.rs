@@ -4012,13 +4012,18 @@ impl Engine {
             || seeds.is_some()
             || charge_out.is_some()
             || !module.merge_pending.is_empty()
-            // A table `+` must not compare material (spec/secrets.md); the
-            // operand types are only known at runtime, so any `+` builds the
-            // profile the merge consults.
-            || module
-                .arena
-                .iter()
-                .any(|node| matches!(node, Node::Binary { op: BinOp::Add, .. })))
+            // A table `+` must not compare material (spec/secrets.md), and
+            // `==`/`!=` must not confirm a plaintext copy of a secret (a
+            // material operand never compares). Operand types are only
+            // known at runtime, so any merge or comparison builds the
+            // profile those paths consult.
+            || module.arena.iter().any(|node| matches!(
+                node,
+                Node::Binary {
+                    op: BinOp::Add | BinOp::Eq | BinOp::Ne,
+                    ..
+                }
+            )))
         // Absorb the engine's environment: a material env value copied
         // into a plain literal must be flagged wherever it surfaces, so
         // the report seed and the trace redactor clamp it (L-P40 §3.4,
@@ -4931,6 +4936,41 @@ impl Engine {
                             }
                             add_union = true;
                             merged
+                        } else {
+                            eval_binary(*op, &l, &r)
+                                .map_err(|m| EvalError::type_error(m, module, node_id))?
+                        }
+                    } else if matches!(op, BinOp::Eq | BinOp::Ne) {
+                        // A material operand never compares: a Boolean
+                        // would confirm a guessed plaintext copy of a
+                        // secret even though every export redacts the
+                        // copy itself (spec/secrets.md §2, P37-N2). This
+                        // mirrors the merge's `redact_operand` model, so
+                        // composite equality cannot become an oracle.
+                        // A comparison *inside* a secret locator computes
+                        // the secret's own text; it is not an oracle and
+                        // must still evaluate (round-16 review).
+                        let material = secret_profile.as_ref().is_some_and(|profile| {
+                            !profile.node_is_secret(node_id)
+                                && (redact_operand(
+                                    module,
+                                    &l,
+                                    *lhs,
+                                    profile,
+                                    provenance_paths.as_ref(),
+                                )
+                                .changed
+                                    || redact_operand(
+                                        module,
+                                        &r,
+                                        *rhs,
+                                        profile,
+                                        provenance_paths.as_ref(),
+                                    )
+                                    .changed)
+                        });
+                        if material {
+                            Value::Bool(matches!(op, BinOp::Ne))
                         } else {
                             eval_binary(*op, &l, &r)
                                 .map_err(|m| EvalError::type_error(m, module, node_id))?

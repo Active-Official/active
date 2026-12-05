@@ -3,5 +3,7 @@
   "same_table": true,
   "different": false,
   "different_keys": false,
-  "array_not_table": false
+  "array_not_table": false,
+  "order": false,
+  "not_equal": true
 }

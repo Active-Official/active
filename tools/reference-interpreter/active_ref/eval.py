@@ -1399,7 +1399,7 @@ class Evaluator:
             return value
         self.nodes_visited += 1
         try:
-            value = self._eval(node)
+            value = self._eval(node, node_id)
         finally:
             self.visiting.discard(node_id)
         if value.span is None and node.span is not None:
@@ -1407,7 +1407,7 @@ class Evaluator:
         self.values[node_id] = value
         return value
 
-    def _eval(self, node: Node) -> Value:
+    def _eval(self, node: Node, node_id: int) -> Value:
         kind = node.kind
         if kind == "literal":
             return node.value
@@ -1460,6 +1460,26 @@ class Evaluator:
                 )
                 self.diagnostics.extend(reported)
                 return merged
+            if node.op in ("==", "!="):
+                # A material operand never compares: a Boolean would
+                # confirm a plaintext copy of a secret (spec/secrets.md
+                # §2). Same model as the merge arm above.
+                seeds = self._merge_seeds()
+                material_nodes = self._material_nodes()
+                redacted_left = _redact_operand(
+                    self.module, left, node.children[0], material_nodes, seeds
+                )
+                redacted_right = _redact_operand(
+                    self.module, right, node.children[1], material_nodes, seeds
+                )
+                if node_id not in material_nodes and (
+                    _redaction_changed(left, redacted_left)
+                    or _redaction_changed(right, redacted_right)
+                ):
+                    result = Value.boolean(node.op == "!=")
+                    # P37-N2: the material Boolean is redacted on export.
+                    result.material = True
+                    return result
             return _binary(node.op, left, right, node.span)
         if kind == "unary":
             child = self.module.get(node.children[0])
@@ -1933,6 +1953,28 @@ def _redact_operand(
     if value.kind == "string" and _material_text(value.data, seeds):
         return Value.secret("")
     return value
+
+
+def _redaction_changed(original: Value, redacted: Value) -> bool:
+    """Whether ``_redact_operand`` replaced any leaf of ``original``.
+
+    Mirrors the Rust ``RedactedOperand.changed`` flag without relying on
+    value equality (the rule this guard protects).
+    """
+    if original.kind != redacted.kind:
+        return True
+    if original.kind == "table":
+        return any(
+            _redaction_changed(item, redacted.data[key])
+            for key, item in original.data.items()
+            if key in redacted.data
+        )
+    if original.kind == "array":
+        return any(
+            _redaction_changed(item, other)
+            for item, other in zip(original.data, redacted.data)
+        )
+    return False
 
 
 def _structural_material_nodes(module: Module) -> set[int]:

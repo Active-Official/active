@@ -300,7 +300,10 @@ fn composite_equality_is_structural() {
          different_keys = { a = 1 } == { b = 1 }\n\
          different_lengths = [1] == [1, 2]\n\
          array_vs_table = [] == {}\n\
+         order = [1, 2] == [2, 1]\n\
          not_equal = [1] != [1, 2]\n\
+         kind_not_equal = 1 != \"a\"\n\
+         empty_diff = [] != {}\n\
          identity = { nested = [1, { deep = 2 }] } == { nested = [1, { deep = 2 }] }\n",
     );
     for (name, want) in [
@@ -312,7 +315,10 @@ fn composite_equality_is_structural() {
         ("different_keys", false),
         ("different_lengths", false),
         ("array_vs_table", false),
+        ("order", false),
         ("not_equal", true),
+        ("kind_not_equal", true),
+        ("empty_diff", true),
         ("identity", true),
     ] {
         assert!(

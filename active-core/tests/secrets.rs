@@ -407,7 +407,7 @@ fn tainted_blob_media_is_redacted_in_every_export() {
 fn constraint_diagnostics_redact_interpolated_material() {
     // T006 renders the actual value; an interpolation over a secret
     // source is material even though the string has no marker.
-    let src = "x = \"hunter2-t006\"\nk = secret(x)\n# @constraint: value != \"prefix hunter2-t006\"\nmsg = \"prefix ${x}\"\n";
+    let src = "x = \"hunter2-t006\"\nk = secret(x)\n# @constraint: value == \"different\"\nmsg = \"prefix ${x}\"\n";
     let module = parse(src, "t006").expect("must parse");
     let mut engine = Engine::new();
     engine.resilient = false;
@@ -2337,7 +2337,7 @@ fn constraint_actual_redacts_a_short_path_material_copy() {
     // Review 64: T006's actual uses the same exact material set. `b`
     // is a distinct literal holding the same short text, so it is a
     // copy (a shared node exported benignly stays visible by design).
-    let src = "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = \"XYZ\" }\n# @constraint: value != \"XYZ\"\nb = \"XYZ\"\n";
+    let src = "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = \"XYZ\" }\n# @constraint: value == \"not-XYZ\"\nb = \"XYZ\"\n";
     let module = parse(src, "short-t006").expect("parse");
     let (_, diags) = Engine::hermetic()
         .evaluate(&module)
@@ -2396,6 +2396,79 @@ fn constraint_source_redacts_a_runtime_secret() {
         Some(value) => std::env::set_var("ACTIVE_R65_KEY", value),
         None => std::env::remove_var("ACTIVE_R65_KEY"),
     }
+}
+
+#[test]
+fn a_material_plaintext_copy_never_confirms_a_composite_guess() {
+    // SOLID-049 review: `holder` carries a plaintext copy of the secret.
+    // Every export redacts the copy, so `==` must not confirm a guess
+    // either; composite equality compares material operands as never
+    // equal, exactly like a `Secret`.
+    use std::collections::HashMap;
+    let env = HashMap::from([
+        ("PW".to_string(), "hunter2-oracle".to_string()),
+        ("COPY".to_string(), "hunter2-oracle".to_string()),
+    ]);
+    let src = "token = secret(env.PW)\nholder = { v = env.COPY }\n\
+               probe = holder == { v = \"hunter2-oracle\" }\n\
+               nprobe = holder != { v = \"hunter2-oracle\" }\n";
+    let module = parse(src, "composite-oracle").expect("parse");
+    let (value, diags) = Engine::hermetic()
+        .with_env(env)
+        .evaluate(&module)
+        .expect("evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(json.contains("\"probe\": false"), "{json}");
+    assert!(json.contains("\"nprobe\": true"), "{json}");
+}
+
+#[test]
+fn a_material_plaintext_copy_never_confirms_a_scalar_guess() {
+    // The scalar spelling shares the composite root cause.
+    use std::collections::HashMap;
+    let env = HashMap::from([
+        ("PW".to_string(), "hunter2-scalar".to_string()),
+        ("COPY".to_string(), "hunter2-scalar".to_string()),
+    ]);
+    let src = "token = secret(env.PW)\n\
+               probe = env.COPY == \"hunter2-scalar\"\n\
+               nprobe = env.COPY != \"hunter2-scalar\"\n";
+    let module = parse(src, "scalar-oracle").expect("parse");
+    let (value, diags) = Engine::hermetic()
+        .with_env(env)
+        .evaluate(&module)
+        .expect("evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    let json = active_core::convert::value_to_pretty_json(&value);
+    assert!(!json.contains("hunter2-scalar"), "{json}");
+    assert!(json.contains("\"probe\": false"), "{json}");
+    assert!(json.contains("\"nprobe\": true"), "{json}");
+}
+
+#[test]
+fn a_material_plaintext_copy_never_confirms_a_constraint_guess() {
+    // The annotation re-evaluator must not turn a material comparison
+    // into an oracle: the constraint fails whether or not the guess is
+    // the secret, because the operand is never comparable.
+    use std::collections::HashMap;
+    let env = HashMap::from([
+        ("PW".to_string(), "hunter2-constraint".to_string()),
+        ("COPY".to_string(), "hunter2-constraint".to_string()),
+    ]);
+    let src = "token = secret(env.PW)\n\
+               # @constraint: value == { v = \"hunter2-constraint\" }\n\
+               holder = { v = env.COPY }\n";
+    let module = parse(src, "constraint-oracle").expect("parse");
+    let (_value, diags) = Engine::hermetic()
+        .with_env(env)
+        .evaluate(&module)
+        .expect("evaluate");
+    let t006 = diags
+        .iter()
+        .find(|d| d.code == "T006")
+        .expect("the constraint must fail for a material operand");
+    assert!(!t006.message.contains("hunter2-constraint"), "{t006:?}");
 }
 
 #[test]

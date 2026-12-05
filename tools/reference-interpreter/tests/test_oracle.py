@@ -120,6 +120,31 @@ class TaintTests(unittest.TestCase):
         keyed = evaluate_source('s = secret("foo")\nfoo = 1\n', "key")
         self.assertIn("***SECRET***", to_json_value(keyed.value, seeds=keyed.seeds))
 
+    def test_a_material_plaintext_copy_never_confirms_a_guess(self) -> None:
+        # SOLID-049 review: the copy exports redacted, so `==` must not
+        # confirm a guessed plaintext copy; material never compares.
+        source = (
+            's = secret("oracle-copy")\n'
+            'holder = { v = "oracle-copy" }\n'
+            'probe = holder == { v = "oracle-copy" }\n'
+            'nprobe = holder != { v = "oracle-copy" }\n'
+        )
+        outcome = evaluate_source(source, "material-equality")
+        value = to_json_value(outcome.value, seeds=outcome.seeds)
+        # P37-N2: a material Boolean is redacted on export, so neither
+        # direction can confirm the guess.
+        self.assertEqual(value["probe"], "***SECRET***")
+        self.assertEqual(value["nprobe"], "***SECRET***")
+
+    def test_a_comparison_inside_a_secret_locator_still_computes_its_text(self) -> None:
+        # The locator's own expression is not an oracle: it computes the
+        # secret's text, so the guard must not intercept it.
+        source = 's = secret("${env.A == \'x\'}")\nlabel = "false"\n'
+        outcome = evaluate_source(source, "locator-compare", Engine(env={"A": "x"}))
+        value = to_json_value(outcome.value, seeds=outcome.seeds)
+        self.assertEqual(value["s"], "***SECRET***")
+        self.assertEqual(value["label"], "false")
+
     def test_a_plain_profile_override_at_a_secret_path_stays_material(self) -> None:
         source = (
             'a = secret("hunter2")\n'

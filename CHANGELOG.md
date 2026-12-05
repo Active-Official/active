@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: material operands never compare (SOLID-049 review)
+
+Structural equality made a composite comparison over a plaintext copy of
+a secret observable: `holder == { v = "guess" }` exported `true` while
+the copy itself was redacted. `==`/`!=` now classify both operands with
+the merge's material model (`redact_operand`) and compare as never equal
+when either is material, in the walk and in the constraint
+re-evaluator; a comparison inside a secret locator still computes the
+secret's text. The Python Oracle mirrors the rule (its material Boolean
+is redacted on export, P37-N2). The spec states the schema-`check`
+composite exception, the mismatched-kind `!=` result, and the Blob rule;
+conformance case 0096 adds array-order and composite-`!=` evidence, and
+the regression test pins mismatched-kind `!=`.
+
 ### Fix: a non-cone demand announces its whole-document fallback (SOLID-044)
 
 `evaluate_demanded` silently replaced an indexed path, a top-level

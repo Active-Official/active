@@ -216,13 +216,15 @@ impl Engine {
         // the analysis is lazy (the common case pays nothing).
         let mut material: Option<(crate::secret::SecretProfile, crate::secret::SecretRedactor)> =
             None;
-        // A constraint whose expression contains `+` may merge two tables.
-        // That merge needs the material profile (material is never
-        // compared), the document paths (leaf-level classification), and the
-        // engine's resolved merge limits; all three exist only when such a
-        // predicate does.
+        // A constraint that merges tables (`+`) or compares (`==`/`!=`)
+        // needs the material profile (material is never compared), the
+        // document paths (leaf-level classification), and the engine's
+        // resolved merge limits; all three exist only when such a predicate
+        // does.
         let needs_merge = items.iter().any(|(_, ann)| match &ann.kind {
-            AnnotationKind::Constraint { expr, .. } => subtree_has_add(module, *expr),
+            AnnotationKind::Constraint { expr, .. } => {
+                subtree_needs_material_profile(module, *expr)
+            }
             _ => false,
         });
         let merge_profile: Option<crate::secret::SecretProfile> = needs_merge.then(|| {
@@ -3058,6 +3060,28 @@ fn predicate_value(
                     return Ok(Some(merged));
                 }
             }
+            if matches!(*op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne) {
+                // Same material model as the walk: a constraint over a
+                // material operand must not confirm a guessed plaintext
+                // copy (SOLID-049 review; spec/secrets.md §2).
+                if let Some(profile) = ctx.profile {
+                    // A comparison inside a secret locator computes the
+                    // secret's own text and must still evaluate.
+                    if !profile.node_is_secret(expr) {
+                        let left_material = crate::eval::redact_operand(
+                            ctx.module, &left, *lhs, profile, ctx.paths,
+                        )
+                        .changed;
+                        let right_material = crate::eval::redact_operand(
+                            ctx.module, &right, *rhs, profile, ctx.paths,
+                        )
+                        .changed;
+                        if left_material || right_material {
+                            return Ok(Some(Value::Bool(matches!(*op, crate::ir::BinOp::Ne))));
+                        }
+                    }
+                }
+            }
             Ok(eval_binary(*op, &left, &right).ok())
         }
         Some(Node::Unary { op, expr }) => {
@@ -3078,7 +3102,7 @@ fn predicate_value(
 
 /// True when `root` reaches an `Add` by value. A `Ref` target is not
 /// followed: it names a shared document value whose own merge already ran.
-fn subtree_has_add(module: &Module, root: NodeId) -> bool {
+fn subtree_needs_material_profile(module: &Module, root: NodeId) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -3087,7 +3111,7 @@ fn subtree_has_add(module: &Module, root: NodeId) -> bool {
         }
         match module.get(id) {
             Some(Node::Binary {
-                op: crate::ir::BinOp::Add,
+                op: crate::ir::BinOp::Add | crate::ir::BinOp::Eq | crate::ir::BinOp::Ne,
                 ..
             }) => return true,
             Some(Node::Ref(_)) => {}

@@ -339,7 +339,13 @@ and evaluation continues over the expanded module.
   their key sets and the value at each key, so insertion order does not
   affect equality (the same order-insensitive identity `content_hash`
   gives). Secrets never compare equal, including to themselves
-  (`spec/secrets.md` §2).
+  (`spec/secrets.md` §2). A material operand never compares anywhere: a
+  plaintext copy of a secret (by text or by path) is never equal to
+  itself or to a guess, so `==`/`!=` cannot become an equality oracle
+  over a copy the export redacts. A schema `check` is the documented
+  exception for composites: `Array`/`Table` (and `Secret`) operands are
+  incomparable there (T009), so a check never becomes a composite
+  oracle either (`spec/validation.md` §11).
 - `+` on two tables is the L-P09 merge, not arithmetic: the operands unify
   recursively at Local priority (the same priority as a local leaf), equal
   values agree, and a scalar, array, or shape disagreement at a path is
@@ -623,7 +629,7 @@ normalization (Chapter 4).
 | Int/Float | `/` | Quantity | **T001** |
 | Quantity | `/` | Quantity, same dimension and != 0 | Float ratio |
 | Quantity | `== !=` | Quantity, same dimension | Bool after canonicalization (`1kHz == 1000Hz` is true; `20Cel == 293.15K` is true) |
-| Quantity | `== !=` | Quantity, different dimension | Bool false (equality never errors across dimensions) |
+| Quantity | `== !=` | Quantity, different dimension | `==` false / `!=` true (equality never errors across dimensions) |
 | Quantity | `< <= > >=` | Quantity, same dimension | Bool after canonicalization |
 | Quantity (percent) | `+ -`, `* / scalar`, `/ percent` | as above | Percent is an ordinary ratio unit; percent/percent is a Float ratio |
 | Bytes | any arithmetic/equality | Int/quantity | Bytes are Int at evaluation (LANG-B-005): `1KiB + 1B` is Int 1025; `1B == 1` is true |
@@ -631,10 +637,11 @@ normalization (Chapter 4).
 | Bool | `== !=` | Bool | Bool |
 | String | `== !=` | String | Bool (exact bytes) |
 | String | `+` or ordering | any | T001 (no concatenation) |
-| Array/Table | `== !=` | Array/Table | Structural: arrays element-wise in order; tables by key set and value, independent of insertion order; ordering is T001 |
-| Secret | any operator | any | Arithmetic/ordering T001; `==`/`!=` produce a material boolean that the export redacts (open observation P37-N2) |
-| Blob | any operator | any | T001 |
-| Mismatched kinds | `== !=` | any | Bool false (different structures, never an error) |
+| Array/Table | `== !=` | Array/Table | Structural: arrays element-wise in order; tables by key set and value, independent of insertion order; ordering is T001. In a schema `check` these operands are incomparable (T009) |
+| Secret | any operator | any | Arithmetic/ordering T001; `==`/`!=` compare as never equal (Eq false, Ne true), a material boolean the export redacts when its path is material (P37-N2) |
+| Blob | `== !=` | Blob | Never equal (Eq false, Ne true; a content-addressed reference is compared by hash only on dependency surfaces) |
+| Blob | arithmetic/ordering | any | T001 |
+| Mismatched kinds | `== !=` | any | `==` false / `!=` true (different structures, never an error) |
 | Mismatched kinds | arithmetic/ordering | any | T001 naming both kinds |
 
 `Int` division by zero, quantity division by zero, and duration division

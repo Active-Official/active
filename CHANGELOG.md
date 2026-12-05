@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: record the trace reader authority in threat coverage (SOLID-116)
+
+The trust split (main document trusted, includes and overlays untrusted
+by default) and the L-P51 trace surface were already reconciled; the
+coverage row now also states that a trace travels with the `inspect`
+grant only and that `--trace-replay` needs no evaluate authority
+(spec/debug.md §7.2). `docs_contract.rs` pins the trust split, the
+trace surface, and the read-only grant.
+
 ### Docs: state the enforced reader-floor rule everywhere (SOLID-115)
 
 The T007 catalog row, the `Engine.reader_version` field doc, the

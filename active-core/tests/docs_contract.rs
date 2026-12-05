@@ -240,6 +240,47 @@ fn the_reader_floor_docs_state_the_enforced_rule() {
 }
 
 #[test]
+fn the_threat_model_states_the_document_trust_split() {
+    let model = read("spec/threat-model.md");
+    let author = model
+        .lines()
+        .find(|line| line.contains("Document author (main file)"))
+        .expect("the model names the main-document author");
+    assert!(
+        author.contains("Trusted"),
+        "the model must trust the main document author: {author}"
+    );
+    assert!(
+        model.contains("Include / overlay author") && model.contains("Untrusted by default"),
+        "the model must mark include and overlay authors untrusted by default"
+    );
+
+    let summary = read("docs/threat-model-summary.md");
+    assert!(
+        summary.contains("main document") && summary.contains("trusted input"),
+        "the summary must state the main-document trust split"
+    );
+    assert!(
+        summary.contains("Includes and overlays are untrusted by default"),
+        "the summary must mark includes and overlays untrusted by default"
+    );
+
+    let coverage = read("docs/threat-model-coverage.md");
+    let logs = coverage
+        .lines()
+        .find(|line| line.starts_with("| Never in logs |"))
+        .expect("the coverage table has a logs row");
+    assert!(
+        logs.contains("debug.rs") && logs.contains("inspect"),
+        "the logs row must name the trace surface and the read-only inspect grant: {logs}"
+    );
+    assert!(
+        !logs.contains("no tracing/log framework exists in the workspace"),
+        "the logs row must not claim tracing does not exist: {logs}"
+    );
+}
+
+#[test]
 fn the_release_checklist_points_at_the_record() {
     let checklist = read("docs/release-checklist.md");
     assert!(

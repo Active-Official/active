@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: the Kit C example is a closed schema with enum tools (SOLID-111)
+
+`kit-c-after.active` promised a closed schema and an enum tool
+whitelist in its guide and header but shipped an open `Table` and
+`Array<String>`. The table is now `closed = true` and `tools` is
+`Array<Enum("search", "exec")>`. A test evaluates the shipped example,
+then proves an extra agent field is T005 and a non-whitelisted tool is
+T003 at `agent.tools[1]`.
+
 ### Docs: correct the error catalog's retired and auto-applied entries (SOLID-110)
 
 `secret.env` is shown with its one-string-literal form; the retired W003

@@ -4,10 +4,11 @@
 # construction. Evaluates clean with an empty environment.
 schema = {
   agent = Table {
+    closed = true,
     model = String,
     temperature = Float(min = 0.0, max = 2.0),
     api_key = Secret,
-    tools = Array<String>,
+    tools = Array<Enum("search", "exec")>,
   },
 }
 

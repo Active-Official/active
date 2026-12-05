@@ -160,7 +160,7 @@ fn every_shipped_envelope_carries_a_real_payload_hash() {
     // contract. Each example states which hash it carries in its header;
     // this test computes it and refuses a stale one.
     use active_core::provenance::content_hash;
-    use active_core::{parse, Engine, Value};
+    use active_core::{Engine, Value};
     for name in [
         "plan-envelope.active",
         "tool-result.active",

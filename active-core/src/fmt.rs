@@ -154,7 +154,17 @@ pub fn format(module: &Module, style: Style) -> String {
     if module.healing.iter().any(|d| d.code == "W015") && !module.source_text.is_empty() {
         return module.source_text.clone();
     }
-    stabilize(module, style).0
+    let (out, failure) = stabilize(module, style);
+    if failure == Some(FormatError::OutputDoesNotParse) && !module.source_text.is_empty() {
+        // A canonical rendering that would not re-parse is not a
+        // meaning-preserving display form (LANG-I-003). At the parser's
+        // nesting bound the formatter's own grouping can push a valid
+        // expression over it (libFuzzer: a 63-`!` chain over an `env`
+        // default). Show the authored bytes instead; writing surfaces
+        // already refuse through `try_format`.
+        return module.source_text.clone();
+    }
+    out
 }
 
 /// Passes allowed while searching for the formatter's fixed point. Two is

@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: formatter display text stays parseable at the nesting bound (fuzz)
+
+`fmt::format` returned the canonical text even when the fixed-point loop
+found it did not re-parse, so a valid document whose expression sits at
+the parser's nesting bound (a 63-`!` chain over an `env.X ?: default`)
+was displayed as invalid source; the `formatter_eval` libFuzzer target
+caught it. The display form now falls back to the authored bytes when
+canonicalization cannot be trusted, matching the existing W015 fallback;
+`try_format` still refuses with `OutputDoesNotParse`, so a writing
+surface never persists the invalid text. The minimized input is in
+`fuzz/corpus/formatter/` and a deterministic regression pins both
+styles.
+
 ### Docs: one v1/v2 result-binding and receipt story (SOLID-040)
 
 `spec/rpc-interop.md` stated the v1 payload-only `result` rule as if it

@@ -97,6 +97,29 @@ fn generate(seed: &mut u64) -> String {
     out
 }
 
+#[test]
+fn an_expression_at_the_nesting_bound_still_formats_parseably() {
+    // libFuzzer found a 63-`!` chain over `env.DB_USER ?: "app"`: the
+    // authored form parses at the nesting bound, but the formatter's
+    // grouping adds one level and its canonical text would not re-parse
+    // (E004). The display form must fall back to the authored bytes
+    // instead of returning invalid source; writing surfaces keep
+    // refusing so the invalid text is never persisted.
+    let src = format!("user = {} env.DB_USER ?: \"app\"\n", "!".repeat(63));
+    let module = parse(&src, "fmt-bound").expect("the authored form parses");
+    for style in [Style::Brace, Style::Indent] {
+        let out = fmt::format(&module, style);
+        parse(&out, "fmt-bound")
+            .unwrap_or_else(|diags| panic!("{style:?} output must re-parse: {out:?} ({diags:?})"));
+        assert_eq!(out, src, "{style:?} falls back to the authored text");
+        assert_eq!(
+            fmt::try_format(&module, style),
+            Err(fmt::FormatError::OutputDoesNotParse),
+            "{style:?}: a writing surface must refuse rather than persist invalid text"
+        );
+    }
+}
+
 /// A bounded random search in the normal suite; the same code path the
 /// manual long run uses. Two thousand cases keep the test fast while
 /// covering every generator family on every run.

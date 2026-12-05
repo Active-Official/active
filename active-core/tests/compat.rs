@@ -454,6 +454,40 @@ fn array_element_table_close_and_open_are_breaking_c046() {
 }
 
 #[test]
+fn a_widening_replacement_still_needs_equal_closed_flags() {
+    // The removed branch is structurally wider in its bounds, but the
+    // closed promise changed, so the widening exception does not apply
+    // (spec/schema-evolution.md: equal closed flags are required). Both
+    // the promise change and the branch removal are breaking.
+    let findings = compare_docs(
+        "schema = { v = OneOf(Table { a = Int(min = 0) }, String) }\nv = { a = 1 }\n",
+        "schema = { v = OneOf(Table { closed = true, a = Int }, String) }\nv = { a = 1 }\n",
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code::CLOSED_CHANGED && f.severity == "error"),
+        "the close is C046: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code::TYPE_CHANGED && f.severity == "error"),
+        "different closed flags defeat the widening exception: {findings:?}"
+    );
+
+    // Equal flags and a looser bound is the exception: no finding at all.
+    let findings = compare_docs(
+        "schema = { v = OneOf(Table { closed = true, a = Int(min = 0) }, String) }\nv = { a = 1 }\n",
+        "schema = { v = OneOf(Table { closed = true, a = Int }, String) }\nv = { a = 1 }\n",
+    );
+    assert!(
+        findings.is_empty(),
+        "equal closed flags permit the widening: {findings:?}"
+    );
+}
+
+#[test]
 fn a_branch_that_closes_and_tightens_reports_both_codes() {
     // Review round 1: pairing by the open key (which includes bounds)
     // missed C046 when the same edit also tightened a constraint.

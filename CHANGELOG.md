@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Spec: state the disjunction widening exception in the table (SOLID-119)
+
+The compatibility table said every removed disjunction branch is C042
+while the prose allowed a strictly-widening replacement with equal
+`closed` flags. The table row now carries the exception, and a compat
+test pins both halves: a widening replacement with different closed
+flags reports C046 and C042, and one with equal flags reports nothing.
+The checker already implemented the rule; no code behavior changed.
+
 ### Docs: compare timestamps by epoch, never by string order (SOLID-117)
 
 The timestamps cookbook told readers that same-format UTC stamps order

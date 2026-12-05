@@ -773,3 +773,36 @@ fn a_table_branch_relaxation_is_not_breaking() {
         "an interior relaxation widens: {findings:?}"
     );
 }
+
+#[test]
+fn duration_bounds_compare_by_value() {
+    // SOLID-022: both sides used to be "computed", so a changed duration
+    // bound compared equal and evaded C042.
+    let cases = [
+        ("tighten min", "min = 5s", "min = 10s", true),
+        ("loosen min", "min = 10s", "min = 5s", false),
+        ("same min", "min = 5s", "min = 5s", false),
+        (
+            "same value other spelling",
+            "min = 5s",
+            "min = 5000ms",
+            false,
+        ),
+        ("tighten max", "max = 10s", "max = 5s", true),
+        ("loosen max", "max = 5s", "max = 10s", false),
+        ("literal vs duration same", "min = 5000", "min = 5s", false),
+        (
+            "literal vs duration tighter",
+            "min = 5000",
+            "min = 6s",
+            true,
+        ),
+    ];
+    for (what, old_bound, new_bound, breaking) in cases {
+        let old = format!("schema = {{ t = Duration({old_bound}) }}\nt = 5s\n");
+        let new = format!("schema = {{ t = Duration({new_bound}) }}\nt = 5s\n");
+        let findings = compare_docs(&old, &new);
+        let got = findings.iter().any(|f| f.code == code::TYPE_CHANGED);
+        assert_eq!(got, breaking, "{what}: {findings:?}");
+    }
+}

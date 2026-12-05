@@ -74,6 +74,7 @@ schema = {
 | Removed field | C041 | error | Old readers/writers lose data |
 | Removed field with `removed_in` ≤ new version | C041 | info | Removal was scheduled |
 | Type changed | C042 | error | Existing values may fail |
+| Numeric bound tightened (`min` up, `max`/lengths down) | C042 | error | Compared by canonical value: Int/Float literals, duration literals in milliseconds, and static quantities in canonical units. Two different durations are no longer "both computed" (SOLID-022); a truly dynamic bound still only reports a change in computedness |
 | Field became required (default removed) | C042 | error | Old documents omitting the field fail |
 | Blob `max_size` lowered or newly pinned | C042 | error | Existing payloads may fail |
 | Blob `media_type` changed or newly pinned | C042 | error | Existing payloads mismatch |

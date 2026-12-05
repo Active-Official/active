@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: compat compares duration and quantity bounds by value (SOLID-022)
+
+The compatibility checker recognised only Int/Float literal bounds, so
+`min = 5s` and `min = 10s` were both "computed" and compared equal: a
+tightening evaded C042. Duration literals now resolve to canonical
+milliseconds and static quantity literals to their canonical value, so
+tighten/loosen/same are distinguished by value; a literal and a duration
+with the same value compare equal. Truly dynamic bounds keep the
+conservative computedness rule. Normative: `spec/schema-evolution.md`.
+
 ### Audit: JSON Schema import no longer widens false or type arrays (SOLID-021)
 
 A boolean `false` schema (accepts nothing) and a `type` array were both

@@ -516,9 +516,41 @@ fn widens(old: &BranchFact, new: &BranchFact) -> bool {
 
 fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
     fn number(module: &Module, id: Option<crate::ir::NodeId>) -> (Option<Bound>, bool) {
+        // A numeric bound can be written as an Int/Float literal, a
+        // duration literal (canonical ms), or a static quantity
+        // (`5Pa`, `10%`). Resolve all three to a comparable value so a
+        // changed bound is not hidden behind "computed" (SOLID-022).
+        fn static_bound(value: &crate::ir::Value) -> Option<Bound> {
+            match value {
+                crate::ir::Value::Int(n) => Some(Bound::Int(*n)),
+                crate::ir::Value::Float(f) => Some(Bound::Float(*f)),
+                crate::ir::Value::DurationMs(ms) => i64::try_from(*ms).ok().map(Bound::Int),
+                _ => None,
+            }
+        }
         match id.and_then(|n| module.get(n)) {
-            Some(Node::Literal(crate::ir::Value::Int(n))) => (Some(Bound::Int(*n)), false),
-            Some(Node::Literal(crate::ir::Value::Float(f))) => (Some(Bound::Float(*f)), false),
+            Some(Node::Literal(value)) => match static_bound(value) {
+                Some(bound) => (Some(bound), false),
+                // A non-numeric literal in a numeric slot is a schema
+                // defect, not a comparable bound.
+                None => (None, true),
+            },
+            Some(Node::Quantity { value, unit }) => {
+                let numeric = match module.get(*value) {
+                    Some(Node::Literal(crate::ir::Value::Int(n))) => crate::ir::Value::Int(*n),
+                    Some(Node::Literal(crate::ir::Value::Float(f))) => crate::ir::Value::Float(*f),
+                    _ => return (None, true),
+                };
+                match crate::eval::normalize_quantity(&numeric, unit) {
+                    Ok(crate::ir::Value::DurationMs(ms)) => match i64::try_from(ms) {
+                        Ok(ms) => (Some(Bound::Int(ms)), false),
+                        Err(_) => (None, true),
+                    },
+                    Ok(crate::ir::Value::Int(n)) => (Some(Bound::Int(n)), false),
+                    Ok(crate::ir::Value::Quantity(f, _)) => (Some(Bound::Float(f)), false),
+                    _ => (None, true),
+                }
+            }
             Some(_) => (None, true),
             None => (None, false),
         }

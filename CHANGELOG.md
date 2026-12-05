@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: partial-eval and interchange agree on indexed demand paths (SOLID-032)
+
+`spec/partial-eval.md` §1 said `--path` used the dotted/index path language
+and that unknown/malformed paths fail closed, which read as indexed paths
+being cone-resolvable. The interchange profile (§4b) and the code say an
+indexed path or a top-level `let` name keeps the pre-L-P40 whole-document
+walk (the projection is still correct; cost and charge are whole-document).
+§1 now states that split explicitly, matching the interchange profile and
+`cone_closure`/`demand_closure`; unknown and malformed paths still fail
+closed. The limitation section already described the fallback.
+
 ### Audit: sandbox closure IDs are keyed per process (SOLID-031)
 
 The closure id hashed raw env values with an unkeyed BLAKE3 domain

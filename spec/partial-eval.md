@@ -9,8 +9,16 @@
 ## 1. `eval --path` (PE.001)
 
 `active eval --from doc.active --path server.host` emits the value at
-the demanded cone (dotted/index path language shared with `@patch`:
-`a.b[0].c`). Unknown or malformed paths fail closed naming the path.
+the demanded path. `--path` accepts the same dotted/index path language
+as `@patch` (`a.b[0].c`) for selecting the projected value, but the cone
+resolver narrows only a dotted path through the document root (`a.b`).
+An indexed path (`a.b[0].c`) and a top-level `let` binding name are valid
+spellings for the projection yet are **not** cone-resolvable: they keep
+the pre-L-P40 whole-document walk, so the printed value is the correct
+projection while the reported cost model and charge describe the whole
+document. This is the behaviour the interchange profile states
+(§4b) and the cone resolver implements. An unknown or malformed path
+fails closed naming the path.
 
 Demand is an explicit input (L-P40 §4–§5). `--path` selects the
 demand `Cone(P)`; `--whole-document` selects `Demand::All`, the

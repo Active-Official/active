@@ -71,11 +71,15 @@ Design rules:
   before P-001; with the shared enclosing field map (2026-11-16) the
   slowest measured shape is about 1.7 ms/KiB unoptimized, the same band as
   flat keys, strings, arrays, and interpolation-heavy input (0.7-2.0
-  ms/KiB). 30 ms/KiB is therefore about 17x the slowest measured cost, so a
-  *linear* parse of a legal document never trips the clock on any build,
-  while a superlinear shape fails within a small multiple of its legitimate
-  cost. Raise the base when you raise `max_input_bytes` for faster hardware
-  expectations; the per-KiB allowance follows the size automatically. A
+  ms/KiB). 30 ms/KiB is therefore about 17x the slowest measured cost on
+  the measured builds (unoptimized, Ryzen Windows), so a *linear* parse of
+  a legal document did not trip the clock in those measurements, while a
+  superlinear shape fails within a small multiple of its legitimate cost.
+  A different host or build can be slower; the per-KiB allowance is the
+  guard, and a document that still reads slowly for its size is a
+  performance bug to report. Raise the base when you raise
+  `max_input_bytes` for faster hardware expectations; the per-KiB allowance
+  follows the size automatically. A
   document that still reads slowly for its size is a performance bug to
   report, not a reason to raise the rate: the clock is the guard, and
   `--parse-wall-ms` (or `ParseOptions::max_wall_ms`) is the escape hatch for

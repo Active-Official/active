@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: qualify the p99 and universal parse-clock claims (SOLID-108)
+
+The performance note asserted "p99 < 50 ms" from a criterion run that
+reports means; it now states the measured mean and says the p99 was not
+measured in that run (the acceptance target is unchanged). The parse
+budget chapter said a linear parse "never trips the clock on any
+build"; it now states the measured result on the measured builds
+(unoptimized, Ryzen Windows) and keeps the per-KiB guard as the general
+protection.
+
 ### Fix: the formatter evaluation target skips healed input (fuzz)
 
 The official fuzz smoke found an input the parser heals (H001

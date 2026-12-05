@@ -568,9 +568,26 @@ fn data_mode(module: &Module) -> Vec<Diagnostic> {
 /// Static text of a literal node, if any (never a secret payload:
 /// `requires` and include paths are authored metadata).
 fn literal_text(module: &Module, id: Option<NodeId>) -> Option<String> {
-    match module.get(id?) {
-        Some(Node::Literal(Value::String(text))) => Some(text.clone()),
-        _ => None,
+    // Follow `let` bindings and references: a let-bound `requires` target
+    // is the same contract as the literal spelling (SOLID-103). The depth
+    // cap keeps a cyclic binding graph from looping.
+    let mut current = id?;
+    for _ in 0..64 {
+        match module.get(current)? {
+            Node::Literal(Value::String(text)) => return Some(text.clone()),
+            Node::Ref(target) => current = *target,
+            Node::Ident(name) => current = *module.bindings.get(name)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The sibling-relative spelling of a `requires` target for a field path.
+fn sibling_relative(path: &str, target: &str) -> String {
+    match path.rsplit_once('.') {
+        Some((parent, _)) => format!("{parent}.{target}"),
+        None => target.to_string(),
     }
 }
 
@@ -629,7 +646,10 @@ fn requires_discipline(module: &Module) -> Vec<Diagnostic> {
                 Some(path),
                 Some(field_id),
             ));
-        } else if trimmed == path {
+        } else if trimmed == path || sibling_relative(&path, trimmed) == path {
+            // A sibling-relative target can name the field itself
+            // (`server.tls` requires `"tls"`); that is the same dead
+            // conditional as the absolute spelling (SOLID-103).
             out.push(warning(
                 module,
                 "L011",

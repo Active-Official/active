@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: L011 sees let-bound and sibling-relative self `requires` (SOLID-103)
+
+`literal_text` read only a direct string literal, so a `let`-bound
+`requires` target was invisible to L011; the self check compared only
+the full field path, so `requires = "tls"` on `server.tls` passed. The
+resolver now follows `Ref`/`Ident` bindings (depth-capped) and the self
+check resolves the sibling-relative spelling. Tests cover direct,
+let-bound, and sibling-relative self targets, plus a let-bound target
+to another field.
+
 ### Fix: L017 is a configurable lint rule (SOLID-102)
 
 L017 (`interchange-self-contained`) ran by default but was missing from

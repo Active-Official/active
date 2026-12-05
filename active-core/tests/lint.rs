@@ -688,6 +688,28 @@ fn requires_discipline_flags_dangling_self_and_empty_targets() {
     let messages = lint_messages(dangling);
     assert!(messages.iter().any(|m| m.contains("cert")), "{messages:?}");
     assert!(messages.iter().all(|m| !m.contains("tlsz")), "{messages:?}");
+
+    // SOLID-103: a let-bound target is the same contract, and a
+    // sibling-relative target can name the field itself.
+    let let_self = "let t = \"a\"\nschema = { a = String(requires = t) }";
+    assert!(
+        lint_codes(let_self).contains(&"L011".to_string()),
+        "{:?}",
+        lint_codes(let_self)
+    );
+    let sibling_self = r#"schema = { server = Table { tls = Bool(requires = "tls") } }"#;
+    assert!(
+        lint_codes(sibling_self).contains(&"L011".to_string()),
+        "{:?}",
+        lint_codes(sibling_self)
+    );
+    // A let-bound target to a different field stays silent.
+    let let_other = "let t = \"tls\"\nschema = { tls = Bool, cert = String(requires = t) }";
+    assert!(
+        !lint_codes(let_other).contains(&"L011".to_string()),
+        "{:?}",
+        lint_codes(let_other)
+    );
 }
 
 #[test]

@@ -86,8 +86,38 @@ pub fn open_doc_with_budget(
     memo: Option<active_core::IncrementalMemo>,
     budget: active_core::Budget,
 ) -> Doc {
+    open_doc_impl(uri, text, version, memo, budget, 0)
+}
+
+/// [`open_doc_with_budget`] with an explicit parse wall-clock budget.
+///
+/// Property and benchmark tests assert analysis behavior, not parse
+/// speed; a loaded CI runner can exceed the 100 ms default on a tiny
+/// generated document (E029) even though the shipped default is correct.
+/// `0` keeps the default. The server never calls this with a raised
+/// value.
+pub fn open_doc_with_parse_wall(
+    uri: Url,
+    text: String,
+    version: i32,
+    memo: Option<active_core::IncrementalMemo>,
+    budget: active_core::Budget,
+    parse_wall_ms: u64,
+) -> Doc {
+    open_doc_impl(uri, text, version, memo, budget, parse_wall_ms)
+}
+
+fn open_doc_impl(
+    uri: Url,
+    text: String,
+    version: i32,
+    memo: Option<active_core::IncrementalMemo>,
+    budget: active_core::Budget,
+    parse_wall_ms: u64,
+) -> Doc {
     let file_options = ParseOptions {
         enable_includes: true,
+        max_wall_ms: parse_wall_ms,
         ..Default::default()
     };
     // A non-file buffer has no directory to resolve against: record
@@ -96,6 +126,7 @@ pub fn open_doc_with_budget(
     let memory_options = ParseOptions {
         enable_includes: true,
         resolve_includes: false,
+        max_wall_ms: parse_wall_ms,
         ..Default::default()
     };
     let (module, parse_diags) = match uri.to_file_path() {

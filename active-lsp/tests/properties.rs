@@ -41,11 +41,17 @@ fn generate(seed: u64) -> String {
 /// share a document identity.
 fn open(text: &str, name: &str) -> analysis::Doc {
     let path = std::env::temp_dir().join(format!("active-property-{name}.active"));
-    analysis::open_doc(
+    // These tests assert analysis behavior, not parse speed. A loaded CI
+    // runner can exceed the 100 ms default parse wall on a tiny generated
+    // document (E029); the structural budget keeps the assertion about
+    // content. The server still uses the shipped default.
+    analysis::open_doc_with_parse_wall(
         Url::from_file_path(path).expect("file uri"),
         text.to_string(),
         1,
         None,
+        active_core::Budget::strict(),
+        60_000,
     )
 }
 

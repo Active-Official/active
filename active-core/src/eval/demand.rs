@@ -627,10 +627,11 @@ fn schema_node_at(module: &Module, schema: NodeId, path: &str) -> Option<NodeId>
 /// follow that field's own `requires` chain (SOLID-005).
 ///
 /// Validation resolves the target sibling-first, then document-root
-/// absolute. Both candidates are included: `requires_enabled` ORs them
-/// (it reads the root when the sibling is absent or disabled), so a cone
-/// holding only one candidate would still disagree with the full run.
-/// `visited` breaks A-requires-B, B-requires-A cycles.
+/// absolute. Both candidates are included so the cone holds whichever
+/// one the presence-first rule reads (a present sibling is
+/// authoritative, even when disabled; the root is the fallback when the
+/// sibling is absent). `visited` breaks A-requires-B, B-requires-A
+/// cycles.
 struct RequiresChain<'a> {
     module: &'a Module,
     schema: NodeId,
@@ -849,7 +850,7 @@ mod tests {
     #[test]
     fn cone_carries_both_requires_trigger_spellings() {
         // SOLID-005: validation reads the sibling spelling first and the
-        // root spelling when the sibling is absent or disabled, so both
+        // root spelling when the sibling is absent, so both
         // must be materialised; an unrelated sibling stays out.
         let m = module(
             "schema = {\n  mode = Bool,\n  a = Table { mode = Bool, x = Int(requires = \"mode\") },\n}\nmode = false\na = { mode = false, x = 1 }\n",

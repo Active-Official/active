@@ -39,7 +39,8 @@ pre-L-P40 whole-tree walk, and is the compatibility door on `eval`,
   instead of the whole graph's. Schema-validation inputs include the
   document field a literal `requires` target names — both the
   sibling-relative and root-absolute spellings, since validation reads
-  either — and that field's own `requires` chain. A computed target
+  the sibling when present and falls back to the root only when it is
+  absent — and that field's own `requires` chain. A computed target
   (`requires = env("T")`) is known only at run time, so its field
   cannot join the static closure. An undemanded pathological subtree
   cannot deny service to the demanded cone (LANG-C-013); measured

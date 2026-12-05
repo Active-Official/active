@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: `requires` trigger resolution is presence-first in the cone (SOLID-138)
+
+`requires_target_materialised` checked every candidate spelling with
+`.any()` while `requires_enabled` read the sibling and fell back to the
+root. A cone that evaluated the root spelling but not the authoritative
+sibling could read a disabled trigger and emit a false T010. Both sides
+now share one resolution: the sibling spelling is authoritative when
+present (even when disabled), the document root is the fallback only
+when the sibling is absent, and the cone skips the conditional honestly
+when the sibling was not evaluated. An `.any()` in the cone can no
+longer stand in for the trigger. Tests pin sibling-beats-root,
+root-fallback, and cone/full agreement.
+
 ### Fix: formatter display text stays parseable at the nesting bound (fuzz)
 
 `fmt::format` returned the canonical text even when the fixed-point loop

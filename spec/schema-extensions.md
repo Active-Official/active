@@ -54,7 +54,11 @@ values are Deferred (below) so no evaluation semantics change now.
 `requires = "<dotted-path>"`: the field must be present when the named
 sibling path is present *and enabled* (true, non-empty, non-zero;
 a provided secret counts as enabled; `false`, `""`, `0`, empties, and
-null do not trigger). Violation is T004 naming both paths for a
+null do not trigger). A dotted target resolves in the table that
+contains the field; the document root is the fallback only when that
+sibling spelling is absent. A sibling that is present and disabled keeps
+the trigger disabled even when the root has an enabled key of the same
+name, so the two spellings cannot disagree about which one was read. Violation is T004 naming both paths for a
 literal target; a computed target renders `(required by a computed
 requires target)` and is never echoed. The converse is also enforced
 (L-P10): a present field whose trigger is disabled is T010. Rationale:

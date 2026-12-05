@@ -450,6 +450,22 @@ pub fn requires_target_exists(
     schema_path_exists(module, &format!("{parent}.{target}"))
 }
 
+/// Whether `target` names a schema path under the table that contains
+/// `field_id` — the sibling spelling alone. [`requires_target_exists`]
+/// also accepts the document-root spelling; validation needs to know
+/// which spelling is authoritative so the cone's materialisation check
+/// resolves the trigger the same way enablement does (SOLID-138).
+pub fn requires_target_exists_relative(
+    module: &crate::ir::Module,
+    field_id: crate::ir::NodeId,
+    target: &str,
+) -> bool {
+    let Some(parent) = field_parent_path(module, field_id) else {
+        return false;
+    };
+    !parent.is_empty() && schema_path_exists(module, &format!("{parent}.{target}"))
+}
+
 /// Dotted path of the table that contains `field_id`, or `None` when the
 /// schema tree does not reach it.
 fn field_parent_path(module: &crate::ir::Module, field_id: crate::ir::NodeId) -> Option<String> {

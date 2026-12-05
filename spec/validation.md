@@ -166,8 +166,11 @@ field's value span when resolvable and the schema field span otherwise.
 Both directions read the **post-patch** evaluated tree: patches apply
 before schema validation (§1), so a patch that enables or disables a
 trigger — a sibling spelling or the document-root fallback — changes the
-T004/T010 outcome exactly as an authored value would. The root fallback
-never reads the pre-patch arena value.
+T004/T010 outcome exactly as an authored value would. The sibling
+spelling is authoritative whenever it is present, even when its value
+disables the trigger; the root fallback applies only when the sibling is
+absent, so the two spellings cannot disagree. The root fallback never
+reads the pre-patch arena value.
 
 ## 6. Modes
 

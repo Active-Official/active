@@ -961,22 +961,54 @@ impl<'a> Validator<'a> {
     /// [`Self::requires_enabled`] reads — so the caller decides the
     /// present-while-disabled rule only on a value this run actually
     /// evaluated.
-    fn requires_target_materialised(&self, segments: &[PathSeg], target: &str) -> bool {
+    fn requires_target_materialised(
+        &self,
+        field_id: NodeId,
+        segments: &[PathSeg],
+        table: &indexmap::IndexMap<String, Value>,
+        target: &str,
+    ) -> bool {
         if matches!(self.demand, Closure::All) {
             return true;
         }
-        let key_segments = || target.split('.').map(|k| PathSeg::Key(k.to_string()));
-        let mut candidates: Vec<Vec<PathSeg>> = Vec::new();
-        if segments.len() >= 2 {
-            let mut relative: Vec<PathSeg> = segments[..segments.len() - 1].to_vec();
-            relative.extend(key_segments());
-            candidates.push(relative);
+        // `requires_enabled` reads the trigger sibling-first, then the
+        // document root. Resolve the same way: checking every candidate
+        // with `.any()` let an in-cone root spelling stand in for an
+        // authoritative sibling the cone had not evaluated, so the cone
+        // read a disabled trigger and emitted a false T010 (SOLID-138).
+        // When the sibling spelling cannot be decided from this run, the
+        // caller must skip the conditional rather than guess.
+        let key_segments: Vec<PathSeg> = target
+            .split('.')
+            .map(|key| PathSeg::Key(key.to_string()))
+            .collect();
+        let sibling = if segments.len() >= 2 {
+            let mut path: Vec<PathSeg> = segments[..segments.len() - 1].to_vec();
+            path.extend(key_segments.iter().cloned());
+            path
+        } else {
+            key_segments.clone()
+        };
+        if table_lookup(table, target).is_some() {
+            // The sibling is present in the evaluated table (enabled or
+            // not), so `requires_enabled` resolves there without a root
+            // fallback and the answer is known.
+            return true;
         }
-        candidates.push(key_segments().collect());
-        candidates.iter().any(|path| {
-            let value_id = self.module.resolve_value_path(&render_path(path));
-            self.in_demand(path, value_id)
-        })
+        let sibling_id = self.module.resolve_value_path(&render_path(&sibling));
+        let sibling_known = self.in_demand(&sibling, sibling_id);
+        if crate::convert::requires_target_exists_relative(self.module, field_id, target)
+            && !sibling_known
+        {
+            // The schema declares the sibling, but this run did not
+            // evaluate it: its absence is an artifact of the cone.
+            return false;
+        }
+        // The sibling is absent, so enablement falls back to the
+        // document-root spelling; that answer is trustworthy only when
+        // the root path is in the cone too.
+        let root_id = self.module.resolve_value_path(&render_path(&key_segments));
+        self.in_demand(&key_segments, root_id)
     }
 
     /// Validate one value against one schema node. `value_id` is the
@@ -1034,11 +1066,16 @@ impl<'a> Validator<'a> {
     /// absolute path (B-002). `table_has` owns the enablement rule
     /// (absent/false/empty/zero/null are disabled; secrets count).
     fn requires_enabled(&self, table: &indexmap::IndexMap<String, Value>, target: &str) -> bool {
-        if table_has(table, target) {
-            return true;
+        // Presence-first: a sibling spelling the containing table carries
+        // is authoritative even when its value disables the trigger. The
+        // document root is the fallback only when the sibling is absent
+        // (spec/schema-extensions.md §4), so the two spellings cannot
+        // disagree about which one was read (SOLID-138).
+        if let Some(value) = table_lookup(table, target) {
+            return value_enabled(value);
         }
         match self.root.as_ref() {
-            Value::Table(root) => table_has(root, target),
+            Value::Table(root) => table_lookup(root, target).is_some_and(value_enabled),
             _ => false,
         }
     }
@@ -1138,7 +1175,7 @@ impl<'a> Validator<'a> {
                                     target,
                                 ) =>
                             {
-                                !self.requires_target_materialised(segments, target)
+                                !self.requires_target_materialised(*field_id, segments, map, target)
                                     || !self.requires_enabled(map, target)
                             }
                             _ => false,
@@ -1261,7 +1298,8 @@ impl<'a> Validator<'a> {
                                         let text = text.clone();
                                         self.report_dangling_requires(*field_id, &text, segments);
                                     }
-                                } else if self.requires_target_materialised(segments, &target)
+                                } else if self
+                                    .requires_target_materialised(*field_id, segments, map, &target)
                                     && !self.requires_enabled(map, &target)
                                 {
                                     let path = render_path(segments);
@@ -3254,34 +3292,49 @@ fn branch_reason(message: &str) -> String {
 /// (`false`, `""`, `0`, empty table/array, null) does not trigger;
 /// a provided secret always counts as enabled.
 pub(crate) fn table_has(table: &indexmap::IndexMap<String, Value>, dotted: &str) -> bool {
+    table_lookup(table, dotted).is_some_and(value_enabled)
+}
+
+/// The value at a dotted path, including `null`. Presence is distinct
+/// from enablement: a present-but-disabled sibling spelling is still the
+/// authoritative `requires` trigger, so the root fallback applies only
+/// when this returns `None` (spec/schema-extensions.md §4).
+fn table_lookup<'v>(
+    table: &'v indexmap::IndexMap<String, Value>,
+    dotted: &str,
+) -> Option<&'v Value> {
     let mut current = table;
     let mut parts = dotted.split('.');
-    let mut last = match parts.next() {
-        Some(first) => first,
-        None => return false,
-    };
+    let mut last = parts.next()?;
     for part in parts {
         match current.get(last) {
             Some(Value::Table(nested)) => {
                 current = nested;
                 last = part;
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    match current.get(last) {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Int(n)) => *n != 0,
-        Some(Value::Float(f)) => *f != 0.0,
-        Some(Value::DurationMs(ms)) => *ms != 0,
-        Some(Value::Quantity(v, _)) => *v != 0.0,
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Table(fields)) => !fields.is_empty(),
-        Some(Value::Secret(_)) => true,
+    current.get(last)
+}
+
+/// The `requires` enablement rule: `true`, non-empty, non-zero, a
+/// provided secret, or a present blob; `false`, `""`, `0`, `null`, and
+/// empty composites do not trigger.
+fn value_enabled(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Int(n) => *n != 0,
+        Value::Float(f) => *f != 0.0,
+        Value::DurationMs(ms) => *ms != 0,
+        Value::Quantity(v, _) => *v != 0.0,
+        Value::Array(items) => !items.is_empty(),
+        Value::Table(fields) => !fields.is_empty(),
+        Value::Secret(_) => true,
         // A present blob always counts as enabled (identity present).
-        Some(Value::Blob { .. }) => true,
+        Value::Blob { .. } => true,
     }
 }
 

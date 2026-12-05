@@ -121,6 +121,96 @@ fn a_cone_pulls_an_out_of_cone_root_trigger_into_validation() {
 }
 
 #[test]
+fn a_cone_uses_the_authoritative_element_sibling_not_a_materialised_root() {
+    // SOLID-138: the demanded element path omits its sibling `tls`; the
+    // root `tls=false` is in the cone. An `.any()` materialised check
+    // passed on the root and the cone could emit a false T010, while the
+    // full run reads the element's true sibling and is clean.
+    let src = "schema = {\n  tls = Bool,\n  items = Array<Table { tls = Bool, x = Int(requires = \"tls\") }>,\n}\ntls = false\nitems = [{ tls = true, x = 1 }]\n";
+    let module = parse(src, "cone-array-requires").expect("parse");
+    let engine = Engine::new();
+    let (_value, full) = engine.evaluate(&module).expect("full evaluate");
+    assert!(
+        !full.iter().any(|d| d.code == "T010"),
+        "the full run is clean: {full:?}"
+    );
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("items[0].x".into()))
+        .expect("cone evaluate");
+    assert!(
+        !cone.diagnostics.iter().any(|d| d.code == "T010"),
+        "the cone must not invent a disabled sibling: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
+fn a_present_sibling_trigger_is_authoritative_over_an_enabled_root() {
+    // SOLID-138: presence-first. The sibling `server.tls=false` is the
+    // trigger; the enabled root `tls=true` must not override it, and the
+    // cone must reach the same verdict as the full run.
+    let src = "schema = {\n  tls = Bool,\n  server = Table { tls = Bool, x = Int(requires = \"tls\") },\n}\ntls = true\nserver = { tls = false, x = 1 }\n";
+    let module = parse(src, "sibling-authoritative").expect("parse");
+    let engine = Engine::new();
+    let (_value, full) = engine.evaluate(&module).expect("full evaluate");
+    assert!(
+        full.iter().any(|d| d.code == "T010"),
+        "the disabled sibling wins over the root: {full:?}"
+    );
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("server.x".into()))
+        .expect("cone evaluate");
+    assert!(
+        cone.diagnostics.iter().any(|d| d.code == "T010"),
+        "the cone agrees with the full run: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
+fn an_enabled_sibling_trigger_beats_a_disabled_root() {
+    // The mirror: the present-and-enabled sibling is authoritative, so
+    // the disabled root spelling cannot turn the field into a T010.
+    let src = "schema = {\n  tls = Bool,\n  server = Table { tls = Bool, x = Int(requires = \"tls\") },\n}\ntls = false\nserver = { tls = true, x = 1 }\n";
+    let module = parse(src, "sibling-enabled").expect("parse");
+    let engine = Engine::new();
+    let (_value, full) = engine.evaluate(&module).expect("full evaluate");
+    assert!(
+        !full.iter().any(|d| d.code == "T010"),
+        "the enabled sibling clears T010: {full:?}"
+    );
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("server.x".into()))
+        .expect("cone evaluate");
+    assert!(
+        !cone.diagnostics.iter().any(|d| d.code == "T010"),
+        "the cone agrees with the full run: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
+fn an_absent_sibling_trigger_falls_back_to_the_root() {
+    // No sibling field exists, so the root spelling is the trigger.
+    let src = "schema = {\n  tls = Bool,\n  server = Table { x = Int(requires = \"tls\") },\n}\ntls = false\nserver = { x = 1 }\n";
+    let module = parse(src, "root-fallback").expect("parse");
+    let engine = Engine::new();
+    let (_value, full) = engine.evaluate(&module).expect("full evaluate");
+    assert!(
+        full.iter().any(|d| d.code == "T010"),
+        "the root fallback disables the trigger: {full:?}"
+    );
+    let cone = engine
+        .evaluate_demanded(&module, &active_core::Demand::Cone("server.x".into()))
+        .expect("cone evaluate");
+    assert!(
+        cone.diagnostics.iter().any(|d| d.code == "T010"),
+        "the cone agrees with the full run: {:?}",
+        cone.diagnostics
+    );
+}
+
+#[test]
 fn a_patch_that_disables_a_root_trigger_trips_t010() {
     // SOLID-007: `mode` is enabled before the patch, so the pre-patch
     // root would clear the reverse check. The patched root disables it,

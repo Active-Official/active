@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: the CI Monte Carlo expectation is configured, not self-derived (SOLID-050)
+
+The reference differential computed its expected MC count from the dump
+it was checking (`MC=$(wc -l < mc-a.jsonl)`), so an empty or short dump
+passed. The workflow now configures `MC_CASES: "300"`, generates that
+many, and asserts the dump against it with `--expect-mc`. A new
+`conformance/evidence/ci_mc_expectation.py` guard runs in the
+Conformance job and fails if the expectation is derived from the dump
+again.
+
 ### Fix: cache writes and generator execution require `apply` (SOLID-047, SOLID-048)
 
 The command-to-authority table granted `apply` for a proposal's

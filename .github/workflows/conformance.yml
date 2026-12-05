@@ -299,6 +299,11 @@ jobs:
         # must resolve to tracked files; local working notes cannot satisfy
         # a committed reference (LANG-G-020).
         run: python conformance/evidence/doc_links.py
+      - name: Check the differential's MC expectation is configured
+        # The reference differential must not derive its expected Monte
+        # Carlo count from the dump it checks (SOLID-050): an empty or
+        # short dump would pass. The workflow reads one configured value.
+        run: python conformance/evidence/ci_mc_expectation.py
       - name: Editor smoke (VS Code extension + Neovim layer)
         # Activates the real extension against a stubbed VS Code API and
         # probes redaction through the same CLI it calls; the Neovim

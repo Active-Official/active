@@ -127,6 +127,11 @@ jobs:
     name: Reference interpreter differential (L-P37)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # The configured expectation, independent of the dump: an empty or
+      # short MC dump must fail (SOLID-050). Both the generator and the
+      # differential read this same value.
+      MC_CASES: "300"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -138,16 +143,17 @@ jobs:
         run: python -m pip install -r tools/reference-interpreter/requirements.txt
       - name: Oracle unit tests
         run: python -m unittest discover -s tools/reference-interpreter/tests
-      - name: Dump the corpus and 300 Monte Carlo documents
+      - name: Dump the corpus and the configured Monte Carlo documents
         run: |
           ACTIVE_CORPUS_DUMP="$RUNNER_TEMP/corpus.jsonl" cargo test -p active-core --test conformance l37_corpus_dump -- --nocapture
-          ACTIVE_MC_CASES=300 ACTIVE_MC_DUMP="$RUNNER_TEMP/mc-a.jsonl" cargo test -p active-core --test mc_grammar monte_carlo_grammar_sweep -- --nocapture
-          ACTIVE_MC_CASES=300 ACTIVE_MC_DUMP="$RUNNER_TEMP/mc-b.jsonl" cargo test -p active-core --test mc_grammar monte_carlo_grammar_sweep -- --nocapture
+          ACTIVE_MC_CASES="$MC_CASES" ACTIVE_MC_DUMP="$RUNNER_TEMP/mc-a.jsonl" cargo test -p active-core --test mc_grammar monte_carlo_grammar_sweep -- --nocapture
+          ACTIVE_MC_CASES="$MC_CASES" ACTIVE_MC_DUMP="$RUNNER_TEMP/mc-b.jsonl" cargo test -p active-core --test mc_grammar monte_carlo_grammar_sweep -- --nocapture
           cmp "$RUNNER_TEMP/mc-a.jsonl" "$RUNNER_TEMP/mc-b.jsonl"
       - name: Run the differential twice and require identical reports
         run: |
           CORPUS=$(python -c "import tomllib;print(len(tomllib.load(open('conformance/manifest.toml','rb'))['cases']))")
-          MC=$(wc -l < "$RUNNER_TEMP/mc-a.jsonl")
+          MC="$MC_CASES"
+          test "$(wc -l < "$RUNNER_TEMP/mc-a.jsonl")" -eq "$MC"
           test "$(wc -l < "$RUNNER_TEMP/corpus.jsonl")" -eq "$CORPUS"
           python tools/reference-interpreter/diff.py --corpus-dump "$RUNNER_TEMP/corpus.jsonl" --mc-dump "$RUNNER_TEMP/mc-a.jsonl" --expect-corpus "$CORPUS" --expect-mc "$MC" --report "$RUNNER_TEMP/report.json"
           python tools/reference-interpreter/diff.py --corpus-dump "$RUNNER_TEMP/corpus.jsonl" --mc-dump "$RUNNER_TEMP/mc-a.jsonl" --expect-corpus "$CORPUS" --expect-mc "$MC" --report "$RUNNER_TEMP/report2.json"

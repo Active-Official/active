@@ -1,0 +1,6 @@
+schema {
+  floor = Int
+  port = Int(min = floor)
+}
+floor = 1
+port = 8080

@@ -1503,6 +1503,39 @@ class Parser:
                 if kind == "expr" and isinstance(part, int):
                     self._propagate_scope(part, scope, self_name)
 
+    def _propagate_schema_scope(self, schema: SchemaTable, scope: Scope) -> None:
+        """Give every schema argument expression the document root scope.
+
+        Rust resolves names in `default`, bounds, `requires`, and every
+        other argument against the root; the Oracle propagated only the
+        `check` expressions (SOLID-054). A nearer scope already present
+        on a node is preserved, so shadowing behaves as authored.
+        """
+        for _name, expr in schema.checks:
+            self._propagate_scope(expr, scope, "")
+        for field in schema.fields.values():
+            self._propagate_field_scope(field, scope)
+
+    def _propagate_field_scope(self, field: SchemaField, scope: Scope) -> None:
+        for arg_id in field.args.values():
+            self._propagate_scope(arg_id, scope, "")
+        self._propagate_type_scope(field.typ, scope)
+
+    def _propagate_type_scope(self, typ: SchemaType, scope: Scope) -> None:
+        if typ.kind == "Table":
+            for field in typ.fields.values():
+                self._propagate_field_scope(field, scope)
+        elif typ.kind == "Array" and typ.element is not None:
+            self._propagate_type_scope(typ.element, scope)
+        elif typ.kind == "OneOf":
+            for branch in typ.branches:
+                # The parser stores OneOf branches as parsed fields (each
+                # carrying its own type and arguments).
+                if isinstance(branch, SchemaField):
+                    self._propagate_field_scope(branch, scope)
+                else:
+                    self._propagate_type_scope(branch, scope)
+
     def _attach_immutables(self) -> None:
         code_lines = sorted(
             {
@@ -1554,8 +1587,11 @@ class Parser:
             )
         root_scope = self.module._scope_of.get(self.module.root)
         if self.module.schema is not None and root_scope is not None:
-            for _name, expr in self.module.schema.checks:
-                self._propagate_scope(expr, root_scope, "")
+            # SOLID-054: every schema argument expression resolves names
+            # against the document root, not only `check` expressions.
+            # `_propagate_scope` leaves a nearer scope in place, so a
+            # binding that shadows a root name still wins.
+            self._propagate_schema_scope(self.module.schema, root_scope)
         for node_id, node in enumerate(self.module.nodes):
             if node.kind != "ident":
                 continue

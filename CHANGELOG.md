@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: schema argument expressions resolve against the root (SOLID-054)
+
+The Oracle propagated the document root scope only to `check`
+expressions; a `default`, bound, or other schema argument that read a
+root key was unresolved (W001) where Rust resolved it. Every schema
+argument expression (fields, nested tables, arrays, and OneOf branches)
+now receives the root scope, with nearer scopes preserved. Conformance
+case 0098 pins a `min = floor` bound; Oracle tests cover a default
+expression and an unresolved name.
+
 ### Fix: `removed_in` uses the document version and actual presence (SOLID-053)
 
 The Oracle's T008 used the reader version and refused every schema

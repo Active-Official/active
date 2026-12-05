@@ -706,3 +706,10 @@ kind = "clean"
 id = "0097-removed-in-present"
 file = "cases/0097-removed-in-present.active"
 kind = "refused"
+# SOLID-054: every schema argument expression resolves names against the
+# document root, not only `check`. The bound `min = floor` reads the root
+# `floor` key in Rust and the Oracle.
+[[cases]]
+id = "0098-schema-arg-root-scope"
+file = "cases/0098-schema-arg-root-scope.active"
+kind = "clean"

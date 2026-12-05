@@ -780,6 +780,20 @@ class SchemaMetadataTests(unittest.TestCase):
         outcome = evaluate_source(source, "floor", Engine(reader_version="1.4.0"))
         self.assertEqual(records(outcome), [("T007", None)])
 
+    def test_schema_argument_expressions_see_the_root_scope(self) -> None:
+        # SOLID-054: `default` (and every other argument expression)
+        # resolves against the document root, not only `check`.
+        source = "schema {\nx = Int\ny = Int(default = x + 1)\n}\nx = 1\n"
+        outcome = evaluate_source(source, "arg-scope")
+        self.assertEqual(to_json_value(outcome.value)["y"], 2)
+        self.assertEqual(records(outcome), [("W005", "y")])
+        ghost = "schema {\ny = Int(default = ghost + 1)\n}\n"
+        outcome = evaluate_source(ghost, "arg-scope-ghost")
+        codes = [code for code, _ in records(outcome)]
+        # The unknown name is not silently resolved to root: it is W001,
+        # or the arithmetic over its null fails closed with T001.
+        self.assertTrue("W001" in codes or "T001" in codes, codes)
+
     def test_removed_in_uses_the_document_version_and_presence(self) -> None:
         # SOLID-053: the DOCUMENT schema version governs, and actual
         # presence is what triggers T008; the reader version never does.

@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Test: call every export in the FFI gate (SOLID-127)
+
+`call_every_export.c` omitted `active_set_pure`,
+`active_eval_sandboxed_len`, and `active_check_sandboxed_len`, so the
+gate could not catch a break in them. The file now calls all three with
+their header signatures. `header_callable.rs` also parses `active.h`
+and the gate and fails when the gate does not name every export, so a
+future export cannot be added silently.
+
 ### Docs: ship the license files with the active crate (SOLID-126)
 
 `active/README.md` linked `LICENSE-APACHE` and `LICENSE-MIT` relative

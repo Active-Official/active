@@ -46,6 +46,8 @@ int active_ffi_call_every_export(void) {
   /* L-P35: per-handle and process-wide authority setters. */
   (void)active_set_capabilities(module, (const char *)0);
   (void)active_set_sandbox_capabilities((const char *)0);
+  /* L-P05: pure mode is a per-module flag. */
+  active_set_pure(module, (uint8_t)0);
 
   /* Diagnostics: every accessor through a real set. */
   struct ActiveDiagnosticSet *checked = active_check(module, budget);
@@ -68,8 +70,15 @@ int active_ffi_call_every_export(void) {
       active_eval_sandboxed((const char *)0, budget);
   struct ActiveDiagnosticSet *sandboxed_diags =
       active_check_sandboxed((const char *)0, budget);
+  /* L-P28: the length-bounded forms take (ptr, len) instead of NUL. */
+  struct ActiveValue *sandboxed_len =
+      active_eval_sandboxed_len((const uint8_t *)0, (uintptr_t)0, budget);
+  struct ActiveDiagnosticSet *sandboxed_len_diags =
+      active_check_sandboxed_len((const uint8_t *)0, (uintptr_t)0, budget);
   (void)sandboxed;
   (void)sandboxed_diags;
+  (void)sandboxed_len;
+  (void)sandboxed_len_diags;
   (void)active_value_type(value);
   (void)active_value_is_secret(value);
   (void)active_value_is_tainted(value);

@@ -55,6 +55,10 @@ pub enum FormatError {
     /// would bake the repair into the file (spec/formatter.md §2). Every
     /// writing surface shares this refusal through `try_format`.
     HealingRequired,
+    /// The stabilisation loop exhausted its passes without a fixed point.
+    /// `Ok` must mean the text is stable, so this is a refusal
+    /// (spec/formatter.md §2, SOLID-100).
+    DidNotConverge,
 }
 
 impl std::fmt::Display for FormatError {
@@ -71,6 +75,9 @@ impl std::fmt::Display for FormatError {
             }
             FormatError::HealingRequired => {
                 f.write_str("the input needed a parse repair; refusing to format it")
+            }
+            FormatError::DidNotConverge => {
+                f.write_str("formatting did not reach a fixed point; refusing the unstable text")
             }
         }
     }
@@ -99,6 +106,16 @@ pub fn try_format(module: &Module, style: Style) -> Result<String, FormatError> 
 /// reported but does not stop the search, because the next pass can settle
 /// the text into a stable shape.
 fn stabilize(module: &Module, style: Style) -> (String, Option<FormatError>) {
+    stabilize_with_limit(module, style, STABILIZE_PASSES)
+}
+
+/// The bounded fixed-point search. Exhausting `passes` without two
+/// identical outputs is `DidNotConverge`, never a silent success.
+fn stabilize_with_limit(
+    module: &Module,
+    style: Style,
+    passes: usize,
+) -> (String, Option<FormatError>) {
     let style = match style {
         Style::Preserve => module.source_style,
         other => other,
@@ -113,7 +130,7 @@ fn stabilize(module: &Module, style: Style) -> (String, Option<FormatError>) {
     if failure == Some(FormatError::UnrenderableReference) {
         return (current, failure);
     }
-    for _ in 0..STABILIZE_PASSES {
+    for _ in 0..passes {
         // The re-parse mirrors the input: formatting parses with includes
         // enabled but unresolved (spec/formatter.md section 2), so the
         // fixed-point check records include statements without reading
@@ -147,7 +164,7 @@ fn stabilize(module: &Module, style: Style) -> (String, Option<FormatError>) {
         }
         current = next;
     }
-    (current, failure)
+    (current, failure.or(Some(FormatError::DidNotConverge)))
 }
 
 /// Format a module in the requested style. `Preserve` uses the style the
@@ -167,7 +184,11 @@ pub fn format(module: &Module, style: Style) -> String {
         return module.source_text.clone();
     }
     let (out, failure) = stabilize(module, style);
-    if failure == Some(FormatError::OutputDoesNotParse) && !module.source_text.is_empty() {
+    if matches!(
+        failure,
+        Some(FormatError::OutputDoesNotParse | FormatError::DidNotConverge)
+    ) && !module.source_text.is_empty()
+    {
         // A canonical rendering that would not re-parse is not a
         // meaning-preserving display form (LANG-I-003). At the parser's
         // nesting bound the formatter's own grouping can push a valid
@@ -2084,6 +2105,22 @@ fn escape_interp_literal(s: &str) -> String {
 /// becoming `\\"` and corrupting the content on reparse).
 fn escape_ml_literal(s: &str) -> String {
     escape_interp_literal(s)
+}
+
+#[cfg(test)]
+mod convergence_tests {
+    use super::*;
+
+    #[test]
+    fn exhausting_the_search_refuses_instead_of_returning_unstable_text() {
+        // A zero-pass limit exercises the exhaustion branch directly: the
+        // formatter must say it did not converge, never return `Ok`
+        // (SOLID-100). A normal document still converges.
+        let module = crate::parse("x = 1\n", "fmt-converge").expect("parse");
+        let (_, failure) = stabilize_with_limit(&module, Style::Indent, 0);
+        assert_eq!(failure, Some(FormatError::DidNotConverge));
+        assert!(try_format(&module, Style::Indent).is_ok());
+    }
 }
 
 /// Escape a rendered sub-expression for embedding inside a double-quoted

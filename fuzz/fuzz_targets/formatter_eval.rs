@@ -30,11 +30,23 @@ fuzz_target!(|data: &[u8]| {
     engine.budget.max_wall_ms = active_core::eval::UNLIMITED;
     let before = engine.evaluate(&module);
     let after = engine.evaluate(&reparsed);
-    if let (Ok((before, _)), Ok((after, _))) = (before, after) {
-        assert_eq!(
-            active_core::convert::value_to_json(&before),
-            active_core::convert::value_to_json(&after),
-            "formatting changed the evaluated value"
-        );
+    match (before, after) {
+        (Ok((before, _)), Ok((after, _))) => {
+            assert_eq!(
+                active_core::convert::value_to_json(&before),
+                active_core::convert::value_to_json(&after),
+                "formatting changed the evaluated value"
+            );
+        }
+        // A formatter that turns a valid document into one that does not
+        // evaluate (or the reverse) changed its meaning. Silence here
+        // would let exactly that breakage pass (SOLID-071).
+        (Ok(_), Err(error)) => {
+            panic!("formatting broke evaluation of {formatted:?}: {error}")
+        }
+        (Err(_), Ok(_)) => {
+            panic!("formatting made an unevaluable document evaluate: {formatted:?}")
+        }
+        (Err(_), Err(_)) => {}
     }
 });

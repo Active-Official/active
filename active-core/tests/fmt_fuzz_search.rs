@@ -33,6 +33,34 @@ fn check(src: &str) -> Result<(), String> {
                 "{style:?} not idempotent: once={once:?} twice={twice:?} from {src:?}"
             ));
         }
+        // The fuzz target's meaning check (SOLID-071): an evaluation that
+        // succeeds on one side and fails on the other is breakage, never a
+        // silent skip.
+        let mut engine = active_core::Engine::hermetic();
+        engine.budget = active_core::Budget::trusted();
+        engine.budget.max_wall_ms = active_core::eval::UNLIMITED;
+        match (engine.evaluate(&module), engine.evaluate(&reparsed)) {
+            (Ok((before, _)), Ok((after, _))) => {
+                if active_core::convert::value_to_json(&before)
+                    != active_core::convert::value_to_json(&after)
+                {
+                    return Err(format!(
+                        "{style:?} changed the evaluated value: {once:?} from {src:?}"
+                    ));
+                }
+            }
+            (Ok(_), Err(error)) => {
+                return Err(format!(
+                    "{style:?} broke evaluation: {once:?} from {src:?}: {error}"
+                ));
+            }
+            (Err(_), Ok(_)) => {
+                return Err(format!(
+                    "{style:?} made an unevaluable document evaluate: {once:?} from {src:?}"
+                ));
+            }
+            (Err(_), Err(_)) => {}
+        }
     }
     Ok(())
 }

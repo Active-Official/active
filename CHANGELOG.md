@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: formatter evaluation checks fail visibly, and non-convergence refuses (SOLID-071, SOLID-100)
+
+The `formatter_eval` fuzz target compared values only when both
+evaluations succeeded, so a formatter that broke evaluation passed. It
+(and the deterministic search) now fails when the input evaluates and
+the formatted output does not, or the reverse; both failing stays
+accepted as invalid-either-way. `stabilize` exhausted its 16 passes and
+returned `Ok` with unstable text; exhaustion is now
+`FormatError::DidNotConverge`, refused by `try_format` and mapped by
+the FFI. The display form falls back to the authored bytes. A unit test
+exercises the exhaustion branch with a zero-pass limit.
+
 ### Fix: underscores are refused in the fractional part (SOLID-070)
 
 The lexer stripped `_` anywhere in a numeric token, so `1.2_3` parsed as

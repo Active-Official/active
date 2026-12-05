@@ -1431,7 +1431,8 @@ pub unsafe extern "C" fn active_format(
                             ACTIVE_ERR_UNRESOLVED_REF
                         }
                         active_core::fmt::FormatError::OutputDoesNotParse
-                        | active_core::fmt::FormatError::HealingRequired => ACTIVE_ERR_PARSE,
+                        | active_core::fmt::FormatError::HealingRequired
+                        | active_core::fmt::FormatError::DidNotConverge => ACTIVE_ERR_PARSE,
                     };
                     set_last(code);
                     std::ptr::null_mut()

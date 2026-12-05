@@ -9,10 +9,12 @@ Secrets (taint end to end, redacted exports), evaluation integrity
 
 ## Trust boundaries
 
-- Documents are untrusted input; the evaluator is hermetic (no shell,
-  network, filesystem) and budgeted (nodes, depth, size, wall-clock).
-- Includes load from the filesystem (or host callbacks across FFI) with
-  parent-escape controls and optional signature trust sets.
+- The **main document** is trusted input: the caller invoked the
+  toolchain directly. **Includes and overlays are untrusted by default**
+  unless signed (§4) or explicitly reviewed; they load from the
+  filesystem (or host callbacks across FFI) with parent-escape controls.
+  Every document is still hermetic (no shell, network, filesystem) and
+  budgeted (nodes, depth, size, wall-clock).
 - Environment values come from a trusted operator; secret material travels
   only through `secret()`/`secret.env()`, never plain bindings.
 

@@ -11,10 +11,10 @@ protection regresses. "Residual" = accepted risk written in the model itself.
 |---|---|
 | Secret values never in exports | Test: `convert.rs::export_redacts_secrets_uniformly`, `redaction_paths.rs::json_yaml_toml_exports_redact`, `proptest_invariants.rs::secrets_never_leak_into_exports`, ported accept fixtures (canonical JSON carries only markers) |
 | Secret values never in diagnostics/errors | Test: `secrets.rs::diagnostics_audit_never_shows_raw_secrets`, `convert.rs::import_hard_errors_withhold_source_excerpts` |
-| Never in logs | Test by construction: the only stdout/stderr paths are CLI diagnostic messages (covered above) and evaluated outputs (covered above); no tracing/log framework exists in the workspace |
+| Never in logs | Test: recorded traces (L-P51, `active-core/src/debug.rs`) redact identities with the shared segment/token rule and render value-free labels; `debug.rs` covers short/long/control secret cases and the envelope. No other tracing/log framework exists in the workspace, so stdout/stderr remain CLI diagnostics and evaluated outputs (covered above) |
 | Never in hover/hints/docs/graphs | Test: `lsp.rs::hover_redacts_secrets`, `redaction.rs` (completions, inlay, diagnostics, code actions, graph snapshot/impact/why), `redaction_paths.rs::docgen_all_formats_redact`, `graph.rs` name-only labels, `cli.rs` doc/graph goldens |
 | Never in lockfiles | Test: `lock.rs::manifest_records_plain_secret_and_unset_vars` (hash only), `transitive_secret_flows_are_secret_bound` |
-| Never in generated bindings | Test: generators render types, never values (`generate.rs`); schema authors cannot inject values (model §3.4) |
+| Never in generated bindings | Test: generators render types plus the schema's declared static defaults (`generate.rs`); material defaults are omitted or key-redacted (SOLID-011, `converters.md` §7); a schema injects only values it declares (model §3.4) |
 | Config integrity (hashes) | Test: `lock.rs` content-hash stability (`redacted tree, same hash` case) |
 | Overlay signatures | Test: `sign.rs` + `cli.rs::keygen_sign_verify_round_trip` |
 | Provenance accuracy | Test: `lock.rs` manifest shape (plain/secret/unset, includes, profile) |
@@ -29,7 +29,7 @@ protection regresses. "Residual" = accepted risk written in the model itself.
 | Private includes never leak bindings | Test: `includes.rs` (private cases) |
 | Signed root document and includes with `--trust-keys` (E032; LANG-C-007 covers the root, C-052 the includes) | Test: `sign.rs` (`the_root_document_is_verified_against_the_trust_set`), CLI trust-keys paths |
 | Patches overlapping `@ai_immutable` fail | Test: `annotations.rs::immutable_keys_reject_all_patch_ops` |
-| Schemas constrain, never inject | Test: `schema.rs` + `generate.rs` (defaults render, dynamic bounds skipped) |
+| Schemas inject only the values they declare | Test: `validation.rs` resilient default/rename/coercion coverage (declared values appear in the output; strict mode injects nothing) and `schema.rs` + `generate.rs` (defaults render, dynamic bounds skipped) |
 | AI writes go through validated parses | Test: `prompts.rs` + `prompts/runner/validate.py` gate |
 
 ## 3. Accepted residual risks (written in the model, not defended further)

@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: threat model states schema-injected values and trace coverage (SOLID-035, SOLID-116)
+
+The schema-author trust row said schemas "never inject values", but
+resilient mode injects the defaults a schema declares and applies
+declared renames/coercions, all visible in the output and redacted when
+material; strict mode injects nothing. The row (and the generated-bindings
+row) now says a schema injects only the values it declares. The summary's
+blanket "documents are untrusted" now matches the model: the main
+document is trusted (the caller invoked the toolchain), includes and
+overlays are untrusted unless signed or reviewed, and every document
+stays hermetic and budgeted. The coverage doc's "no tracing framework"
+claim is replaced by the L-P51 trace surface (`debug.rs`) and its
+redaction tests; the "schemas never inject" coverage row is corrected
+too.
+
 ### Docs: sandbox determinism qualified by the wall budget (SOLID-034)
 
 `spec/sandbox.md` said a sandboxed evaluation reads no clock and promised

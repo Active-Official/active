@@ -25,7 +25,7 @@ Read with spec/reproducibility.md (provenance, lockfiles).
 | Document author (main file) | Trusted | Invoked the toolchain directly. |
 | Include / overlay author | **Untrusted by default** | Shared libraries, vendored files, fetched snippets. Trusted only via signatures (§4) or explicit review. |
 | Environment operator | Trusted for values, audited by name | Supplies env at deploy; every read is named in the manifest. Must route sensitive inputs through `secret()` — plain-env values record verbatim. |
-| Schema author | Trusted for types, not for data | Schemas constrain but never inject values. |
+| Schema author | Trusted for types and for the values it declares | Schemas constrain; in resilient mode they may inject the values they declare (default fills) and apply declared renames/coercions. Those values appear in the output and are redacted when material (SOLID-011); strict mode injects nothing. |
 | AI agents (generator/editor) | Constrained | Prompt pack (C-053) + read-only queries (graph, hover); writes go through validated parses. |
 
 ## 3. Attack surfaces and mitigations
@@ -116,8 +116,10 @@ value size) fail closed (X001–X006) in both modes. Fuzzing
 
 - Lockfiles bind content hash + provenance + toolchain version;
   drift changes the hash.
-- `ACTIVE generate` output is data-derived; schema authors cannot
-  inject values (defaults render; dynamic bounds skipped).
+- `ACTIVE generate` output is data-derived: it carries types and the
+  schema's declared static defaults (values the schema author declares);
+  material defaults are omitted or redacted (SOLID-011); dynamic bounds
+  are skipped.
 - Crates.io provenance and signed release binaries are C-056.
 
 ### 3.5 Signature scope

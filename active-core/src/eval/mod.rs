@@ -601,10 +601,11 @@ pub struct Engine {
     /// identity only. Tainted blobs never retain payloads either way.
     pub materialise_blobs: bool,
     /// The version of the reader THIS host acts as (`"1.4.0"`), when the
-    /// host declares one. `min_reader`/`min_writer` are advisory without
-    /// it; with it, a document whose `min_reader` is above this version
-    /// is refused with T007 (LANG-B-021). The C ABI does not carry a host
-    /// version, so FFI hosts leave this `None` until a future ABI major.
+    /// host declares one. A document whose `min_reader` is above this
+    /// version is refused with T007 (LANG-B-021); when this is `None` the
+    /// running library is the reader, so the same refusal applies. The C
+    /// ABI does not carry a host version, so FFI hosts leave this `None`
+    /// and evaluate with the running library as their reader.
     pub reader_version: Option<String>,
     /// Read-only taint probe: materialise payloads but do not charge
     /// the per-alias payload copy. Analysis surfaces (inspect, taint
@@ -640,10 +641,10 @@ impl Default for Engine {
     }
 }
 
-/// Version floors (spec/schema-evolution.md §1): when the host declares
-/// its reader version, a document whose `min_reader` is above it is
-/// refused with T007. Without a declared version the floors stay
-/// advisory (LANG-B-021).
+/// Version floors (spec/schema-evolution.md §1): a document whose
+/// `min_reader` is above the reader is refused with T007. The reader is
+/// the host's declared version, or the running library's version when
+/// the host declares none (LANG-B-021).
 fn check_reader_floor(module: &Module, reader: &str) -> Result<(), EvalError> {
     let Some(root) = module.schema else {
         return Ok(());

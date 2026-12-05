@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: state the enforced reader-floor rule everywhere (SOLID-115)
+
+The T007 catalog row, the `Engine.reader_version` field doc, the
+`check_reader_floor` doc, the CLI `--reader-version` help, the T007
+explain guidance, and the reader-floor test header still called the
+floors advisory when the host declares no version. The spec and the
+evaluator enforce them with the running library as the reader, so every
+passage now says that. The Debug command's orphaned budget help text is
+restored to its budget field, and `docs_contract.rs` pins the corrected
+rule across all six surfaces.
+
 ### Docs: map every spec chapter to its tests (SOLID-113)
 
 `docs/spec-test-matrix.md` claimed that no chapter lacked an entry while

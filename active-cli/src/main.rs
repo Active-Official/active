@@ -525,7 +525,8 @@ enum Commands {
         sandbox: Option<String>,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// with T007; without the flag the running library is the
+        /// reader, so the same refusal applies
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
@@ -561,7 +562,8 @@ enum Commands {
         trace: bool,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// with T007; without the flag the running library is the
+        /// reader, so the same refusal applies
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
@@ -655,7 +657,8 @@ enum Commands {
         profile: Option<String>,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// with T007; without the flag the running library is the
+        /// reader, so the same refusal applies
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
@@ -779,14 +782,14 @@ enum Commands {
         allow_parent_escapes: bool,
         /// Resource limits for stepping, replay, and reduction; pass
         /// the same limits the audited run used to reproduce its hash
+        #[command(flatten)]
+        budget: BudgetArgs,
         /// Declare this host's reader version (`major.minor.patch`).
-        /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// Replay and stepping use the running library as the reader,
+        /// so the flag does not change this command's checks
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
-        #[command(flatten)]
-        budget: BudgetArgs,
         /// Verify the root document and its includes against a
         /// trusted-keys file (E032; C-052 signed includes, LANG-C-007
         /// root). Before LANG-C-007 this covered includes only.
@@ -841,9 +844,8 @@ enum Commands {
         #[arg(long)]
         trust_keys: Option<PathBuf>,
         /// Declare this host's reader version (`major.minor.patch`).
-        /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
-        /// (spec/schema-evolution.md §1).
+        /// This command does not evaluate the document, so no reader
+        /// floor check runs (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
         #[command(flatten)]
@@ -866,9 +868,8 @@ enum Commands {
         #[arg(long)]
         trust_keys: Option<PathBuf>,
         /// Declare this host's reader version (`major.minor.patch`).
-        /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
-        /// (spec/schema-evolution.md §1).
+        /// This command does not evaluate the document, so no reader
+        /// floor check runs (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
         #[command(flatten)]
@@ -1054,7 +1055,8 @@ enum Commands {
         profile: Option<String>,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// with T007; without the flag the running library is the
+        /// reader, so the same refusal applies
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
@@ -1085,7 +1087,8 @@ enum Commands {
         trust_keys: Option<PathBuf>,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// with T007; without the flag the running library is the
+        /// reader, so the same refusal applies
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
@@ -1119,7 +1122,8 @@ enum Commands {
         profile: Option<String>,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
-        /// with T007; without the flag the floors stay advisory
+        /// with T007; without the flag the running library is the
+        /// reader, so the same refusal applies
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,

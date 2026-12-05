@@ -1,9 +1,9 @@
 //! Reader-version floors (LANG-B-021).
 //!
 //! A host that declares its reader version gets a hard T007 refusal when a
-//! document's `min_reader` is above it; a host that declares nothing keeps
-//! the documented advisory behaviour. `min_writer` stays advisory: it
-//! constrains writers, not readers.
+//! document's `min_reader` is above it; a host that declares nothing uses
+//! the running library as its reader, so the same refusal applies.
+//! `min_writer` stays advisory: it constrains writers, not readers.
 
 use active_core::{parse, Engine};
 

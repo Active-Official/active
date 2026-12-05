@@ -205,6 +205,41 @@ fn the_spec_test_matrix_covers_every_chapter() {
 }
 
 #[test]
+fn the_reader_floor_docs_state_the_enforced_rule() {
+    let diagnostics = read("docs/diagnostics.md");
+    let row = diagnostics
+        .lines()
+        .find(|line| line.starts_with("| T007 |"))
+        .expect("docs/diagnostics.md has a T007 row");
+    assert!(
+        !row.contains("advisory"),
+        "the T007 row still calls the floors advisory: {row}"
+    );
+    assert!(
+        row.contains("running library"),
+        "the T007 row must say an undeclared host uses the running library: {row}"
+    );
+
+    // Every surface that states the rule must state the enforced one.
+    for doc in [
+        "docs/diagnostics.md",
+        "spec/schema-evolution.md",
+        "active-core/tests/reader_floor.rs",
+        "active-core/src/eval/mod.rs",
+        "active-core/src/convert/explain.rs",
+        "active-cli/src/main.rs",
+    ] {
+        let text = read(doc);
+        for stale in ["floors stay advisory", "floors are advisory"] {
+            assert!(
+                !text.contains(stale),
+                "{doc} still says `{stale}`; the spec and code enforce the floors"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_release_checklist_points_at_the_record() {
     let checklist = read("docs/release-checklist.md");
     assert!(

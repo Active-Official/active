@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: scope the zero-means-default rule to library bounds (SOLID-106)
+
+`spec/budgets.md` said a zero field means the shipped default while
+another passage equated `UNLIMITED` with a CLI `--max-wall-ms 0`. The
+CLI's zero spelling is deliberate and load-bearing: only a flag can be
+absent, so the CLI maps an absent flag to the default and an explicit
+`0` to the sentinel; the library struct has no absent state, so a zero
+field resolves to the default. The chapter now names the scope
+explicitly (library field vs CLI flag vs FFI, which has no unlimited)
+and keeps the existing code and `UNLIMITED` value.
+
 ### Fix: import field names stay unique after renames and stringification (SOLID-104, SOLID-105)
 
 The JSON Schema importer's contextual `schema` → `schema_` rename ran

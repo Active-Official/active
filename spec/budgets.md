@@ -130,11 +130,13 @@ load-independent ceiling; the clock is the host-dependent backstop. A trip
 there reports **X002** (`BudgetKind::WallClock`) rather than E029, because
 the pass runs inside the evaluation pipeline, and it is excluded from the
 determinism contract for the same reason as every other clock check (§3).
-An explicitly unlimited wall clock (`UNLIMITED`, i.e. `--max-wall-ms 0` on
-the CLI) hands the pass no deadline at all, so the pass spends no clock read
-on that path. The pass always sees a resolved budget: a library `Budget`
-zero field has already become the shipped default at the evaluation
-boundary, so a zero can never reach the pass as "no deadline" (§2).
+An explicitly unlimited wall clock (`UNLIMITED`; a CLI `--max-wall-ms 0`
+maps to that sentinel) hands the pass no deadline at all, so the pass spends
+no clock read on that path. The pass always sees a resolved budget: a
+library `Budget` field of zero has already become the shipped default at the
+evaluation boundary, so a library zero can never reach the pass as "no
+deadline" (§2). The two spellings are distinct: the CLI flag has an
+absent/0 distinction, the library struct does not.
 
 The rule generalises. **Sugar desugars after parsing and before the budget
 preflight, and the desugared tree is what every budget and the runtime
@@ -148,15 +150,17 @@ else — no clone, and no new nodes.
 
 ## 2. The seven runtime limits
 
-`Engine` carries a public `Budget`. A zero field means the shipped default,
-not unlimited: `Budget::resolve()` replaces zeros with `Budget::default()`'s
-value at every evaluation boundary, so no one disables a ceiling with a
-zeroed struct by accident. Disabling a limit is explicit -
-`Budget::unlimited()` (the `eval::UNLIMITED` sentinel, `u64::MAX`) - and the
-same meaning holds on every surface: the library resolves zeros identically,
-the FFI's `ActiveBudget` treats `0` as the shipped default (a test pins it),
-and the CLI's `--max-*` flags use the default when absent and the sentinel
-when the user passes an explicit `0`:
+`Engine` carries a public `Budget`. A **library `Budget` field** of zero
+means the shipped default, not unlimited: `Budget::resolve()` replaces zeros
+with `Budget::default()`'s value at every evaluation boundary, so no one
+disables a ceiling with a zeroed struct by accident. Disabling a limit is
+explicit - `Budget::unlimited()` (the `eval::UNLIMITED` sentinel,
+`u64::MAX`). The surfaces keep one rule with different spellings, because
+only the CLI can see "absent": the library resolves a zero field to the
+default, the FFI's `ActiveBudget` treats `0` as the shipped default (a test
+pins it) and has no unlimited, and the CLI's `--max-*` flags use the default
+when absent and map an explicit `0` to the sentinel (the documented
+opt-out):
 
 | Field | Code | Default | Rationale |
 |---|---|---|---|

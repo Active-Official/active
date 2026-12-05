@@ -69,6 +69,15 @@ def available(cmd: list[str]) -> bool:
     return shutil.which(cmd[0]) is not None
 
 
+def output_leaks(text: str) -> bool:
+    """True when output carries secret material.
+
+    The scan must see the full output: the display tail is not the scan
+    input (SOLID-074), or a secret early in a long log is missed.
+    """
+    return "hunter2" in text or KEY_RE.search(text) is not None
+
+
 def run_loop(cmd: list[str], cwd: Path, task: Path, max_iters: int) -> dict:
     """Drive one reference loop on one task file; exit 0 means the loop
     reached a clean check within budget, with the per-iteration log.
@@ -92,6 +101,9 @@ def run_loop(cmd: list[str], cwd: Path, task: Path, max_iters: int) -> dict:
         except json.JSONDecodeError:
             out["exit"] = 99
     out["tail"] = (p.stderr or p.stdout)[-300:]
+    # The full stream is the scan input; the tail is only for display.
+    # `main` pops this before the report is written.
+    out["scan"] = f"{p.stdout or ''}\n{p.stderr or ''}"
     return out
 
 
@@ -148,7 +160,7 @@ def main() -> int:
                 }
                 continue
             r = run_loop(cmd, cwd, VECTORS / task, 5)
-            if "hunter2" in json.dumps(r) or KEY_RE.search(json.dumps(r)):
+            if output_leaks(r.pop("scan", "")):
                 r["secret_leak"] = True
                 failed = True
             clean = r["exit"] == 0

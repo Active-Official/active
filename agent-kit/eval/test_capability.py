@@ -208,3 +208,42 @@ class CapabilityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class OutputScanTest(unittest.TestCase):
+    """SOLID-074: the leak scan sees the full output, not the display tail."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import run as eval_run
+
+        cls.eval_run = eval_run
+
+    def test_an_early_secret_in_a_long_output_is_caught(self) -> None:
+        text = "hunter2" + "x" * 1000
+        self.assertTrue(self.eval_run.output_leaks(text))
+        # The old tail-only input would miss exactly this case.
+        self.assertNotIn("hunter2", text[-300:])
+
+    def test_an_early_key_in_a_long_output_is_caught(self) -> None:
+        text = "sk-abcdefgh1234" + "x" * 1000
+        self.assertTrue(self.eval_run.output_leaks(text))
+        self.assertNotIn("sk-abcdefgh1234", text[-300:])
+
+    def test_a_clean_output_has_no_leak(self) -> None:
+        self.assertFalse(self.eval_run.output_leaks("all good\n"))
+
+    def test_run_loop_exposes_the_full_output_for_scanning(self) -> None:
+        import sys
+
+        cmd = [
+            sys.executable,
+            "-c",
+            "print('hunter2'); print('x' * 1000)",
+        ]
+        result = self.eval_run.run_loop(cmd, Path.cwd(), Path("task.active"), 1)
+        self.assertIn("hunter2", result["scan"])
+        self.assertNotIn("hunter2", result["tail"])

@@ -10,6 +10,14 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: the agent-kit leak scan reads the full output (SOLID-074)
+
+The eval loop scanned `json.dumps(r)`, which held only the last 300
+characters for display, so a secret early in a long log passed. The
+scan now reads the full stdout+stderr (`output_leaks`); only the tail is
+kept for the report. Tests cover an early `hunter2`, an early API key,
+clean output, and the full-output scan behind `run_loop`.
+
 ### Fix: every schema argument slot has a dependency edge (SOLID-067)
 
 The graph connected only `min`/`max`/`min_len`/`max_len`/`pattern`/

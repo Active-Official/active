@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: FFI rejects the unlimited wall sentinel in trusted mode (SOLID-024)
+
+`apply_budget`'s trusted branch short-circuited the tighten check, so
+`max_wall_ms = u64::MAX` (the library's `eval::UNLIMITED` sentinel) was
+accepted as an effectively unlimited clock although the struct doc says it
+is rejected and `spec/budgets.md` states the C boundary has no
+"unlimited". The sentinel is now refused explicitly in both modes before
+the trusted branch; trusted mode still raises the wall clock to a concrete
+value. `docs/FFI.md` previously documented `u64::MAX` as the way to
+disable the wall clock; it now matches the spec and the code (old text:
+"setting it to `u64::MAX` is the explicit way to disable that one limit";
+new: the sentinel is rejected at this boundary in both modes).
+
 ### Audit: compat reports `requires` and deprecation changes (SOLID-023)
 
 The compatibility checker ignored `requires` and `deprecated`. A new

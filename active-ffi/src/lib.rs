@@ -677,9 +677,16 @@ fn apply_budget(
         }
     };
     // Trusted mode is the documented way to extend the wall clock, and the
-    // only field it may raise; counts and sizes stay tighten-only.
+    // only field it may raise; counts and sizes stay tighten-only. The
+    // library's `eval::UNLIMITED` sentinel (`u64::MAX`) is never accepted
+    // at this boundary in either mode (spec/budgets.md: the C boundary
+    // deliberately has no "unlimited"), so trusted mode must pass a
+    // concrete ceiling below it (SOLID-024).
     let wall = if b.max_wall_ms == 0 {
         cur.max_wall_ms
+    } else if b.max_wall_ms == active_core::eval::UNLIMITED {
+        set_last(ACTIVE_ERR_BAD_BUDGET);
+        return Err(ACTIVE_ERR_BAD_BUDGET);
     } else if trusted || b.max_wall_ms <= cur.max_wall_ms {
         b.max_wall_ms
     } else {

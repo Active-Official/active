@@ -258,3 +258,30 @@ fn a_non_null_options_pointer_is_validated_never_ignored() {
         (api.module_free)(handle);
     }
 }
+
+#[test]
+fn the_unlimited_wall_sentinel_is_rejected_in_both_modes() {
+    // SOLID-024: `u64::MAX` is the library's internal unlimited sentinel;
+    // the C boundary deliberately has no "unlimited" and must refuse it,
+    // trusted mode included.
+    let Some(api) = load() else {
+        eprintln!("SKIP: cdylib absent (build the crate first)");
+        return;
+    };
+    unsafe {
+        for trusted in [0u32, 1] {
+            let opts = Options::new(trusted);
+            let handle = parse(&api, &opts);
+            assert!(!handle.is_null(), "trusted={trusted}: parse");
+            let mut max = Budget::shipped();
+            max.max_wall_ms = u64::MAX;
+            let value = (api.eval)(handle, &max);
+            assert!(
+                value.is_null(),
+                "trusted={trusted}: u64::MAX must be refused, not read as unlimited"
+            );
+            assert_eq!((api.last_error)(), BAD_BUDGET, "trusted={trusted}");
+            (api.module_free)(handle);
+        }
+    }
+}

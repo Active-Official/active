@@ -36,9 +36,10 @@ Evaluate: `active_eval(module, budget: *const ActiveBudget) ->
 *mut ActiveValue` (null on error). A null budget pointer selects shipped
 defaults; a non-null budget may only TIGHTEN them (LANG-G-008): a zero
 field keeps the current limit, a non-zero field must be no larger than it,
-and `u64::MAX` is rejected like any other loosening. The one exception is
-the wall clock under trusted mode (the parse options flag below); count and
-size limits stay tighten-only in both modes.
+and `u64::MAX` is rejected in both modes (the C boundary deliberately has
+no "unlimited"; `eval::UNLIMITED` is a library-only sentinel). Trusted
+mode may raise the wall clock to a concrete value; count and size limits
+stay tighten-only in both modes.
 
 Validate against the in-file schema without returning values (G-015):
 `active_validate(module, budget) -> *mut ActiveDiagnosticSet`. Runs the single shipped validator and keeps
@@ -156,7 +157,7 @@ typedef struct {
   uint64_t max_depth;     /* 0 keeps current; else must be <= current */
   uint64_t max_array_len; /* 0 keeps current; else must be <= current */
   uint64_t max_keys;      /* 0 keeps current; else must be <= current */
-  uint64_t max_wall_ms;   /* 0 keeps current; trusted mode may raise it */
+  uint64_t max_wall_ms;   /* 0 keeps current; trusted may raise (not u64::MAX) */
   uint64_t max_value_size;      /* 0 keeps current; else <= current */
   uint64_t max_total_value_size;/* 0 keeps current; else <= current */
 } ActiveBudget;
@@ -166,9 +167,10 @@ Shipped defaults equal the CLI profile (nodes 100000, depth 256, array
 100000, keys 100000, wall 100 ms, value 10 MB, total 100 MB). The current
 limit for a check/eval is the engine's shipped profile, so a host can lower
 a limit but never lift one. Trusted mode (the `trusted` flag on the parse
-options struct) may raise the wall clock, and only the wall clock; setting
-it to `u64::MAX` is the explicit way to disable that one limit. Count and
-size limits cannot be disabled through this struct in either mode.
+options struct) may raise the wall clock, and only the wall clock, to a
+concrete value; `u64::MAX` (the library's internal unlimited sentinel) is
+rejected at this boundary in both modes. Count and size limits cannot be
+disabled through this struct in either mode.
 
 ## 5. Allocator model A (F-003, chosen for all of 1.x)
 

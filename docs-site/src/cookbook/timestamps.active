@@ -1,0 +1,10 @@
+schema = {
+  expires_at = String(pattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"),
+  expires_at_epoch = Int,
+  now_epoch = Int,
+}
+expires_at = "2026-10-19T12:00:00Z"
+expires_at_epoch = 1792411200
+now_epoch = 1792400000
+live = expires_at_epoch > now_epoch
+same = expires_at == "2026-10-19T12:00:00Z"

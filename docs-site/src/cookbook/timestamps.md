@@ -19,12 +19,42 @@ promise, without the type system paying for calendars.
 
 ## Ordering and arithmetic
 
-Same-format UTC stamps order lexicographically (`"2024-..."` sorts
-before `"2025-..."`), which covers expiry and rotation checks. Keep one
-format per field (document it in `@intent`); mixed formats do not order.
+Active compares numbers, durations, and same-unit quantities; it does
+not order strings. `"2024-..." < "2025-..."` is refused with
+`T001: type error: unsupported binary op Lt on string and string`, so
+a stamp is for display, validation, and equality (`==`), never for
+ordering.
+
+Compare instants through an integer epoch that travels with the stamp:
+
+```active
+schema = {
+  expires_at = String(pattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"),
+  expires_at_epoch = Int,
+  now_epoch = Int,
+}
+expires_at = "2026-10-19T12:00:00Z"
+expires_at_epoch = 1792411200
+now_epoch = 1792400000
+live = expires_at_epoch > now_epoch
+same = expires_at == "2026-10-19T12:00:00Z"
+```
+
+The producer writes both fields, and `@intent` should say they are the
+same instant. Expiry and rotation decisions compare the integers; the
+string stays the human-readable, pattern-checked record. Keep one
+format per field (document it in `@intent`); mixed formats do not
+compare.
+
 Durations stay first-class (`30s`, `5m`) for everything time math
-touches: deadlines are durations after a stamped start, never instant
-arithmetic.
+touches: a deadline is a duration after a stamped start, never instant
+arithmetic, and a duration compares with another duration in the same
+unit family:
+
+```active
+ttl = 45m
+healthy = ttl > 0s
+```
 
 ## Why not a type
 

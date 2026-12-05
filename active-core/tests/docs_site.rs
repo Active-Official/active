@@ -154,6 +154,30 @@ fn feature_flags_sample() {
 }
 
 #[test]
+fn timestamp_cookbook_compares_epochs() {
+    let path = site_root().join("cookbook").join("timestamps.active");
+    let v = eval_file(&path);
+    assert_eq!(v["expires_at"], "2026-10-19T12:00:00Z");
+    assert_eq!(v["expires_at_epoch"], 1792411200);
+    assert_eq!(v["live"], true);
+    assert_eq!(v["same"], true);
+
+    // The prose fence and the executable sample must not drift, and the
+    // prose must name the refusal a string comparison produces.
+    let prose = std::fs::read_to_string(site_root().join("cookbook").join("timestamps.md"))
+        .expect("timestamps.md is readable");
+    let src = std::fs::read_to_string(&path).expect("timestamps.active is readable");
+    assert!(
+        prose.contains(src.trim()),
+        "the timestamps cookbook fence must match timestamps.active"
+    );
+    assert!(
+        prose.contains("unsupported binary op Lt on string and string"),
+        "the cookbook must name the T001 a string comparison produces"
+    );
+}
+
+#[test]
 fn multi_region_selects_eu_west() {
     let v = eval_file(&site_root().join("cookbook").join("multi-region.active"));
     assert_eq!(v["server"]["host"], "eu-west.example.com");

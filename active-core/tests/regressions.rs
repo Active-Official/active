@@ -378,6 +378,25 @@ fn mixed_ordering_is_exact_above_two_to_the_53() {
 }
 
 #[test]
+fn strings_have_equality_but_no_ordering() {
+    // L-020: a timestamp string is compared by equality, never by
+    // ordering. Ordering falls through to T001, so the cookbook compares
+    // epoch integers instead. A future string-ordering proposal must
+    // update this test and the cookbook together.
+    let json = eval_json("[t]\na = \"x\" == \"x\"\nb = \"x\" != \"y\"\n");
+    assert!(json.contains("\"a\": true"), "{json}");
+    assert!(json.contains("\"b\": true"), "{json}");
+    for op in ["<", "<=", ">", ">="] {
+        let src = format!("[t]\na = \"2024-01-01\" {op} \"2025-01-01\"\n");
+        let module = parse(&src, "regression").expect("must parse");
+        let err = Engine::new()
+            .evaluate(&module)
+            .expect_err("strings do not order");
+        assert_eq!(err.code(), "T001", "{op}: {err}");
+    }
+}
+
+#[test]
 fn division_by_zero_float_refuses() {
     // Float division by zero is refused. A NaN is still reachable through
     // overflow arithmetic (infinity minus infinity); there, ordering is

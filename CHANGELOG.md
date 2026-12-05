@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: compare timestamps by epoch, never by string order (SOLID-117)
+
+The timestamps cookbook told readers that same-format UTC stamps order
+lexicographically. Active orders numbers, durations, and same-unit
+quantities only: `"2024-..." < "2025-..."` is T001. The cookbook now
+shows the supported pattern (an integer epoch carried beside the
+pattern-checked stamp) and a duration window, states the T001 refusal,
+and ships as an executable `timestamps.active` sample. `docs_site.rs`
+keeps the prose fence and the sample identical and asserts the values;
+`regressions.rs` pins string equality with no ordering for all four
+comparison operators.
+
 ### Docs: record the trace reader authority in threat coverage (SOLID-116)
 
 The trust split (main document trusted, includes and overlays untrusted

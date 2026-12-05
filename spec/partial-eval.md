@@ -17,8 +17,11 @@ spellings for the projection yet are **not** cone-resolvable: they keep
 the pre-L-P40 whole-document walk, so the printed value is the correct
 projection while the reported cost model and charge describe the whole
 document. This is the behaviour the interchange profile states
-(§4b) and the cone resolver implements. An unknown or malformed path
-fails closed naming the path.
+(§4b) and the cone resolver implements. The fallback is announced with
+**W020**, naming the spelling and the reason (indexed, binding,
+malformed, or not a document key) — it is never silent. W020 is
+informational, so a valid projection still exits 0. An unknown or
+malformed path fails closed naming the path.
 
 Demand is an explicit input (L-P40 §4–§5). `--path` selects the
 demand `Cone(P)`; `--whole-document` selects `Demand::All`, the
@@ -63,8 +66,9 @@ pre-L-P40 whole-tree walk, and is the compatibility door on `eval`,
   subtrees serialize small by construction.
 - Limitation: the closure resolver narrows the demand for table paths
   only. An indexed path (`a.b[2]`) does not resolve to a cone, so the
-  run falls back to `Demand::All` — the charge is whole-document while
-  the emitted value is still the correct projection at `P`. A
+  run falls back to `Demand::All` with W020 — the charge is
+  whole-document while the emitted value is still the correct projection
+  at `P`. A
   top-level `let` name is not a document key and is not projectable by
   `--path`; referencing it from a document key reads it.
 - The FFI equivalent is `active_value_project(value, path, len)`:

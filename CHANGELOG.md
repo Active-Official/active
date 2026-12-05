@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: a non-cone demand announces its whole-document fallback (SOLID-044)
+
+`evaluate_demanded` silently replaced an indexed path, a top-level
+binding name, a malformed path, or a missing key with a whole-document
+run, so the caller could not learn which spellings the cone resolver
+accepts. The fallback stays (the projection is identical), and the run
+now carries W020 naming the spelling and the reason. W020 is
+informational, like W018, so a valid projection keeps exit status 0;
+`eval --path` and `inspect --path` print it on stderr. Tests cover
+indexed, nested-indexed, binding, malformed, and missing-key paths, the
+plain dotted path that stays a cone, and the CLI surfaces.
+
 ### Fix: `requires` trigger resolution is presence-first in the cone (SOLID-138)
 
 `requires_target_materialised` checked every candidate spelling with

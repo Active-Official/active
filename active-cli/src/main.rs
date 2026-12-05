@@ -1995,11 +1995,23 @@ fn run_inspect(
             } else {
                 active_core::Demand::Cone(path.to_string())
             };
-            let (value, _, layers, merges, seeds) = evaluation_engine
+            let (value, diagnostics, layers, merges, seeds) = evaluation_engine
                 .evaluate_with_layers_merges_and_seeds_demanded(&module, &demand)
                 .map_err(|e| {
                     anyhow::anyhow!("cannot evaluate for inspection: {}: {e}", e.code())
                 })?;
+            // W020 (and any other evaluation warning or notice) describes
+            // the walk the report came from; the JSON stays on stdout, the
+            // notice goes to stderr so a piped report is unchanged.
+            let fallback_file = from.to_string_lossy();
+            for diagnostic in &diagnostics {
+                if matches!(
+                    diagnostic.severity,
+                    active_core::Severity::Warning | active_core::Severity::Info
+                ) {
+                    report(diagnostic, &fallback_file);
+                }
+            }
             // L-P45: derive the effect record from the same evaluation's
             // graph and provenance, then attach it to the report.
             let material =

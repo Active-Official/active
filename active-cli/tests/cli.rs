@@ -2100,6 +2100,47 @@ fn eval_path_selects_demanded_cone() {
 }
 
 #[test]
+fn eval_path_announces_a_whole_document_fallback() {
+    // SOLID-044: an indexed path is a valid projection spelling but not a
+    // cone, so the run is whole-document. The projection still succeeds;
+    // W020 on stderr names the spelling instead of the fallback staying
+    // silent. Info severity keeps the exit status at 0.
+    let f = fixture(
+        "cone_fallback.active",
+        "server = { host = \"h\", ports = [80, 443] }\n",
+    );
+    let out = active()
+        .args(["eval", "--path", "server.ports[1]"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "443");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("W020") && stderr.contains("server.ports[1]"),
+        "the fallback must be announced: {stderr}"
+    );
+
+    let inspect = active()
+        .args(["inspect", "--from"])
+        .arg(&f)
+        .args(["--path", "server.ports[1]"])
+        .output()
+        .expect("run active");
+    assert!(inspect.status.success());
+    let stderr = String::from_utf8_lossy(&inspect.stderr);
+    assert!(
+        stderr.contains("W020") && stderr.contains("server.ports[1]"),
+        "inspect must announce the fallback too: {stderr}"
+    );
+}
+
+#[test]
 fn eval_path_unknown_fails_closed() {
     let f = fixture("cone_missing.active", "server = { host = \"h\" }\n");
     let out = active()

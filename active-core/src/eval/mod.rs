@@ -3409,13 +3409,14 @@ impl Engine {
     /// `inspect --path` surfaces evaluate first and project (or report)
     /// the path afterwards — they do not pre-resolve it — so for such a
     /// spelling the printed value is still correct and only the charge is
-    /// whole-document, never the cone's.
+    /// whole-document, never the cone's. The run announces the fallback
+    /// with W020 naming the spelling and the reason.
     pub fn evaluate_demanded(
         &self,
         module: &Module,
         demand: &Demand,
     ) -> Result<DemandOutcome, EvalError> {
-        let (closure, effective_demand) = self.demand_closure(module, demand);
+        let (closure, effective_demand, fallback) = self.demand_closure(module, demand);
         // Seed collection mirrors `evaluate`: a plain Config document
         // pays nothing, while a taint claim, Data mode, or a patch set
         // needs the runtime seeds to redact its own diagnostics.
@@ -3427,7 +3428,7 @@ impl Engine {
         let mut seeds = SecretRedactor::new();
         let mut charge = ChargeReport { total: 0, limit: 0 };
         let seed_opt = needs_seeds.then_some(&mut seeds);
-        let (value, diagnostics, expanded) = self.evaluate_inner_demanded(
+        let (value, mut diagnostics, expanded) = self.evaluate_inner_demanded(
             module,
             &closure,
             None,
@@ -3435,6 +3436,7 @@ impl Engine {
             seed_opt,
             Some(&mut charge),
         )?;
+        diagnostics.extend(fallback);
         Ok(Self::demand_outcome(
             value,
             diagnostics,
@@ -3453,10 +3455,10 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<DemandOutcome, EvalError> {
-        let (closure, effective_demand) = self.demand_closure(module, demand);
+        let (closure, effective_demand, fallback) = self.demand_closure(module, demand);
         let mut seeds = SecretRedactor::new();
         let mut charge = ChargeReport { total: 0, limit: 0 };
-        let (value, diagnostics, expanded) = self.evaluate_inner_demanded(
+        let (value, mut diagnostics, expanded) = self.evaluate_inner_demanded(
             module,
             &closure,
             None,
@@ -3464,6 +3466,7 @@ impl Engine {
             Some(&mut seeds),
             Some(&mut charge),
         )?;
+        diagnostics.extend(fallback);
         Ok(Self::demand_outcome(
             value,
             diagnostics,
@@ -3497,13 +3500,17 @@ impl Engine {
         }
     }
 
-    /// Resolve a `Demand` to a concrete `Closure` plus the demand the run
-    /// actually used. A `Cone` that is not a document subtree path, and any
-    /// demand over a comprehension document, falls back to `All`; see
-    /// [`Engine::evaluate_demanded`]. Reporting surfaces take the returned
-    /// demand so the cost model always describes the run the charge came
-    /// from.
-    fn demand_closure(&self, module: &Module, demand: &Demand) -> (Closure, Demand) {
+    /// Resolve a `Demand` to a concrete `Closure`, the demand the run
+    /// actually used, and an optional W020 when a requested cone spelling
+    /// is not a document subtree. Any demand over a comprehension document
+    /// also falls back to `All`; see [`Engine::evaluate_demanded`].
+    /// Reporting surfaces take the returned demand so the cost model always
+    /// describes the run the charge came from.
+    fn demand_closure(
+        &self,
+        module: &Module,
+        demand: &Demand,
+    ) -> (Closure, Demand, Option<Diagnostic>) {
         // L-P12: a comprehension expands inside the walk, after this
         // closure was sized against the authored arena. A cone's closure
         // bit-vector would then be too small for the materialised node ids,
@@ -3512,14 +3519,51 @@ impl Engine {
         // correctness over pruning for the rare document with a
         // comprehension.
         if crate::desugar::has_comprehension(module) {
-            return (Closure::All, Demand::All);
+            return (Closure::All, Demand::All, None);
         }
         match demand {
-            Demand::All => (Closure::all(), Demand::All),
+            Demand::All => (Closure::all(), Demand::All, None),
             Demand::Cone(path) => match demand::cone_closure(module, path) {
-                Some(closure) => (closure, Demand::Cone(path.clone())),
-                None => (Closure::All, Demand::All),
+                Some(closure) => (closure, Demand::Cone(path.clone()), None),
+                None => (
+                    Closure::All,
+                    Demand::All,
+                    Some(Self::demand_fallback_diagnostic(module, path)),
+                ),
             },
+        }
+    }
+
+    /// Announce a demand the cone resolver cannot shape. The whole-document
+    /// fallback stays (the projected value is identical either way); the
+    /// warning names the spelling and the reason so the caller can learn
+    /// which paths are cone-resolvable (SOLID-044).
+    fn demand_fallback_diagnostic(module: &Module, path: &str) -> Diagnostic {
+        let reason = if path.contains('[') || path.contains(']') {
+            "indexed paths are not cone-resolvable"
+        } else if path.is_empty() || path.split('.').any(str::is_empty) {
+            "the path is malformed"
+        } else if module.bindings.contains_key(path) {
+            "a top-level binding is not a document subtree"
+        } else {
+            "the path names no document key"
+        };
+        let shown: String = path.chars().take(120).collect();
+        Diagnostic {
+            // Informational: the fallback is designed behaviour, so the
+            // notice never turns a valid projection into a failing exit
+            // status (the same policy as W018).
+            severity: Severity::Info,
+            code: "W020".into(),
+            message: format!(
+                "demand path '{shown}' is not a document subtree ({reason}); the whole document \
+                 was evaluated instead"
+            ),
+            path: None,
+            span: None,
+            repair: None,
+            confidence: 1.0,
+            file: None,
         }
     }
 
@@ -5652,7 +5696,7 @@ impl Engine {
         ),
         EvalError,
     > {
-        let (closure, _) = self.demand_closure(module, demand);
+        let (closure, _, fallback) = self.demand_closure(module, demand);
         let layer_owner = crate::layers::begin_owner();
         let merge_owner = crate::unify::begin_recording_owner();
         let mut seeds = crate::secret::SecretRedactor::new();
@@ -5660,7 +5704,10 @@ impl Engine {
             self.evaluate_inner_demanded(module, &closure, None, None, Some(&mut seeds), None);
         let layers = layer_owner.finish();
         let provenance = merge_owner.finish();
-        outcome.map(|(value, diagnostics, _)| (value, diagnostics, layers, provenance, seeds))
+        outcome.map(|(value, mut diagnostics, _)| {
+            diagnostics.extend(fallback);
+            (value, diagnostics, layers, provenance, seeds)
+        })
     }
 
     /// Reject a patch whose targets overlap an `@ai_immutable` path

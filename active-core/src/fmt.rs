@@ -824,7 +824,7 @@ impl<'a> Formatter<'a> {
             ("min_writer", &meta.min_writer),
         ] {
             if let Some(v) = slot {
-                meta_lines.push(format!("{name} = \"{}\"", escape(v)));
+                meta_lines.push(format!("{name} = {}", schema_string(v)));
             }
         }
         let indent = INDENT.repeat(depth);
@@ -910,7 +910,7 @@ impl<'a> Formatter<'a> {
                     ("min_writer", &meta.min_writer),
                 ] {
                     if let Some(v) = slot {
-                        parts.push(format!("{name} = \"{}\"", escape(v)));
+                        parts.push(format!("{name} = {}", schema_string(v)));
                     }
                 }
                 for (name, entry) in fields {
@@ -949,12 +949,12 @@ impl<'a> Formatter<'a> {
                 }
             }
             if let Some(removed) = &field.removed_in {
-                out.push_str(&format!(", removed_in = \"{}\"", escape(removed)));
+                out.push_str(&format!(", removed_in = {}", schema_string(removed)));
             }
             match &field.deprecated {
                 None => {}
                 Some(reason) if reason.is_empty() => out.push_str(", deprecated = true"),
-                Some(reason) => out.push_str(&format!(", deprecated = \"{}\"", escape(reason))),
+                Some(reason) => out.push_str(&format!(", deprecated = {}", schema_string(reason))),
             }
             out.push(')');
             return out;
@@ -964,13 +964,11 @@ impl<'a> Formatter<'a> {
         let deprecated = match &field.deprecated {
             None => std::string::String::new(),
             Some(reason) if reason.is_empty() => ", deprecated = true".to_string(),
-            Some(reason) => format!(", deprecated = \"{}\"", escape(reason)),
+            Some(reason) => format!(", deprecated = {}", schema_string(reason)),
         };
         if let Enum(values) = &field.typ {
-            let quoted: Vec<std::string::String> = values
-                .iter()
-                .map(|v| format!("\"{}\"", escape(v)))
-                .collect();
+            let quoted: Vec<std::string::String> =
+                values.iter().map(|v| schema_string(v)).collect();
             let mut out = format!("Enum({}", quoted.join(", "));
             if let Some(descriptions) = field.enum_descriptions {
                 out.push_str(&format!(
@@ -992,7 +990,7 @@ impl<'a> Formatter<'a> {
                 }
             }
             if let Some(removed) = &field.removed_in {
-                out.push_str(&format!(", removed_in = \"{}\"", escape(removed)));
+                out.push_str(&format!(", removed_in = {}", schema_string(removed)));
             }
             out.push_str(&deprecated);
             out.push(')');
@@ -1018,12 +1016,12 @@ impl<'a> Formatter<'a> {
         }
         // `removed_in` is static text (a version string), not a node.
         if let Some(removed) = &field.removed_in {
-            args.push(format!("removed_in = \"{}\"", escape(removed)));
+            args.push(format!("removed_in = {}", schema_string(removed)));
         }
         match &field.deprecated {
             None => {}
             Some(reason) if reason.is_empty() => args.push("deprecated = true".to_string()),
-            Some(reason) => args.push(format!("deprecated = \"{}\"", escape(reason))),
+            Some(reason) => args.push(format!("deprecated = {}", schema_string(reason))),
         }
         let base = match &field.typ {
             Table { closed: true } => "Table(closed)".to_string(),
@@ -2096,6 +2094,37 @@ fn escape(s: &str) -> String {
 /// escaped in the source stays literal.
 fn escape_interp_literal(s: &str) -> String {
     escape(s).replace("${", "\\${")
+}
+
+/// Escape text for a single-quoted literal (which never interpolates).
+fn escape_single(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A schema metadata string (deprecated reason, enum value, version).
+///
+/// The schema argument parsers require a literal string. A double-quoted
+/// string containing `${` lexes as an interpolation node even when the
+/// dollar was escaped, so the single-quoted literal form is the only
+/// spelling that round-trips for metadata text containing `${`
+/// (SOLID-099).
+fn schema_string(s: &str) -> String {
+    if s.contains("${") {
+        format!("'{}'", escape_single(s))
+    } else {
+        format!("\"{}\"", escape(s))
+    }
 }
 
 /// Escape a literal part for the `"""` multi-line form. This is exactly

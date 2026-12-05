@@ -126,6 +126,34 @@ fn generate(seed: &mut u64) -> String {
 }
 
 #[test]
+fn a_literal_interpolation_opener_in_a_schema_string_is_escaped() {
+    // SOLID-099: `${` in a schema string is literal text, so the formatter
+    // must emit `\${`; otherwise a reparse turns it into interpolation.
+    // Schema metadata requires a literal string; the single-quoted form
+    // is the only spelling that survives a double-quote reparse.
+    let src =
+        "schema {\n  x = Int(deprecated = 'a${b}')\n  e = Enum('c${d}')\n}\nx = 1\ne = 'c${d}'\n";
+    let module = parse(src, "fmt-dollar").expect("parse");
+    let once = fmt::format(&module, Style::Indent);
+    assert!(once.contains("'a${b}'"), "{once}");
+    assert!(once.contains("'c${d}'"), "{once}");
+    let reparsed = parse(&once, "fmt-dollar").expect("escaped output re-parses");
+    let schema = reparsed.schema.expect("schema");
+    let active_core::ir::Node::SchemaTable { fields, .. } =
+        reparsed.get(schema).expect("schema table")
+    else {
+        panic!("root is a schema table")
+    };
+    let active_core::ir::Node::SchemaField { field } = reparsed.get(fields["x"]).expect("field")
+    else {
+        panic!("x is a field")
+    };
+    assert_eq!(field.deprecated.as_deref(), Some("a${b}"));
+    let twice = fmt::format(&reparsed, Style::Indent);
+    assert_eq!(once, twice, "the escaped form is a fixed point");
+}
+
+#[test]
 fn try_format_refuses_input_that_needed_a_repair() {
     // SOLID-069: every writing surface shares the "never heal" gate
     // through `try_format`, not just the CLI's own pre-check.

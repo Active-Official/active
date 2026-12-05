@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: schema metadata strings containing `${` round-trip (SOLID-099)
+
+The formatter emitted schema metadata strings (deprecated reasons, enum
+values, versions) as double-quoted text with the ordinary escape, which
+does not escape `${`. A single-quoted metadata string with a literal
+`${` therefore formatted to invalid source (the lexer reads the opener
+as interpolation and the schema argument filter refuses it). The
+schema-string emitter now uses the single-quoted literal form (escaping
+`'`, `\`, and control characters) whenever the text contains `${`;
+values keep the interpolation-aware double-quoted form. A round-trip
+test covers a deprecated reason and an enum value, including a second
+format for the fixed point.
+
 ### Fix: formatter evaluation checks fail visibly, and non-convergence refuses (SOLID-071, SOLID-100)
 
 The `formatter_eval` fuzz target compared values only when both

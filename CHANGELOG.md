@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: correct the L010 scope and content-addressing modes (SOLID-107)
+
+`spec/linter.md` and `docs/lint-rules.md` said L010 fires for evolution
+metadata, but the rule deliberately excludes it (L006 owns evolution
+metadata; the code comment and `l010_ignores_evolution_metadata` pin
+it). `docs-site`'s modes table said content addressing is "rejected as
+a mode mismatch" in Config, while `spec/mode.md` says it exists in both
+modes. Both docs now match the code: L010 covers content-addressed
+values and capability declarations; content addressing exists in both
+modes.
+
 ### Docs: scope the zero-means-default rule to library bounds (SOLID-106)
 
 `spec/budgets.md` said a zero field means the shipped default while

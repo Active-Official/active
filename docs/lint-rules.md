@@ -18,7 +18,7 @@ disableable and emits a stable `L0xx` code at Warning severity
 | L007 | `unknown-capability` | Agent ergonomics | `active_capabilities` names a capability the descriptor does not advertise | None |
 | L008 | `key-style` | Style | One table mixes cased (camel/Pascal) keys with snake_case keys | None |
 | L009 | `large-literal` | Performance / size | A string literal exceeds 65,536 bytes; consider `blob()` content addressing | None |
-| L010 | `data-mode` | Mode discipline | The document uses content-addressed values, evolution metadata, or capability declarations without `active_mode = "data"` | Config Mode only; silent in Data Mode |
+| L010 | `data-mode` | Mode discipline | The document uses content-addressed values or capability declarations without `active_mode = "data"`. Evolution metadata is excluded by design: it is a config-schema feature, and L006 owns its hygiene | Config Mode only; silent in Data Mode |
 | L011 | `requires-discipline` | Schema & evolution | A schema field's `requires` target is empty, names itself, or does not resolve to another schema path | None |
 | L012 | `agent-annotations` | Agent ergonomics | A node carries `# @constraint` with no `# @intent` description, so an agent cannot read the reason behind the predicate | None |
 | L013 | `ambiguous-repair` | Agent ergonomics | Sibling keys normalize to the same case/punctuation-insensitive identity, so a rename repair cannot choose between them | None |

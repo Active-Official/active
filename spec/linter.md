@@ -19,7 +19,7 @@ is a separate check tool that exits 1 when any enabled rule fires.
 | `unknown-capability` (L007) | Unadvertised capability | `active_capabilities` names a capability the shipped descriptor does not advertise | Warning |
 | `key-style` (L008) | Mixed key style in one table | One table mixes cased (camel/Pascal) keys with snake_case keys; per table, not per document | Warning |
 | `large-literal` (L009) | Oversized string literal | A string literal exceeds 65,536 bytes (content addressing candidate) | Warning |
-| `data-mode` (L010) | Data construct without the marker | Content-addressed values, evolution metadata, or capability declarations while the document is in Config Mode | Warning |
+| `data-mode` (L010) | Data construct without the marker | Content-addressed values or capability declarations while the document is in Config Mode. Evolution metadata is deliberately excluded: it is a config-schema feature owned by L006 | Warning |
 | `requires-discipline` (L011) | Dead conditional-presence target | A schema field's `requires` text is empty, names the field itself, or does not resolve to another schema path (the message names the field, never the target text) | Warning |
 | `agent-annotations` (L012) | Enforced predicate without prose | A node carries `@constraint` but no `@intent`; agents need the reason to repair a violation | Warning |
 | `ambiguous-repair` (L013) | Ambiguous sibling identity | Two sibling keys normalize to the same case/punctuation-insensitive identity, so a rename repair has no unique target | Warning |

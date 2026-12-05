@@ -8,14 +8,15 @@ Config Mode is the default, and Data Mode is explicit opt-in.
 | Marker | none | `active_mode = "data"` at the root |
 | Purpose | configure software | store, replay, or exchange data |
 | Budget warnings | hard failure at the ceiling | progressive warning from 80%, hard ceiling still binds |
-| Data constructs | lint `L010` warning | expected |
-| Content addressing | rejected as a mode mismatch | `blob(media_type, data)` |
-| Schema evolution | metadata is data | `version`, `min_reader`, `min_writer`, `removed_in` |
-| Capability declarations | declaration is data | `active_capabilities = [...]` |
+| Data constructs | lint `L010` warning for a content-addressed value or a capability declaration | expected |
+| Content addressing | `blob(media_type, data)` exists here too; L010 warns without the marker | `blob(media_type, data)` (the encouraged default for agents) |
+| Schema evolution | metadata is data; L006 owns its hygiene (L010 excludes it) | `version`, `min_reader`, `min_writer`, `removed_in` |
+| Capability declarations | declaration is data; L010 warns without the marker | `active_capabilities = [...]` |
 
-"What counts as a data construct" is deliberately narrow: a
-content-addressed value, schema evolution metadata, or a capability
-declaration. Everything else - tables, arrays, units, references,
+"What counts as a data construct" for L010 is deliberately narrow: a
+content-addressed value or a capability declaration. Schema evolution
+metadata is not part of L010 - it is a config-schema feature whose
+hygiene belongs to L006. Everything else - tables, arrays, units, references,
 secrets, profiles, patches - behaves identically in both modes.
 
 ## Declaring Data Mode

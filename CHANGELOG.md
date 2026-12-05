@@ -10,6 +10,14 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: annotate the disjunction keyword correction (SOLID-114)
+
+Two [0.1.0] entries disagreed: one said disjunctions emit `anyOf`, a
+later feature entry said `oneOf`. The current spec and the L-P25
+differential entry establish `anyOf`; the older entry now carries an
+inline correction instead of being silently rewritten. No v0.1.0 tag
+exists to check the original code, so the note names the later evidence.
+
 ### Docs: correct the Kit A identifier and duration claims (SOLID-112)
 
 The migration guide said a bare unresolved identifier stays a string
@@ -2060,7 +2068,10 @@ provides the key, and must satisfy a branch — checked on every evaluation
 in both modes. `requires` is now a biconditional: a present field with a
 disabled trigger is the new T010, while B-001's absent-field excuse is
 unchanged. JSON Schema and OpenAPI render `oneOf` with per-branch
-constraints and the default; TypeScript, Zod, and Python render unions;
+constraints and the default (corrected later in this release: the
+differential test found `oneOf` rejects an `Int` of an `Int|Float`
+union, so the shipped keyword is `anyOf` - see the L-P25 entry above);
+TypeScript, Zod, and Python render unions;
 Go and Rust refuse instead of widening the field. `explain` gains T006 (a
 pre-existing gap) and T010. Spec validation §3/§5/§9, grammar §2.10,
 schema-evolution, converters; conformance vectors 0049–0053.

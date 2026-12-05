@@ -9187,20 +9187,32 @@ impl Parser {
                     self.module.add_edge(inner, id);
                 }
                 Some(Node::SchemaField { field }) => {
-                    // Constraint arguments evaluate with the document;
-                    // C-031 reads their values during validation.
+                    // Constraint and metadata arguments evaluate with the
+                    // document; C-031 reads their values during
+                    // validation, and every slot that can hold a
+                    // computed expression needs its dependency edge
+                    // (SOLID-067).
                     for arg in [
                         field.min,
                         field.max,
                         field.min_len,
                         field.max_len,
                         field.pattern,
+                        field.format,
+                        field.description,
+                        field.enum_descriptions,
+                        field.requires,
                         field.default,
+                        field.blob_media_type,
+                        field.blob_max_size,
                     ]
                     .into_iter()
                     .flatten()
                     {
                         self.module.add_edge(arg, id);
+                    }
+                    for branch in &field.one_of {
+                        self.module.add_edge(*branch, id);
                     }
                 }
                 Some(Node::SchemaTable { fields, .. }) => {

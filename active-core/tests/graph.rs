@@ -202,3 +202,66 @@ fn graph_labels_keep_a_document_without_secrets() {
     assert!(mermaid.contains("a.x"), "{mermaid}");
     assert!(!mermaid.contains("***SECRET***"), "{mermaid}");
 }
+
+#[test]
+fn every_schema_argument_slot_has_a_dependency_edge() {
+    // SOLID-067: a computed expression in format/requires/
+    // enum_descriptions/blob_media_type/blob_max_size/description and a
+    // OneOf branch must be visible to the dependency graph.
+    let src = "let v = \"prod\"\nlet n = 10\nschema = {\n  mode = String(description = v),\n  x = Int(requires = v, default = n),\n  y = String(format = v),\n  z = Blob(media_type = v, max_size = n),\n  e = Enum(\"red\", \"blue\", descriptions = [v, v]),\n  o = OneOf(Int(min = n), String),\n}\n";
+    let module = parse(src, "schema-graph").expect("parse");
+    let schema = module.schema.expect("root schema");
+    let active_core::ir::Node::SchemaTable { fields, .. } = module.get(schema).expect("schema")
+    else {
+        panic!("root is a schema table")
+    };
+    let field_graph = |name: &str| {
+        module
+            .node_to_graph
+            .get(&fields[name])
+            .copied()
+            .unwrap_or_else(|| panic!("{name} has a graph node"))
+    };
+    for name in ["mode", "x", "y", "z", "e"] {
+        let active_core::ir::Node::SchemaField { field } = module.get(fields[name]).expect("field")
+        else {
+            panic!("{name} is a schema field")
+        };
+        let target = field_graph(name);
+        for arg in [
+            field.description,
+            field.requires,
+            field.default,
+            field.format,
+            field.enum_descriptions,
+            field.blob_media_type,
+            field.blob_max_size,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let source = module.node_to_graph.get(&arg).copied().expect("arg graph");
+            assert!(
+                module.graph.contains_edge(source, target),
+                "{name}: missing edge for schema argument {arg:?}"
+            );
+        }
+    }
+    let active_core::ir::Node::SchemaField { field: disjunction } =
+        module.get(fields["o"]).expect("field")
+    else {
+        panic!("o is a schema field")
+    };
+    let target = field_graph("o");
+    for branch in &disjunction.one_of {
+        let source = module
+            .node_to_graph
+            .get(branch)
+            .copied()
+            .expect("branch graph");
+        assert!(
+            module.graph.contains_edge(source, target),
+            "a OneOf branch must have an edge to its field"
+        );
+    }
+}

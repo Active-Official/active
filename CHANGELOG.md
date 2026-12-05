@@ -10,6 +10,15 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: every schema argument slot has a dependency edge (SOLID-067)
+
+The graph connected only `min`/`max`/`min_len`/`max_len`/`pattern`/
+`default` on a schema field, so a computed `format`, `description`,
+`descriptions`, `requires`, `media_type`, `max_size`, or OneOf branch
+was invisible to impact/why/ordering. Every slot that can hold an
+expression now has its edge, and each OneOf branch links to its field.
+A graph test covers every slot.
+
 ### Fix: the CI Monte Carlo expectation is configured, not self-derived (SOLID-050)
 
 The reference differential computed its expected MC count from the dump

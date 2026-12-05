@@ -15,6 +15,7 @@ defmodule ActiveNif do
   def parse(_src), do: :erlang.nif_error(:nif_not_loaded)
   def check(_mod), do: :erlang.nif_error(:nif_not_loaded)
   def eval_json(_mod), do: :erlang.nif_error(:nif_not_loaded)
+  def owner_token, do: :erlang.nif_error(:nif_not_loaded)
 end
 
 defmodule Smoke do
@@ -54,6 +55,42 @@ defmodule Smoke do
       "redaction broken: #{sjson}"
     )
     IO.puts("secret redacted ok")
+
+    # SOLID-027: every handle use runs on the broker thread, so calls
+    # from different scheduler threads/processes are safe and serialized.
+    results =
+      for _ <- 1..16 do
+        Task.async(fn -> ActiveNif.eval_json(mod) end)
+      end
+      |> Task.await_many(10_000)
+
+    check!(
+      Enum.all?(results, fn j -> is_binary(j) and String.contains?(j, "8080") end),
+      "concurrent eval diverged"
+    )
+
+    owner = ActiveNif.owner_token()
+    check!(is_integer(owner) and owner != 0, "owner token missing")
+
+    tokens =
+      for _ <- 1..16 do
+        Task.async(fn -> ActiveNif.owner_token() end)
+      end
+      |> Task.await_many(10_000)
+
+    check!(Enum.all?(tokens, &(&1 == owner)), "a call ran off the owner thread")
+    IO.puts("owner-thread confinement ok")
+    IO.puts("concurrent eval ok")
+
+    # Destruction: short-lived processes parse and exit; the resource
+    # destructor enqueues the free on the broker, never on a GC thread.
+    for _ <- 1..32 do
+      spawn(fn -> ActiveNif.parse("a = 1\n") end)
+    end
+
+    Process.sleep(200)
+    :erlang.garbage_collect()
+    IO.puts("resource churn ok")
     IO.puts("SMOKE-OK")
   end
 end

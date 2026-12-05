@@ -1,6 +1,6 @@
 # Elixir Binding — NIF smoke over the frozen C ABI (CHECKLIST Phase 2 stretch)
 
-`active_nif.c` wraps the frozen C ABI in Erlang NIFs and `smoke.exs` asserts the contract: module handles live in a resource type whose destructor calls `active_module_free` (freed exactly once even if the owner dies), ABI major gate at load, owned JSON copied to a binary then freed before return, borrowed codes copied and never freed. Build and run from the repo root:
+`active_nif.c` wraps the frozen C ABI in Erlang NIFs and `smoke.exs` asserts the contract: module handles live in a resource type whose destructor enqueues a free on the owner-thread broker (never on a GC thread), ABI major gate at load, owned JSON copied to a binary then freed before return, borrowed codes copied and never freed. The C handle is thread-confined (`active.h`), and BEAM moves processes between scheduler threads, so parse/check/eval/free all run on one dedicated broker thread; NIF calls wait for the broker and build Erlang terms from plain C copies. Build and run from the repo root:
 
 ```bash
 gcc -shared -fPIC -I$(elixir -e "IO.puts :code.lib_dir(:erts)")/include -Iactive-ffi bindings/elixir/active_nif.c -o active_nif.so path/to/libactive_ffi.a

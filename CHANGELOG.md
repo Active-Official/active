@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: Elixir NIF routes handles through an owner-thread broker (SOLID-027)
+
+The Elixir NIF created a shareable resource and called `active_check` /
+`active_eval` directly from BEAM scheduler threads, while the resource
+destructor freed the handle on an arbitrary GC thread; the C handle is
+single-thread confined. Every native handle operation (parse, check,
+eval, free) now runs on one dedicated broker thread. NIF calls enqueue a
+job, wait for the broker, and build Erlang terms from plain C copies; the
+destructor enqueues a free instead of freeing on the GC thread; unload
+stops and joins the broker. A test-only `owner_token/0` lets the smoke
+assert that every call executes on the broker thread, and the smoke adds
+concurrent and resource-churn coverage. Verified in the all-toolchains
+container (Elixir 1.14/OTP 25); the pre-fix NIF lacks `owner_token` and
+fails the smoke.
+
 ### Audit: Java binding enforces creating-thread confinement (SOLID-026)
 
 The Java binding freed the module from a `Cleaner` action (a different

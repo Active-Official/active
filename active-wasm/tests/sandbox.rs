@@ -9,33 +9,49 @@ fn wasm_sandboxed_export_uses_the_closure() {
     )
     .unwrap();
     let bytes = manifest.as_bytes();
-    let mut out_len = 0usize;
+    let slot = out_slot();
     let input = active_wasm::active_alloc(bytes.len());
     assert!(!input.is_null());
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), input, bytes.len()) };
-    let ptr = unsafe { active_wasm::active_eval_sandboxed_json(input, bytes.len(), &mut out_len) };
+    let ptr = unsafe { active_wasm::active_eval_sandboxed_json(input, bytes.len(), slot) };
+    let out_len = unsafe { *slot };
     active_wasm::active_free(input, bytes.len());
     assert!(!ptr.is_null());
     let envelope = unsafe { std::slice::from_raw_parts(ptr, out_len) };
     let text = String::from_utf8_lossy(envelope);
     assert!(text.contains("\"ok\":true"), "{text}");
     active_wasm::active_free(ptr, out_len);
+    free_slot(slot);
 
     let undeclared = CString::new(
         r#"{"version":1,"document_b64":"cCA9IGVudi5QID86ICJkIgo=","source_name":"main.active","includes":[],"env":[]}"#,
     )
     .unwrap();
     let bytes = undeclared.as_bytes();
+    let slot = out_slot();
     let input = active_wasm::active_alloc(bytes.len());
     assert!(!input.is_null());
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), input, bytes.len()) };
-    let ptr = unsafe { active_wasm::active_eval_sandboxed_json(input, bytes.len(), &mut out_len) };
+    let ptr = unsafe { active_wasm::active_eval_sandboxed_json(input, bytes.len(), slot) };
+    let out_len = unsafe { *slot };
     active_wasm::active_free(input, bytes.len());
     assert!(!ptr.is_null());
     let envelope = unsafe { std::slice::from_raw_parts(ptr, out_len) };
     let text = String::from_utf8_lossy(envelope);
     assert!(text.contains("E048"), "{text}");
     active_wasm::active_free(ptr, out_len);
+    free_slot(slot);
+}
+
+/// A registered `usize` slot for `out_len` (SOLID-025).
+fn out_slot() -> *mut usize {
+    let ptr = active_wasm::active_alloc(std::mem::size_of::<usize>());
+    assert!(!ptr.is_null(), "out_len slot allocation");
+    ptr.cast::<usize>()
+}
+
+fn free_slot(slot: *mut usize) {
+    active_wasm::active_free(slot.cast::<u8>(), std::mem::size_of::<usize>());
 }
 
 #[test]
@@ -53,14 +69,16 @@ fn wasm_sandboxed_export_trips_a_count_budget_with_an_x_code() {
     let input = active_wasm::active_alloc(bytes.len());
     assert!(!input.is_null());
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), input, bytes.len()) };
-    let mut out_len = 0usize;
-    let ptr = unsafe { active_wasm::active_eval_sandboxed_json(input, bytes.len(), &mut out_len) };
+    let slot = out_slot();
+    let ptr = unsafe { active_wasm::active_eval_sandboxed_json(input, bytes.len(), slot) };
+    let out_len = unsafe { *slot };
     active_wasm::active_free(input, bytes.len());
     assert!(!ptr.is_null());
     let envelope = unsafe { std::slice::from_raw_parts(ptr, out_len) };
     let text = String::from_utf8_lossy(envelope);
     assert!(text.contains("X001"), "{text}");
     active_wasm::active_free(ptr, out_len);
+    free_slot(slot);
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -98,15 +116,16 @@ fn wasm_capability_export_denies_read_secrets() {
         std::ptr::copy_nonoverlapping(source.as_ptr(), src, source.len());
         std::ptr::copy_nonoverlapping(caps.as_ptr(), cap_ptr, caps.len());
     }
-    let mut out_len = 0usize;
-    let ptr = unsafe {
-        active_wasm::active_eval_json_caps(src, source.len(), cap_ptr, caps.len(), &mut out_len)
-    };
+    let slot = out_slot();
+    let ptr =
+        unsafe { active_wasm::active_eval_json_caps(src, source.len(), cap_ptr, caps.len(), slot) };
+    let out_len = unsafe { *slot };
     assert!(!ptr.is_null());
     let envelope = unsafe { std::slice::from_raw_parts(ptr, out_len) };
     let text = String::from_utf8_lossy(envelope);
     assert!(text.contains("E049"), "{text}");
     active_wasm::active_free(ptr, out_len);
+    free_slot(slot);
     active_wasm::active_free(src, source.len());
     active_wasm::active_free(cap_ptr, caps.len());
 }
@@ -123,21 +142,17 @@ fn wasm_pure_capabilities_compose() {
         std::ptr::copy_nonoverlapping(source.as_ptr(), src, source.len());
         std::ptr::copy_nonoverlapping(caps.as_ptr(), cap_ptr, caps.len());
     }
-    let mut out_len = 0usize;
+    let slot = out_slot();
     let ptr = unsafe {
-        active_wasm::active_eval_json_caps_pure(
-            src,
-            source.len(),
-            cap_ptr,
-            caps.len(),
-            &mut out_len,
-        )
+        active_wasm::active_eval_json_caps_pure(src, source.len(), cap_ptr, caps.len(), slot)
     };
+    let out_len = unsafe { *slot };
     assert!(!ptr.is_null());
     let envelope = unsafe { std::slice::from_raw_parts(ptr, out_len) };
     let text = String::from_utf8_lossy(envelope);
     assert!(text.contains("E047"), "{text}");
     active_wasm::active_free(ptr, out_len);
+    free_slot(slot);
     active_wasm::active_free(src, source.len());
     active_wasm::active_free(cap_ptr, caps.len());
 }

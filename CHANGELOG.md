@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: WASM validates the out_len slot against the live registry (SOLID-025)
+
+Every WASM eval export wrote the envelope length through `out_len` after
+checking only for null, so a stale, too-small, misaligned, or freed host
+pointer could clobber unrelated linear memory. The exports now require
+`out_len` to name a writable `usize` inside a live `active_alloc` buffer
+(same registry discipline as `src_ptr`); a bad slot returns null with no
+write. The check uses the platform `usize` width/alignment (4 on wasm32)
+and allows aliasing the source buffer when it has room. Native tests
+allocate the slot through `active_alloc`, matching the documented
+contract; docs: `active-wasm` ABI comment and `docs/bindings.md`.
+
 ### Audit: FFI rejects the unlimited wall sentinel in trusted mode (SOLID-024)
 
 `apply_budget`'s trusted branch short-circuited the tighten check, so

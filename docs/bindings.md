@@ -9,7 +9,10 @@ WASM path (default): instantiate the module (zero imports), call
 `active_alloc`, write UTF-8 source, call `active_eval_json`, read the
 JSON envelope `{"ok","json","diagnostics"}`, free both sides. The
 reference implementation is 60 lines: see `active-wasm/js/active-shim.js`
-and the Go smoke at `active-wasm/smoke-go/main.go`.
+and the Go smoke at `active-wasm/smoke-go/main.go`. The `out_len` slot is
+also an `active_alloc` buffer (4 bytes on wasm32): it must be live, have
+room for a `usize`, and be aligned, or the export returns null instead of
+writing (SOLID-025).
 
 Native path: link `libactive`, include `active-ffi/active.h`, same calls
 through C (`active_module_parse`, `active_check`, `active_eval`,

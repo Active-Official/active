@@ -68,6 +68,32 @@ fn live_len(ptr: *const u8) -> Option<usize> {
     LIVE.with(|live| live.borrow().get(&(ptr as usize)).map(Vec::len))
 }
 
+/// True when `out_len` names a writable `usize` slot inside a live
+/// registry buffer (SOLID-025). The export writes the envelope length
+/// through this pointer; accepting a stale, too-small, misaligned, or
+/// freed buffer would clobber unrelated memory. The same registry
+/// discipline as [`source_bounds_error`], with the platform's `usize`
+/// width and alignment.
+fn out_len_writable(out_len: *const usize) -> bool {
+    if out_len.is_null() {
+        return false;
+    }
+    let addr = out_len as usize;
+    let size = std::mem::size_of::<usize>();
+    let align = std::mem::align_of::<usize>();
+    LIVE.with(|live| {
+        for (start, bytes) in live.borrow().iter() {
+            if bytes.len() < size || addr < *start {
+                continue;
+            }
+            let offset = addr - *start;
+            if offset.is_multiple_of(align) && offset <= bytes.len() - size {
+                return true;
+            }
+        }
+        false
+    })
+}
 /// Why a host-provided source slice must be refused, if it must be. A
 /// length beyond the live allocation is UB in `from_raw_parts`, not a
 /// catchable panic, so every byte-taking export checks it first. A null
@@ -379,16 +405,17 @@ fn eval_inner_caps(source: &str, pure: bool, caps: Option<&str>) -> String {
 ///
 /// When `src_ptr` is non-null, `src_len` bytes starting at `src_ptr` must
 /// be readable for this call; `out_len` is REQUIRED and must point to a
-/// writable `usize` (the envelope length has no other channel, so a null
-/// `out_len` returns null instead of an unmeasurable pointer). All pointers
-/// obey the registry discipline (allocate here, free here, same thread).
+/// writable `usize` inside a live `active_alloc` buffer with room for it
+/// (a null, freed, too-small, or misaligned slot returns null instead of
+/// writing). All pointers obey the registry discipline (allocate here,
+/// free here, same thread).
 #[no_mangle]
 pub unsafe extern "C" fn active_eval_json(
     src_ptr: *const u8,
     src_len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    if out_len.is_null() {
+    if !out_len_writable(out_len) {
         // LANG-G-021: a pointer the host cannot measure is useless; fail
         // closed with null rather than handing back an envelope.
         return std::ptr::null_mut();
@@ -413,7 +440,7 @@ pub unsafe extern "C" fn active_eval_json(
     let bytes = envelope.into_bytes();
     let len = bytes.len();
     let (ptr, _) = retain(bytes);
-    // SAFETY: out_len was checked non-null at entry.
+    // SAFETY: out_len was checked writable in a live registry buffer.
     unsafe {
         *out_len = len;
     }
@@ -435,7 +462,7 @@ pub unsafe extern "C" fn active_eval_json_pure(
     src_len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    if out_len.is_null() {
+    if !out_len_writable(out_len) {
         return std::ptr::null_mut();
     }
     let envelope = match catch_unwind(AssertUnwindSafe(|| {
@@ -458,7 +485,7 @@ pub unsafe extern "C" fn active_eval_json_pure(
     let bytes = envelope.into_bytes();
     let len = bytes.len();
     let (ptr, _) = retain(bytes);
-    // SAFETY: out_len was checked non-null at entry.
+    // SAFETY: out_len was checked writable in a live registry buffer.
     unsafe {
         *out_len = len;
     }
@@ -508,6 +535,20 @@ pub unsafe extern "C" fn active_blake3(src_ptr: *const u8, src_len: usize) -> *m
         }
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// A registered `usize` slot for `out_len` (SOLID-025: the exports write
+/// only into live registry buffers). Shared by both test modules.
+#[cfg(test)]
+fn out_slot() -> *mut usize {
+    let ptr = active_alloc(std::mem::size_of::<usize>());
+    assert!(!ptr.is_null(), "out_len slot allocation");
+    ptr.cast::<usize>()
+}
+
+#[cfg(test)]
+fn free_out_slot(slot: *mut usize) {
+    active_free(slot.cast::<u8>(), std::mem::size_of::<usize>());
 }
 
 #[cfg(test)]
@@ -560,8 +601,9 @@ mod tests {
         let src = active_alloc(bytes.len());
         assert!(!src.is_null());
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), src, bytes.len()) };
-        let mut len = 0usize;
-        let ptr = unsafe { active_eval_json_pure(src, bytes.len(), &mut len) };
+        let slot = out_slot();
+        let ptr = unsafe { active_eval_json_pure(src, bytes.len(), slot) };
+        let len = unsafe { *slot };
         assert!(!ptr.is_null());
         let text = unsafe { std::slice::from_raw_parts(ptr, len) };
         let env: serde_json::Value = serde_json::from_slice(text).expect("envelope");
@@ -573,6 +615,7 @@ mod tests {
         active_free(ptr, len);
         let null = unsafe { active_eval_json_pure(src, bytes.len(), std::ptr::null_mut()) };
         assert!(null.is_null());
+        free_out_slot(slot);
         active_free(src, bytes.len());
     }
 
@@ -707,14 +750,16 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), src, bytes.len()) };
         let ptr = unsafe { active_eval_json(src, bytes.len(), std::ptr::null_mut()) };
         assert!(ptr.is_null(), "null out_len must not produce an envelope");
-        let mut len = 0usize;
-        let ptr = unsafe { active_eval_json(src, bytes.len(), &mut len) };
+        let slot = out_slot();
+        let ptr = unsafe { active_eval_json(src, bytes.len(), slot) };
+        let len = unsafe { *slot };
         assert!(!ptr.is_null());
         assert!(len > 0);
         let envelope = unsafe { slice::from_raw_parts(ptr, len) };
         let parsed: serde_json::Value = serde_json::from_slice(envelope).expect("json");
         assert_eq!(parsed["ok"], serde_json::json!(true));
         active_free(ptr, len);
+        free_out_slot(slot);
         active_free(src, bytes.len());
     }
 
@@ -785,8 +830,9 @@ mod abi_guard_tests {
     fn an_oversized_source_length_is_refused_without_reading_out_of_bounds() {
         let src = active_alloc(16);
         assert!(!src.is_null());
-        let mut len = 0usize;
-        let out = unsafe { active_eval_json(src, 64 * 1024 * 1024, &mut len) };
+        let slot = out_slot();
+        let out = unsafe { active_eval_json(src, 64 * 1024 * 1024, slot) };
+        let len = unsafe { *slot };
         assert!(!out.is_null(), "an ABI error is an envelope, not a trap");
         let text = read_envelope(out, len);
         assert!(
@@ -794,6 +840,7 @@ mod abi_guard_tests {
             "{text}"
         );
         active_free(out, len);
+        free_out_slot(slot);
 
         // One byte past the allocation is refused by the hash export too.
         let hashed = unsafe { active_blake3(src, 17) };
@@ -815,13 +862,74 @@ mod abi_guard_tests {
 
     #[test]
     fn a_null_source_pointer_is_refused() {
-        let mut len = 0usize;
-        let out = unsafe { active_eval_json(std::ptr::null(), 0, &mut len) };
+        let slot = out_slot();
+        let out = unsafe { active_eval_json(std::ptr::null(), 0, slot) };
+        let len = unsafe { *slot };
         assert!(!out.is_null());
         let text = read_envelope(out, len);
         assert!(text.contains("null pointer"), "{text}");
         active_free(out, len);
+        free_out_slot(slot);
         assert!(unsafe { active_blake3(std::ptr::null(), 0) }.is_null());
+    }
+
+    #[test]
+    fn out_len_must_be_a_writable_live_slot() {
+        // SOLID-025: the length slot is written through a host pointer.
+        let text = b"port = 8080\n";
+        let src = active_alloc(text.len());
+        assert!(!src.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), src, text.len()) };
+        let size = std::mem::size_of::<usize>();
+
+        // Exactly one usize in a live buffer: accepted.
+        let slot = out_slot();
+        let out = unsafe { active_eval_json(src, text.len(), slot) };
+        assert!(!out.is_null(), "an exact-size live slot must be accepted");
+        let len = unsafe { *slot };
+        active_free(out, len);
+        free_out_slot(slot);
+
+        // A live buffer too small for a usize: refused, and no write.
+        let small = active_alloc(size - 1);
+        assert!(!small.is_null());
+        let out = unsafe { active_eval_json(src, text.len(), small.cast::<usize>()) };
+        assert!(out.is_null(), "a too-small live slot must be refused");
+        active_free(small, size - 1);
+
+        // A freed buffer: refused.
+        let freed = out_slot();
+        free_out_slot(freed);
+        let out = unsafe { active_eval_json(src, text.len(), freed) };
+        assert!(out.is_null(), "a freed slot must be refused");
+
+        // A pointer outside the live registry (a native stack slot is the
+        // same shape): refused, never written.
+        let mut stack = 0usize;
+        let out = unsafe { active_eval_json(src, text.len(), &mut stack) };
+        assert!(out.is_null(), "a non-registry slot must be refused");
+        assert_eq!(stack, 0, "the refused call must not write");
+
+        // A live but misaligned slot: refused.
+        let raw = active_alloc(size + 1);
+        assert!(!raw.is_null());
+        let out = unsafe { active_eval_json(src, text.len(), raw.add(1).cast::<usize>()) };
+        assert!(out.is_null(), "a misaligned slot must be refused");
+        active_free(raw, size + 1);
+
+        // Aliasing the source buffer is allowed by the registry when it has
+        // room: the source is read before the length is written.
+        let alias_len = size.max(text.len());
+        let alias = active_alloc(alias_len);
+        assert!(!alias.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), alias, text.len()) };
+        let out = unsafe { active_eval_json(alias, text.len(), alias.cast::<usize>()) };
+        assert!(!out.is_null(), "an aliased live source slot is allowed");
+        let len = unsafe { *(alias.cast::<usize>()) };
+        active_free(out, len);
+        active_free(alias, alias_len);
+
+        active_free(src, text.len());
     }
 }
 
@@ -836,7 +944,7 @@ pub unsafe extern "C" fn active_eval_sandboxed_json(
     manifest_len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    if out_len.is_null() {
+    if !out_len_writable(out_len) {
         return std::ptr::null_mut();
     }
     let envelope = match catch_unwind(AssertUnwindSafe(|| {
@@ -905,7 +1013,7 @@ unsafe fn eval_json_caps_impl(
     out_len: *mut usize,
     pure: bool,
 ) -> *mut u8 {
-    if out_len.is_null() {
+    if !out_len_writable(out_len) {
         return std::ptr::null_mut();
     }
     let envelope = match catch_unwind(AssertUnwindSafe(|| {

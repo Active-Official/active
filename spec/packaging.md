@@ -106,8 +106,29 @@ it):
    it when the secret exists.
 
 Either way the publish step fails loudly when neither is available
-(LANG-J-012): a release run never exits 0 without publishing, so a tag
-cannot be half-shipped.
+(LANG-J-012): a release run never exits 0 without publishing. Publishing
+is **sequential and immutable**, so a failure partway through can leave a
+tag **half-shipped**: the crates published before the failure are live,
+the later ones are not (a missing trusted-publisher entry is the common
+cause). The release is not atomic.
+
+Recovery for a half-shipped tag:
+
+1. **Detect.** Compare the crates.io version for every crate in the
+   publish order (`active-core`, `active`, `active-fmt`, `active-lsp`,
+   `active-cli`, `active-ffi`, `active-wasm`) against the tag's version.
+   Any published subset is partial; `cargo search <crate>` or the
+   crates.io API shows the live version.
+2. **Complete.** Fix the cause (add the trusted-publisher entry or the
+   token), then publish only the missing crates, in dependency order.
+   Do not bump the version for the completion. The workflow's publish
+   loop is not idempotent (`cargo publish` rejects an existing version),
+   so a completion run targets the missing crates explicitly rather than
+   re-running the whole loop.
+3. **Roll back if completion is impossible.** Yank the crates that
+   shipped (`cargo yank --version <v> -p <crate>`), then publish a new
+   patch version in a fresh tag. A yank withdraws the version from new
+   resolutions but does not free it: the yanked version cannot be reused.
 
 Verify locally any time (no network writes):
 

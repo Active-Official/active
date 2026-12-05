@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: publishing is non-atomic; half-shipped tag recovery (SOLID-037)
+
+`spec/packaging.md` admitted a missing trusted-publisher entry fails the
+publish after earlier crates shipped, then claimed a tag "cannot be
+half-shipped". Publishing is sequential and immutable, so it can. The
+chapter now says the release is not atomic and adds the recovery
+procedure: detect the published subset, publish only the missing crates
+in dependency order (the workflow loop is not idempotent, so a completion
+run targets the missing crates), or yank the shipped crates and publish a
+new patch version in a fresh tag (a yank withdraws the version but does
+not free it).
+
 ### Docs: content hashes prove the redacted projection, not secrets (SOLID-036)
 
 The threat model claimed content hashes protected "what deploys must be

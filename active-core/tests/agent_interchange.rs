@@ -3,12 +3,21 @@
 
 use std::path::Path;
 
-use active_core::{parse, parse_file, Engine, ParseOptions};
+use active_core::{parse, parse_file, parse_with, Engine, ParseOptions};
+
+/// Fixture parses are not wall-budget tests; a loaded runner can exceed
+/// the 100 ms default (E029). Structural budget; shipped default unchanged.
+fn parse_opts() -> ParseOptions {
+    ParseOptions {
+        max_wall_ms: 60_000,
+        ..Default::default()
+    }
+}
 
 fn example() -> active_core::Module {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/agent-interchange/tool-result.active");
-    parse_file(&path, ParseOptions::default()).expect("example parses")
+    parse_file(&path, parse_opts()).expect("example parses")
 }
 
 #[test]
@@ -91,8 +100,8 @@ fn every_shipped_example_envelope_is_valid_and_handshaken() {
         "expected the full envelope set: {files:?}"
     );
     for path in files {
-        let module = parse_file(&path, ParseOptions::default())
-            .unwrap_or_else(|d| panic!("{}: {d:?}", path.display()));
+        let module =
+            parse_file(&path, parse_opts()).unwrap_or_else(|d| panic!("{}: {d:?}", path.display()));
         assert_eq!(
             module.mode,
             active_core::Mode::Data,
@@ -167,7 +176,7 @@ fn every_shipped_envelope_carries_a_real_payload_hash() {
             src.contains("content_hash of the redacted PAYLOAD tree"),
             "{name}: the header states which hash `result` carries"
         );
-        let module = parse(&src, name).expect("parse example");
+        let module = parse_with(&src, name, parse_opts()).expect("parse example");
         let (value, diags) = Engine::hermetic()
             .evaluate(&module)
             .expect("example evaluates");

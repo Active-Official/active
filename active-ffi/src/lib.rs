@@ -1430,7 +1430,8 @@ pub unsafe extern "C" fn active_format(
                         | active_core::fmt::FormatError::UnverifiedReference => {
                             ACTIVE_ERR_UNRESOLVED_REF
                         }
-                        active_core::fmt::FormatError::OutputDoesNotParse => ACTIVE_ERR_PARSE,
+                        active_core::fmt::FormatError::OutputDoesNotParse
+                        | active_core::fmt::FormatError::HealingRequired => ACTIVE_ERR_PARSE,
                     };
                     set_last(code);
                     std::ptr::null_mut()
@@ -2103,6 +2104,21 @@ mod tests {
             assert_eq!(active_last_error(), ACTIVE_ERR_BAD_ARGUMENT);
             active_string_free(brace_ptr);
             active_string_free(indent_ptr);
+            active_module_free(module);
+        }
+    }
+
+    #[test]
+    fn format_refuses_input_that_needed_a_repair() {
+        unsafe {
+            let src = b"x = 1 2\n";
+            let module = active_module_parse(src.as_ptr(), src.len(), std::ptr::null());
+            assert!(!module.is_null());
+            assert!(
+                active_format(module, 0).is_null(),
+                "a healed input must not be formatted"
+            );
+            assert_eq!(active_last_error(), ACTIVE_ERR_PARSE);
             active_module_free(module);
         }
     }

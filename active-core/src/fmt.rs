@@ -51,6 +51,10 @@ pub enum FormatError {
     /// The formatter's own output did not re-parse, so writing it would
     /// replace a valid file with an invalid one.
     OutputDoesNotParse,
+    /// The input only parsed after a repair (W011/W015/...); formatting it
+    /// would bake the repair into the file (spec/formatter.md §2). Every
+    /// writing surface shares this refusal through `try_format`.
+    HealingRequired,
 }
 
 impl std::fmt::Display for FormatError {
@@ -65,6 +69,9 @@ impl std::fmt::Display for FormatError {
             FormatError::OutputDoesNotParse => {
                 f.write_str("the formatted output does not re-parse")
             }
+            FormatError::HealingRequired => {
+                f.write_str("the input needed a parse repair; refusing to format it")
+            }
         }
     }
 }
@@ -75,6 +82,11 @@ impl std::error::Error for FormatError {}
 /// be trusted. Writing surfaces (the CLI's `--write`/`--check` and the
 /// standalone binary) must use this, so a refusal is never persisted.
 pub fn try_format(module: &Module, style: Style) -> Result<String, FormatError> {
+    // The single choke point for the "never heal" rule: a module that only
+    // parsed after a repair must not be formatted by ANY caller (SOLID-069).
+    if !module.healing.is_empty() {
+        return Err(FormatError::HealingRequired);
+    }
     let (out, failure) = stabilize(module, style);
     match failure {
         Some(error) => Err(error),

@@ -98,6 +98,21 @@ fn generate(seed: &mut u64) -> String {
 }
 
 #[test]
+fn try_format_refuses_input_that_needed_a_repair() {
+    // SOLID-069: every writing surface shares the "never heal" gate
+    // through `try_format`, not just the CLI's own pre-check.
+    let module =
+        parse("x = 1 2\n", "fmt-heal").expect("the parser recovers with a healing warning");
+    assert!(!module.healing.is_empty(), "{:?}", module.healing);
+    assert_eq!(
+        fmt::try_format(&module, Style::Indent),
+        Err(fmt::FormatError::HealingRequired)
+    );
+    let clean = parse("x = 1\n", "fmt-clean").expect("clean parse");
+    assert!(fmt::try_format(&clean, Style::Indent).is_ok());
+}
+
+#[test]
 fn an_expression_at_the_nesting_bound_still_formats_parseably() {
     // libFuzzer found a 63-`!` chain over `env.DB_USER ?: "app"`: the
     // authored form parses at the nesting bound, but the formatter's

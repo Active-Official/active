@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: every format path shares the "never heal" gate (SOLID-069)
+
+`try_format` checked output stability but not whether the input only
+parsed after a repair, so the FFI `active_format` and the LSP style
+conversion could format healed input while the CLI refused it. The gate
+now lives in `try_format` (`FormatError::HealingRequired`), the FFI maps
+it to `ACTIVE_ERR_PARSE`, and the new variant is part of the public
+error enum. Tests cover the core refusal, a clean module, and the FFI
+path.
+
 ### Fix: the agent-kit leak scan reads the full output (SOLID-074)
 
 The eval loop scanned `json.dumps(r)`, which held only the last 300

@@ -2344,6 +2344,11 @@ impl Parser {
         end: BodyEnd,
         pending: &mut Vec<PendingInclude>,
     ) {
+        // W015 is once per statement (spec/grammar.md §2.1): the first
+        // stray token names the problem, the rest of the same statement's
+        // trailing run is skipped without a second warning. A new
+        // statement on the same line resets this.
+        let mut w015_line: Option<u32> = None;
         loop {
             // Parse budget (LANG-C-003): one pathological document must
             // fail with E029 rather than hold the embedding thread.
@@ -2426,11 +2431,19 @@ impl Parser {
                         }
                     }
                     self.note_same_line_statement();
+                    w015_line = None;
                     self.parse_ident_statement(fields, pending);
                 }
-                TokenKind::Let => self.parse_let(),
-                TokenKind::LBracket => self.parse_table_header(fields),
+                TokenKind::Let => {
+                    w015_line = None;
+                    self.parse_let();
+                }
+                TokenKind::LBracket => {
+                    w015_line = None;
+                    self.parse_table_header(fields);
+                }
                 TokenKind::At => {
+                    w015_line = None;
                     // `@…` statements: patch directives (`@patch`, `@remove`,
                     // `@rename` with `(`) or bare semantic blocks. Patches
                     // live at document root only (spec §2.9). A
@@ -2623,7 +2636,10 @@ impl Parser {
                              separate statements with a newline (spec/grammar.md §2.1)"
                                     .to_string()
                             };
-                        self.warn_at("W015", message, &tok);
+                        if w015_line != Some(tok.line) {
+                            self.warn_at("W015", message, &tok);
+                            w015_line = Some(tok.line);
+                        }
                     }
                     self.bump();
                 }

@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: emit W015 once per statement (SOLID-125)
+
+The grammar specifies one W015 per statement at the first trailing
+token, but the parser warned for every skipped token (`a = 1 2 3`
+produced two). The body parser now remembers the line that already
+warned and resets on a new statement, so one statement yields one
+W015 at its first trailing token. The test pins `a = 1 2 3` at one,
+a three-token run at one, the first token's span, and one warning per
+statement across lines; the old loop produced four warnings in the
+same test.
+
 ### Fix: make L014 ordering total and name the scope (SOLID-124)
 
 `depends_on` is keyed by a `HashMap`, and L014 sorted only by line, so

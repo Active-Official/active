@@ -22,11 +22,31 @@ fn eval(src: &str) -> Value {
 
 #[test]
 fn stray_numbers_are_announced_not_silently_dropped() {
-    assert_eq!(codes("a = 1 2 3\n"), vec!["W015", "W015"]);
+    // W015 is once per statement (spec/grammar.md §2.1), at the first
+    // trailing token: `2` here, not `2` and `3`.
+    assert_eq!(codes("a = 1 2 3\n"), vec!["W015"]);
     match eval("a = 1 2 3\n") {
         Value::Table(t) => assert!(matches!(t.get("a"), Some(Value::Int(1)))),
         other => panic!("unexpected root: {other:?}"),
     }
+}
+
+#[test]
+fn one_w015_per_statement_names_the_first_trailing_token() {
+    let module = parse("a = 1 2 3 4\nb = 5 6\n", "stmt").expect("recovering parse");
+    let findings: Vec<_> = module
+        .healing
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "W015")
+        .collect();
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    let first = findings[0]
+        .span
+        .as_ref()
+        .expect("first trailing token span");
+    assert_eq!((first.line, first.column), (1, 7), "{first:?}");
+    let second = findings[1].span.as_ref().expect("second statement span");
+    assert_eq!((second.line, second.column), (2, 7), "{second:?}");
 }
 
 #[test]

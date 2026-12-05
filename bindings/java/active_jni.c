@@ -65,22 +65,36 @@ JNIEXPORT jobjectArray JNICALL Java_active_Active_nativeCheck(JNIEnv *env,
                                                               jlong h) {
   (void)ignored;
   jclass str_cls = (*env)->FindClass(env, "java/lang/String");
-  jobjectArray empty = (*env)->NewObjectArray(env, 0, str_cls, NULL);
-  if (empty == NULL) {
+  if (str_cls == NULL)
     return NULL;
-  }
   if (h == 0) {
-    return empty;
+    // A zero handle is a binding bug (closed or never parsed); an empty
+    // array would read as "clean" and hide it.
+    throw_active(env, "native check failed: module handle is null");
+    return NULL;
   }
   struct ActiveDiagnosticSet *set =
       active_check((const struct ActiveModule *)(uintptr_t)h, NULL);
   if (set == NULL) {
-    return empty;
+    // SOLID-030: a failed native check is not a clean document. Throw
+    // with the thread's error code; never return an empty array.
+    int32_t code = active_last_error();
+    char message[128];
+    if (code == ACTIVE_ERR_OK) {
+      snprintf(message, sizeof(message),
+               "native check failed: no error text (the engine returned no "
+               "diagnostic set)");
+    } else {
+      snprintf(message, sizeof(message),
+               "native check failed with error %d (no diagnostic set)",
+               (int)code);
+    }
+    throw_active(env, message);
+    return NULL;
   }
   uintptr_t n = active_diagnostics_len(set);
   jobjectArray out = (*env)->NewObjectArray(env, (jsize)n, str_cls, NULL);
   if (out == NULL) {
-    (*env)->DeleteLocalRef(env, empty);
     active_diagnostics_free(set);
     return NULL;
   }
@@ -98,9 +112,17 @@ JNIEXPORT jobjectArray JNICALL Java_active_Active_nativeCheck(JNIEnv *env,
       return NULL;
     }
   }
-  (*env)->DeleteLocalRef(env, empty);
   active_diagnostics_free(set);
   return out;
+}
+
+/* Test hook (SOLID-030): exercise the failed-native-check path without a
+   live handle. The smoke asserts it throws; it must never return an empty
+   array. */
+JNIEXPORT jobjectArray JNICALL
+Java_active_Active_nativeCheckInvalidHandleForTest(JNIEnv *env,
+                                                   jclass ignored) {
+  return Java_active_Active_nativeCheck(env, ignored, 0);
 }
 
 JNIEXPORT jstring JNICALL Java_active_Active_nativeEval(JNIEnv *env,

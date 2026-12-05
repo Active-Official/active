@@ -39,7 +39,20 @@ public class SmokeTest {
             System.out.println("secret redacted ok");
         }
         threadConfinement();
+        nativeFailureIsNotClean();
         System.out.println("SMOKE-OK");
+    }
+
+    // SOLID-030: a null diagnostic set must throw, never look clean.
+    static void nativeFailureIsNotClean() {
+        boolean threw = false;
+        try {
+            Active.nativeCheckInvalidHandleForTest();
+        } catch (Active.ActiveException e) {
+            threw = e.getMessage() != null && e.getMessage().contains("module handle");
+        }
+        check(threw, "a failed native check must throw, not return an empty array");
+        System.out.println("native failure refused ok");
     }
 
     // SOLID-026: the C handle is confined to its creating thread. Another

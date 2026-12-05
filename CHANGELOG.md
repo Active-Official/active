@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: JNI throws on a failed native check (SOLID-030)
+
+`nativeCheck` returned an empty diagnostic array when `active_check`
+returned NULL (or the handle was zero), so a native failure looked like a
+clean document. It now throws `ActiveException` with the thread's
+`active_last_error` code (or a generic native-failure message when no code
+is set) and never returns an empty array on that path; a non-NULL set with
+zero diagnostics is still the clean result. A test hook exercises the
+failure path; the JDK 21 smoke asserts the exception, and the pre-fix
+binding fails that assertion (empty array).
+
 ### Audit: playground evaluates in a Worker with a timeout (SOLID-028, SOLID-029)
 
 The shim exported only through CommonJS or `window`, so it could not load

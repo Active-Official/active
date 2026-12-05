@@ -20,6 +20,12 @@ public final class Active implements AutoCloseable {
     private static native long nativeParse(byte[] src);
     private static native void nativeFreeModule(long h);
     private static native String[] nativeCheck(long h);
+    /**
+     * Test hook (SOLID-030): invoke the native check with an invalid
+     * handle. It must throw, never return an empty (clean-looking) array.
+     * Not part of the host API.
+     */
+    public static native String[] nativeCheckInvalidHandleForTest();
     private static native String nativeEval(long h);
 
     private final long handle;

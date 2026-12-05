@@ -39,6 +39,13 @@ const FLAT_DEPTH_THRESHOLD: usize = PARSER_MAX_BLOCK_DEPTH - 4;
 /// graph from overflowing the stack.
 const MAX_INLINE_DEPTH: usize = 128;
 
+/// Deepest expression-render recursion. The parser caps expression and
+/// block nesting at 64 each, so a parsed document needs at most 128
+/// levels; the extra headroom covers the render wrappers. A host-built
+/// arena beyond this is refused rather than recursing without bound
+/// (SOLID-101).
+const MAX_RENDER_DEPTH: usize = 256;
+
 /// Why the formatter refused to produce a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatError {
@@ -225,6 +232,7 @@ fn format_once(module: &Module, style: Style) -> (String, Option<FormatError>) {
         expr_base: None,
         expr_base_prefix: String::new(),
         inline_depth: std::cell::Cell::new(0),
+        render_depth: std::cell::Cell::new(0),
         failure: std::cell::Cell::new(None),
         out: String::new(),
     };
@@ -268,6 +276,11 @@ struct Formatter<'a> {
     /// Depth of unnamed-target inlining; a malformed/cyclic module must
     /// not recurse without bound.
     inline_depth: std::cell::Cell<usize>,
+    /// Depth of expression rendering. The parser bounds parsed input
+    /// (`MAX_EXPR_DEPTH`/`MAX_BLOCK_DEPTH`, 64 each); a host-built arena
+    /// has no such bound, so the formatter refuses beyond this guard
+    /// (SOLID-101).
+    render_depth: std::cell::Cell<usize>,
     /// Set when the pass hit a fallback that makes its text untrustworthy;
     /// [`try_format`] turns this into an error instead of a document.
     failure: std::cell::Cell<Option<FormatError>>,
@@ -1720,6 +1733,20 @@ impl<'a> Formatter<'a> {
     }
 
     fn render_expr(&self, id: NodeId) -> String {
+        let depth = self.render_depth.get();
+        if depth >= MAX_RENDER_DEPTH {
+            // A parsed document cannot reach this; a host-built arena can.
+            // Refuse the document rather than emit a partial value.
+            self.failure.set(Some(FormatError::UnrenderableReference));
+            return "null".to_string();
+        }
+        self.render_depth.set(depth + 1);
+        let text = self.render_expr_inner(id);
+        self.render_depth.set(depth);
+        text
+    }
+
+    fn render_expr_inner(&self, id: NodeId) -> String {
         match self.module.get(id) {
             Some(Node::Literal(v)) => {
                 // A materialized secret or blob has no source form: the

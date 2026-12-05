@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: the formatter refuses host-built values beyond a depth guard (SOLID-101)
+
+`render_expr` recursed without a depth limit, so a host-built arena (not
+bounded by the parser's ceilings) could overflow the stack. The
+formatter now tracks render depth and refuses past 256 levels with
+`UnrenderableReference` (the parser caps expression and block nesting at
+64 each, so a parsed document never reaches it); values beyond the
+parser's 64-level expression ceiling are still refused by the existing
+reparse check. Tests build a 300-deep host module (refused) and a
+50-deep one (renders).
+
 ### Fix: schema metadata strings containing `${` round-trip (SOLID-099)
 
 The formatter emitted schema metadata strings (deprecated reasons, enum

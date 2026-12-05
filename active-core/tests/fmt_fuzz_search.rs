@@ -125,6 +125,41 @@ fn generate(seed: &mut u64) -> String {
     out
 }
 
+fn deep_host_module(depth: usize) -> active_core::Module {
+    let mut module = active_core::Module::new("host-deep");
+    let mut node = module.add_node(active_core::ir::Node::Literal(active_core::Value::Int(1)));
+    for _ in 0..depth {
+        node = module.add_node(active_core::ir::Node::Array {
+            elements: vec![node],
+        });
+    }
+    let root = module.add_node(active_core::ir::Node::Table {
+        fields: [("deep".to_string(), node)].into_iter().collect(),
+    });
+    module.root = Some(root);
+    module
+}
+
+#[test]
+fn a_host_built_value_past_the_render_depth_is_refused() {
+    // SOLID-101: the parser bounds its own input; a host-built arena has
+    // no such bound, so the formatter's render guard refuses it.
+    let module = deep_host_module(300);
+    assert_eq!(
+        fmt::try_format(&module, Style::Indent),
+        Err(fmt::FormatError::UnrenderableReference)
+    );
+}
+
+#[test]
+fn a_host_built_value_within_the_parser_depth_renders() {
+    // A host-built value deeper than the parser's expression ceiling
+    // (64) is refused by the reparse check even though the render guard
+    // is higher; within the ceiling it formats normally.
+    let module = deep_host_module(50);
+    assert!(fmt::try_format(&module, Style::Indent).is_ok());
+}
+
 #[test]
 fn a_literal_interpolation_opener_in_a_schema_string_is_escaped() {
     // SOLID-099: `${` in a schema string is literal text, so the formatter

@@ -262,8 +262,9 @@ fn budget_data_with_redactor(
     // LANG-C-015: a zero field means "shipped default" at every consumer,
     // so the report resolves the budget like the receipts and the audit
     // do. A library embedder that hands `viz` a zeroed `Budget` would
-    // otherwise read `limits.nodes = 0` and a zero headroom, and the
-    // cost model would bound itself by a zero ceiling.
+    // otherwise read `limits.nodes = 0` and a zero headroom. (The cost
+    // model resolves its own budget; this pass resolves because the
+    // limits and headroom are computed here.)
     let budget = budget.resolve();
     // `usage.nodes` is the whole-document arena length, not the demanded
     // node count: `limits.nodes` (X001) bounds the arena, so this is the

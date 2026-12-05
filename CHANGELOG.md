@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: resolve the budget before the cost model sizes nodes (SOLID-121)
+
+A direct library caller passing an all-zero `Budget` hit the
+materialization placeholder: every node reported one unit and depth 0,
+so the cost model understated the cost. Zero means the shipped default
+(`Budget::resolve`), never a disabled ceiling. The cost model and the
+bounds pass now resolve first, and the zero-only placeholder is gone;
+`UNLIMITED` still computes exact units. Unit tests cover all-zero,
+partly-zero, `Budget::unlimited()`, and an explicit `UNLIMITED`
+sentinel; reverting the resolution makes the all-zero test fail with
+one unit instead of eight.
+
 ### Spec: state the disjunction widening exception in the table (SOLID-119)
 
 The compatibility table said every removed disjunction branch is C042

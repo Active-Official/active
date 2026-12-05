@@ -106,11 +106,16 @@ pub fn cost_model(
     demand: &Demand,
     profile: &crate::secret::SecretProfile,
 ) -> CostModel {
+    // A zero field means the shipped default on every surface
+    // (`Budget::resolve`). Resolve here so a direct library caller that
+    // passes an all-zero budget gets real DP units instead of the
+    // disabled-ceiling placeholder bounds.
+    let budget = budget.resolve();
     let closure = match demand {
         Demand::All => Closure::all(),
         Demand::Cone(path) => cone_closure(module, path).unwrap_or(Closure::all()),
     };
-    cost_model_for(module, budget, &closure, profile)
+    cost_model_for(module, &budget, &closure, profile)
 }
 
 fn cost_model_for(
@@ -423,6 +428,7 @@ fn reason_for(own: CostClass, node: Option<&Node>, hops: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::UNLIMITED;
 
     fn module(source: &str) -> Module {
         crate::parse(source, "cost").expect("parse")
@@ -430,6 +436,100 @@ mod tests {
 
     fn profile(module: &Module) -> crate::secret::SecretProfile {
         crate::secret::SecretProfile::analyze_with_profile(module, None)
+    }
+
+    fn all_zero_budget() -> Budget {
+        Budget {
+            max_nodes: 0,
+            max_depth: 0,
+            max_array_len: 0,
+            max_keys: 0,
+            max_wall_ms: 0,
+            max_value_size: 0,
+            max_total_value_size: 0,
+        }
+    }
+
+    fn node_at<'a>(model: &'a CostModel, path: &str) -> &'a CostNode {
+        model
+            .top
+            .iter()
+            .find(|node| node.path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("no node at {path}"))
+    }
+
+    #[test]
+    fn an_all_zero_budget_resolves_to_the_shipped_defaults() {
+        // SOLID-121: a zero field is "shipped default", never "disabled".
+        // The raw all-zero budget used to hit the placeholder DP bounds
+        // (every node size 1, depth 0), so the report understated cost.
+        let m = module("app = { host = \"example\" }\n");
+        let p = profile(&m);
+        let model = cost_model(&m, &all_zero_budget(), &Demand::All, &p);
+        let resolved = cost_model(&m, &Budget::default(), &Demand::All, &p);
+        assert_eq!(
+            node_at(&model, "app.host").charged_units,
+            1 + "example".len() as u64,
+            "a zero size limit must resolve to the shipped default"
+        );
+        assert_eq!(
+            node_at(&model, "app").depth,
+            1,
+            "a zero depth limit must resolve to the shipped default"
+        );
+        assert_eq!(
+            model.class_units, resolved.class_units,
+            "an all-zero direct budget reports the same units as the default"
+        );
+        assert_eq!(
+            node_at(&model, "app").depth,
+            node_at(&resolved, "app").depth
+        );
+    }
+
+    #[test]
+    fn a_partly_zero_budget_mixes_defaults_with_set_fields() {
+        let m = module("app = { host = \"example\" }\n");
+        let p = profile(&m);
+        let budget = Budget {
+            max_value_size: 2,
+            ..all_zero_budget()
+        };
+        let model = cost_model(&m, &budget, &Demand::All, &p);
+        assert_eq!(
+            node_at(&model, "app.host").charged_units,
+            3,
+            "a set ceiling still applies (limit + 1 saturation)"
+        );
+        assert_eq!(
+            node_at(&model, "app").depth,
+            1,
+            "the zero depth field resolves to the default"
+        );
+    }
+
+    #[test]
+    fn unlimited_budgets_keep_exact_units() {
+        let m = module("app = { host = \"example\" }\n");
+        let p = profile(&m);
+        let unlimited = cost_model(&m, &Budget::unlimited(), &Demand::All, &p);
+        assert_eq!(
+            node_at(&unlimited, "app.host").charged_units,
+            1 + "example".len() as u64,
+            "UNLIMITED computes exact units, never the placeholder"
+        );
+        assert_eq!(node_at(&unlimited, "app").depth, 1);
+
+        let sentinel = Budget {
+            max_value_size: UNLIMITED,
+            ..all_zero_budget()
+        };
+        let model = cost_model(&m, &sentinel, &Demand::All, &p);
+        assert_eq!(
+            node_at(&model, "app.host").charged_units,
+            1 + "example".len() as u64,
+            "an explicit UNLIMITED size computes exact units while other zeros take defaults"
+        );
     }
 
     #[test]

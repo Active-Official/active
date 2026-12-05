@@ -1865,39 +1865,19 @@ fn materialization_bounds(
     scope: DpScope<'_>,
     clamp: Option<&[bool]>,
 ) -> Result<DpBounds, EvalError> {
-    if budget.max_value_size == 0 && budget.max_depth == 0 && budget.max_total_value_size == 0 {
-        // No size bound to compute (every ceiling disabled), but a cost
-        // report still clamps material nodes so it carries no length.
-        let mut size = vec![1u64; module.arena.len()];
-        if let Some(clamp) = clamp {
-            for (i, material) in clamp.iter().enumerate() {
-                if *material && i < size.len() {
-                    size[i] = crate::secret::MARKER_SIZE;
-                }
-            }
-        }
-        return Ok(DpBounds {
-            total: 0,
-            size,
-            depth: vec![0u64; module.arena.len()],
-            max_depth: 0,
-        });
-    }
+    // The engine resolves its budget before the walk; resolving again is
+    // idempotent and keeps this pass total for any caller. A zero field
+    // means the shipped default (`Budget::resolve`), never a disabled
+    // ceiling, so an all-zero budget computes real bounds instead of the
+    // old placeholder (every node size 1, depth 0).
+    let budget = budget.resolve();
     // Separate saturation caps: comparing against `limit + 1` keeps
     // numbers tiny, and `>= cap` (instead of `> limit`) stays correct
-    // even at `u64::MAX`, where `limit + 1` saturates. A disabled
-    // limit (0) caps at `u64::MAX` so accounting stays exact while
-    // its trip check is skipped.
-    let size_cap = if budget.max_value_size == 0 {
-        u64::MAX
-    } else {
-        budget.max_value_size.saturating_add(1)
-    };
-    let depth_cap = if budget.max_depth == 0 {
-        u64::MAX
-    } else {
-        budget.max_depth.saturating_add(1)
-    };
+    // even at `u64::MAX`, where `limit + 1` saturates. An `UNLIMITED`
+    // limit caps at `u64::MAX` so accounting stays exact while its trip
+    // check never fires.
+    let size_cap = budget.max_value_size.saturating_add(1);
+    let depth_cap = budget.max_depth.saturating_add(1);
     let mut size = vec![1u64; module.arena.len()];
     let mut depth = vec![0u64; module.arena.len()];
     let sat_size = |a: u64, b: u64| a.saturating_add(b).min(size_cap);
@@ -2036,7 +2016,7 @@ fn materialization_bounds(
         // `>= cap` (not `> limit`): identical for ordinary limits,
         // and still correct at `u64::MAX`, where `limit + 1`
         // saturates and only a truly astronomical bound trips.
-        if scope.enforces() && budget.max_value_size != 0 && size[i] >= size_cap {
+        if scope.enforces() && size[i] >= size_cap {
             return Err(EvalError::budget_exceeded(
                 BudgetKind::ValueSize,
                 budget.max_value_size,
@@ -2044,7 +2024,7 @@ fn materialization_bounds(
                 Some(id),
             ));
         }
-        if scope.enforces() && budget.max_depth != 0 && depth[i] >= depth_cap {
+        if scope.enforces() && depth[i] >= depth_cap {
             return Err(EvalError::budget_exceeded(
                 BudgetKind::Depth,
                 budget.max_depth,
@@ -2053,10 +2033,7 @@ fn materialization_bounds(
             ));
         }
         total = total.saturating_add(size[i]);
-        if scope.enforces()
-            && budget.max_total_value_size != 0
-            && total >= budget.max_total_value_size.saturating_add(1)
-        {
+        if scope.enforces() && total >= budget.max_total_value_size.saturating_add(1) {
             return Err(EvalError::budget_exceeded(
                 BudgetKind::TotalSize,
                 budget.max_total_value_size,

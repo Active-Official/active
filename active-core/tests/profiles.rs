@@ -84,8 +84,7 @@ fn profiles_reference_base_keys_and_lets() {
 
 #[test]
 fn unknown_profile_warns_w002_without_merge() {
-    let module =
-        parse_file(&fixture("main_unknown.active"), parse_opts()).expect("must parse");
+    let module = parse_file(&fixture("main_unknown.active"), parse_opts()).expect("must parse");
     let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
     assert!(diags.iter().any(|d| d.code == "W002"), "{diags:?}");
     let json = active_core::convert::value_to_pretty_json(&value);
@@ -95,8 +94,7 @@ fn unknown_profile_warns_w002_without_merge() {
 
 #[test]
 fn type_mismatch_override_wins_without_a_warning() {
-    let module =
-        parse_file(&fixture("main_mismatch.active"), parse_opts()).expect("must parse");
+    let module = parse_file(&fixture("main_mismatch.active"), parse_opts()).expect("must parse");
     let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
     assert!(
         diags.iter().all(|d| d.code != "W003"),
@@ -110,11 +108,8 @@ fn type_mismatch_override_wins_without_a_warning() {
 #[test]
 fn broken_inactive_profile_still_fails() {
     // Strictness: an unselected profile's errors fail the run.
-    let module = parse_file(
-        &fixture("main_broken_inactive.active"),
-        parse_opts(),
-    )
-    .expect("must parse");
+    let module =
+        parse_file(&fixture("main_broken_inactive.active"), parse_opts()).expect("must parse");
     assert!(
         Engine::new().evaluate(&module).is_err(),
         "unselected broken profile must fail evaluation"
@@ -152,11 +147,8 @@ fn profile_selection_is_deterministic() {
 fn override_with_no_profiles_warns_about_override() {
     // No profile blocks at all: an explicit --profile names an unknown
     // profile (the override takes precedence over the absent key).
-    let module = parse_file(
-        &fixture("main_unknown_noprofiles.active"),
-        parse_opts(),
-    )
-    .expect("must parse");
+    let module =
+        parse_file(&fixture("main_unknown_noprofiles.active"), parse_opts()).expect("must parse");
     let mut engine = Engine::new();
     engine.profile_override = Some("prod".into());
     let (_, diags) = engine.evaluate(&module).expect("must evaluate");
@@ -194,11 +186,8 @@ fn profile_key_shadowing_base_key_resolves_to_base() {
 
 #[test]
 fn unknown_selector_warns_even_without_profiles() {
-    let module = parse_file(
-        &fixture("main_unknown_noprofiles.active"),
-        parse_opts(),
-    )
-    .expect("must parse");
+    let module =
+        parse_file(&fixture("main_unknown_noprofiles.active"), parse_opts()).expect("must parse");
     let (_, diags) = Engine::new().evaluate(&module).expect("must evaluate");
     assert!(diags.iter().any(|d| d.code == "W002"), "{diags:?}");
 }
@@ -223,11 +212,8 @@ fn no_profile_override_takes_precedence_over_invalid_root_selector() {
 
 #[test]
 fn null_to_value_override_wins_without_a_warning() {
-    let module = parse_file(
-        &fixture("main_null_override.active"),
-        parse_opts(),
-    )
-    .expect("must parse");
+    let module =
+        parse_file(&fixture("main_null_override.active"), parse_opts()).expect("must parse");
     let (value, diags) = Engine::new().evaluate(&module).expect("must evaluate");
     assert!(
         diags.iter().all(|d| d.code != "W003"),
@@ -362,8 +348,7 @@ fn formatter_escapes_profile_names_that_look_like_interpolation() {
 #[test]
 fn profile_blocks_round_trip_through_fmt() {
     for style in [active_core::Style::Brace, active_core::Style::Indent] {
-        let module = parse_file(&fixture("main_select.active"), parse_opts())
-            .expect("must parse");
+        let module = parse_file(&fixture("main_select.active"), parse_opts()).expect("must parse");
         let out = active_core::fmt::format(&module, style);
         assert!(out.contains("profile"), "profile blocks survive fmt: {out}");
         let module2 =

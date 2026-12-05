@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: compat reports `requires` and deprecation changes (SOLID-023)
+
+The compatibility checker ignored `requires` and `deprecated`. A new
+`requires` condition (or a retargeted trigger) now reports C042: it
+narrows applicability and can refuse documents that previously validated;
+removing one is a widening and stays silent. A deprecation note added,
+removed, or reworded reports **C047** at info severity (old documents
+still validate), so removing a migration window is visible without being
+called breaking. `expr_signature` canonicalises the trigger (cycle-safe).
+Normative: `spec/schema-evolution.md`; `docs/diagnostics.md` C047.
+
 ### Audit: compat compares duration and quantity bounds by value (SOLID-022)
 
 The compatibility checker recognised only Int/Float literal bounds, so

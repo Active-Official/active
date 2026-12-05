@@ -32,6 +32,11 @@ pub mod code {
     /// Closing rejects keys that were addable; opening withdraws the
     /// "no extra keys" promise readers may rely on.
     pub const CLOSED_CHANGED: &str = "C046";
+    /// A field's deprecation note was added, removed, or changed
+    /// (SOLID-023). Informational: removing a deprecation does not break
+    /// old documents, but it closes a migration window consumers planned
+    /// around.
+    pub const DEPRECATION_CHANGED: &str = "C047";
     /// Breaking-change summary for a non-empty error set.
     pub const BREAKING_SUMMARY: &str = "E040";
 }
@@ -179,6 +184,13 @@ struct Constraints {
     /// The declared default's canonical literal text (L-P10): part of the
     /// contract, so any add/remove/change is reported.
     default: Option<String>,
+    /// The `requires` trigger's canonical target (SOLID-023). Adding a
+    /// condition, or changing its target, narrows applicability; removing
+    /// it widens.
+    requires: Option<String>,
+    /// The deprecation note (`Some("")` for bare `true`). Adding is
+    /// informational; removing closes a migration window and is reported.
+    deprecated: Option<String>,
 }
 
 /// One disjunction branch, compared direction-aware: a removed branch is
@@ -594,6 +606,12 @@ fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
         Some(_) => Some("<computed>".to_string()),
         None => None,
     };
+    // `requires`: a literal/bound target has a canonical signature; an
+    // opaque expression is still tracked as present-but-dynamic so a
+    // condition can never appear or vanish unnoticed (SOLID-023).
+    let requires = field.requires.map(|id| {
+        crate::ir::expr_signature(module, id).unwrap_or_else(|| "<computed>".to_string())
+    });
     Constraints {
         min,
         max,
@@ -606,6 +624,8 @@ fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
         has_computed: c1 || c2 || c3 || c4 || c5 || c6,
         one_of,
         default,
+        requires,
+        deprecated: field.deprecated.clone(),
     }
 }
 
@@ -615,6 +635,14 @@ fn tightened(old: &Constraints, new: &Constraints) -> bool {
     // its presence is surfaced rather than assumed safe.
     if old.has_computed != new.has_computed {
         return true;
+    }
+    // A `requires` condition narrows applicability: gaining one (or
+    // retargeting it) can refuse a document that previously validated.
+    // Removing it widens the set and is not breaking (SOLID-023).
+    match (&old.requires, &new.requires) {
+        (None, Some(_)) => return true,
+        (Some(old_target), Some(new_target)) if old_target != new_target => return true,
+        _ => {}
     }
     let raises = |o: Option<Bound>, n: Option<Bound>| match (o, n) {
         (None, Some(_)) => true,
@@ -709,6 +737,9 @@ fn describe_constraints(c: &Constraints) -> String {
     }
     if let Some(v) = &c.members {
         parts.push(format!("enum={}", v.join("|")));
+    }
+    if let Some(v) = &c.requires {
+        parts.push(format!("requires={v}"));
     }
     if let Some(v) = c.closed {
         parts.push(format!("closed={v}"));
@@ -1199,6 +1230,32 @@ pub fn compare(old: &Module, new: &Module) -> Result<Vec<CompatFinding>, String>
                             )
                     };
                     findings.push(CompatFinding::error(code::TYPE_CHANGED, path, message));
+                }
+                if old_field.constraints.deprecated != new_field.constraints.deprecated {
+                    // Adding a deprecation is informational; removing one
+                    // closes a migration window consumers planned around
+                    // (SOLID-023). Never breaking: old documents still
+                    // validate.
+                    let message = match (
+                        &old_field.constraints.deprecated,
+                        &new_field.constraints.deprecated,
+                    ) {
+                        (None, Some(_)) => {
+                            format!("field '{path}' is now deprecated: plan a migration")
+                        }
+                        (Some(_), None) => format!(
+                            "field '{path}' is no longer deprecated: the migration window closed"
+                        ),
+                        (Some(_), Some(_)) => format!(
+                            "field '{path}' deprecation note changed: the migration guidance moved"
+                        ),
+                        (None, None) => unreachable!("only reached when the notes differ"),
+                    };
+                    findings.push(CompatFinding::info(
+                        code::DEPRECATION_CHANGED,
+                        path,
+                        message,
+                    ));
                 }
                 if old_field.required != new_field.required && new_field.required {
                     // Removing a default makes the field required

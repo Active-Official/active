@@ -806,3 +806,83 @@ fn duration_bounds_compare_by_value() {
         assert_eq!(got, breaking, "{what}: {findings:?}");
     }
 }
+
+#[test]
+fn requires_changes_have_direction_aware_findings() {
+    // SOLID-023: adding or retargeting a `requires` narrows applicability;
+    // removing it widens.
+    let cases = [
+        (
+            "add",
+            "schema = { m = Bool, x = Int }\nm = true\nx = 1\n",
+            "schema = { m = Bool, x = Int(requires = \"m\") }\nm = true\nx = 1\n",
+            true,
+        ),
+        (
+            "retarget",
+            "schema = { m = Bool, g = Bool, x = Int(requires = \"m\") }\nm = true\ng = true\nx = 1\n",
+            "schema = { m = Bool, g = Bool, x = Int(requires = \"g\") }\nm = true\ng = true\nx = 1\n",
+            true,
+        ),
+        (
+            "remove",
+            "schema = { m = Bool, x = Int(requires = \"m\") }\nm = true\nx = 1\n",
+            "schema = { m = Bool, x = Int }\nm = true\nx = 1\n",
+            false,
+        ),
+        (
+            "same",
+            "schema = { m = Bool, x = Int(requires = \"m\") }\nm = true\nx = 1\n",
+            "schema = { m = Bool, x = Int(requires = \"m\") }\nm = true\nx = 1\n",
+            false,
+        ),
+    ];
+    for (what, old, new, breaking) in cases {
+        let findings = compare_docs(old, new);
+        let got = findings
+            .iter()
+            .any(|f| f.code == code::TYPE_CHANGED && f.is_breaking());
+        assert_eq!(got, breaking, "{what}: {findings:?}");
+    }
+}
+
+#[test]
+fn deprecation_changes_are_informational() {
+    let plain = "schema = { x = Int }\nx = 1\n";
+    let deprecated = "schema = { x = Int(deprecated = true) }\nx = 1\n";
+    let reworded = "schema = { x = Int(deprecated = \"use y\") }\nx = 1\n";
+
+    for (what, old, new) in [
+        ("add", plain, deprecated),
+        ("remove", deprecated, plain),
+        ("reword", deprecated, reworded),
+    ] {
+        let findings = compare_docs(old, new);
+        let finding = findings
+            .iter()
+            .find(|f| f.code == code::DEPRECATION_CHANGED)
+            .unwrap_or_else(|| panic!("{what}: missing C047: {findings:?}"));
+        assert_eq!(finding.severity, "info", "{what}: {finding:?}");
+        assert!(!finding.is_breaking(), "{what}: {finding:?}");
+    }
+}
+
+#[test]
+fn a_field_can_gain_requires_and_deprecation_at_once() {
+    let old = "schema = { m = Bool, x = Int }\nm = true\nx = 1\n";
+    let new =
+        "schema = { m = Bool, x = Int(requires = \"m\", deprecated = true) }\nm = true\nx = 1\n";
+    let findings = compare_docs(old, new);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code::TYPE_CHANGED && f.is_breaking()),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code::DEPRECATION_CHANGED && f.severity == "info"),
+        "{findings:?}"
+    );
+}

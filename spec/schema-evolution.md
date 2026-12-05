@@ -88,6 +88,9 @@ schema = {
 | Root-schema `check` rule added, removed, or changed (compared as authored text; whitespace-only edits also report) | C045 | error | Cross-field behavior changes; documents that passed may now fail |
 | Table `closed` flag: open → closed | C046 | error | Keys outside the declared set now fail T005; documents that added them fail the new schema (L-P11) |
 | Table `closed` flag: closed → open | C046 | error | The "no extra keys" promise is withdrawn; readers that relied on the closed key set can be misled even though the accepted value set grows (L-P11) |
+| `requires` condition added or retargeted | C042 | error | Narrows applicability: a field that was usable unconditionally may now need its trigger enabled (SOLID-023) |
+| `requires` condition removed | - | - | Widens the accepted set |
+| Deprecation note added, removed, or changed | C047 | info | Not breaking (old documents still validate); removing a deprecation closes a migration window consumers planned around (SOLID-023) |
 | Root-schema `closed` flag changed (either direction) | C046 | error | The same promise change applies to the document's top-level keys; the finding path is `<root>` |
 | Disjunction branch table `closed` flag changed (either direction), including tables nested inside a branch | C046 | error | The same promise change inside a `OneOf` branch; the branch is paired with its counterpart (closedness is not a branch removal), and the message names the branch by an order-independent type descriptor |
 

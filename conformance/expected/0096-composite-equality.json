@@ -1,0 +1,7 @@
+{
+  "same_array": true,
+  "same_table": true,
+  "different": false,
+  "different_keys": false,
+  "array_not_table": false
+}

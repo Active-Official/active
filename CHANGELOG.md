@@ -10,6 +10,23 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: `==`/`!=` are structural for arrays and tables (SOLID-038, SOLID-049)
+
+`value_eq` had no `Array`/`Table` arms, so every composite compared false
+even though the spec promised structural equality. Arrays now compare
+element-wise in order; tables compare their key sets and the value at
+each key, independent of insertion order (the same order-insensitive
+identity `content_hash` gives). The comparison walks an explicit worklist,
+so a deeply nested value cannot exhaust the call stack. The Python Oracle
+mirrors the rule and conformance case 0096 pins both.
+
+The same change corrects the spec's non-finite contradiction: a literal
+that parses to `inf`/`nan` is E023 at parse, an arithmetic or quantity
+result that overflows or is NaN is T001, and a resilient coercion that
+would produce one is T002. The JSON export's `{"$active.float": ...}` tag
+is defense in depth for a host-held value only; it is not a value source
+or an alternate spelling, and a NaN is not reachable through evaluation.
+
 ### Docs: publishing is non-atomic; half-shipped tag recovery (SOLID-037)
 
 `spec/packaging.md` admitted a missing trusted-publisher entry fails the

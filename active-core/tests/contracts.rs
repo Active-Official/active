@@ -592,7 +592,11 @@ fn a_table_container_change_names_the_profile() {
 
 #[test]
 fn an_agreeing_table_container_is_never_blamed() {
-    let src = "let expected = { port = 5 }\n\
+    // The profile repeats the base table exactly, so it introduced
+    // nothing. The expectation differs from that table, so the
+    // structural comparison still fails and exercises blame: the failure
+    // names no profile.
+    let src = "let expected = { port = 6 }\n\
                # @constraint: value == expected\n\
                server = { port = 5 }\n\
                profile \"prod\" { server = { port = 5 } }\n\

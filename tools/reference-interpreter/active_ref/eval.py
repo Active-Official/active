@@ -2,7 +2,7 @@
 
 Implements the shipped semantics the approved design and Bud's gap
 decisions specify. The oracle is written from the spec; composite
-equality deliberately matches shipped behavior (always false, P37-N1).
+equality is structural, matching the Rust evaluator.
 """
 
 from __future__ import annotations
@@ -75,25 +75,40 @@ def _float_result(value: float) -> Value:
 
 
 def value_eq(a: Value, b: Value) -> bool:
-    # P37-N1: composites/secrets/blobs are never equal in the shipped
-    # engine; the spec's structural claim stands and is gap-blocked.
-    if a.kind != b.kind:
-        return False
-    if a.kind == "null":
-        return True
-    if a.kind == "bool":
-        return a.data == b.data
-    if a.kind == "int":
-        return a.data == b.data
-    if a.kind == "float":
-        return a.data == b.data
-    if a.kind == "string":
-        return a.data == b.data
-    if a.kind == "duration":
-        return a.data == b.data
-    if a.kind == "quantity":
-        return a.data == b.data and a.unit == b.unit
-    return False
+    # Structural equality (spec 3.3). An explicit worklist mirrors the
+    # Rust evaluator: arrays compare element-wise, tables compare their
+    # key sets and values independent of insertion order, and every
+    # scalar kind must match. Secrets and blobs never compare equal.
+    work = [(a, b)]
+    while work:
+        x, y = work.pop()
+        if x.kind != y.kind:
+            return False
+        if x.kind == "null":
+            continue
+        if (
+            x.kind == "bool"
+            or x.kind == "int"
+            or x.kind == "float"
+            or x.kind == "string"
+            or x.kind == "duration"
+        ):
+            if x.data != y.data:
+                return False
+        elif x.kind == "quantity":
+            if x.data != y.data or x.unit != y.unit:
+                return False
+        elif x.kind == "array":
+            if len(x.data) != len(y.data):
+                return False
+            work.extend(zip(x.data, y.data))
+        elif x.kind == "table":
+            if x.data.keys() != y.data.keys():
+                return False
+            work.extend((value, y.data[key]) for key, value in x.data.items())
+        else:
+            return False
+    return True
 
 
 @dataclass

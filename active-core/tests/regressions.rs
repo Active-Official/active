@@ -285,6 +285,58 @@ fn float_equality_is_structural_not_epsilon() {
 }
 
 #[test]
+fn composite_equality_is_structural() {
+    // SOLID-049: `==`/`!=` promised structural equality (spec section
+    // 3.3), but `value_eq` had no Array/Table arms and every composite
+    // compared false. Arrays compare element-wise in order; tables
+    // compare key sets and values, independent of insertion order.
+    let json = eval_json(
+        "[t]\n\
+         same_array = [1, 2, { x = 3 }] == [1, 2, { x = 3 }]\n\
+         different_array = [1, 2] == [1, 3]\n\
+         same_table = { a = 1, b = [true] } == { a = 1, b = [true] }\n\
+         key_order = { a = 1, b = 2 } == { b = 2, a = 1 }\n\
+         different_table = { a = 1 } == { a = 2 }\n\
+         different_keys = { a = 1 } == { b = 1 }\n\
+         different_lengths = [1] == [1, 2]\n\
+         array_vs_table = [] == {}\n\
+         not_equal = [1] != [1, 2]\n\
+         identity = { nested = [1, { deep = 2 }] } == { nested = [1, { deep = 2 }] }\n",
+    );
+    for (name, want) in [
+        ("same_array", true),
+        ("different_array", false),
+        ("same_table", true),
+        ("key_order", true),
+        ("different_table", false),
+        ("different_keys", false),
+        ("different_lengths", false),
+        ("array_vs_table", false),
+        ("not_equal", true),
+        ("identity", true),
+    ] {
+        assert!(
+            json.contains(&format!("\"{name}\": {want}")),
+            "expected {name} = {want}, got: {json}"
+        );
+    }
+}
+
+#[test]
+fn a_table_compares_equal_to_itself_through_an_identifier() {
+    // Edge case from the SOLID-049 guidance: a value compared with
+    // itself is equal, including a composite reached by identifier.
+    let json = eval_json(
+        "[t]\n\
+         t = { z = [1, { k = true }] }\n\
+         itself = t == t\n\
+         copy = t == { z = [1, { k = true }] }\n",
+    );
+    assert!(json.contains("\"itself\": true"), "{json}");
+    assert!(json.contains("\"copy\": true"), "{json}");
+}
+
+#[test]
 fn duration_ratio_saturates_instead_of_wrapping() {
     // Bug: a ratio above i64::MAX cast to a negative Int. Durations
     // saturate at u64::MAX, so the ratio must saturate at i64::MAX.

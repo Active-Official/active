@@ -1,0 +1,9 @@
+let x = [1, { k = true }]
+let y = [1, { k = true }]
+let z = { a = 1, b = [2] }
+let w = { b = [2], a = 1 }
+same_array = x == y
+same_table = z == w
+different = x == [1, { k = false }]
+different_keys = z == { a = 1 }
+array_not_table = [] == {}

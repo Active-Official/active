@@ -435,10 +435,10 @@ fn constraints_see_a_table_union() {
     let (_, diags) = eval_resilient(src);
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, "T006");
-    // A table comparison is documented false in the shipped engine
-    // (spec/specification.md P37-N1), so this pins the union's *evaluation*:
-    // before the shared merge arm the `+` yielded None and the whole
-    // predicate was skipped without a diagnostic.
+    // The union is `{ x = 1, y = 2 }` and `out` holds `y = 3`, so the
+    // structural comparison is false and this pins the union's
+    // *evaluation*: before the shared merge arm the `+` yielded None and
+    // the whole predicate was skipped without a diagnostic.
 }
 
 #[test]

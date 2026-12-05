@@ -316,20 +316,30 @@ and evaluation continues over the expanded module.
   clamped (L-P44, inheriting the B-011 pin): subtraction underflow and a
   negative scalar factor are rejected so an authoring mistake cannot
   silently become "expires immediately".
-- Non-finite floats (`inf`, `-inf`, `nan`) are legitimate values; the JSON
-  export tags them (`{"$active.float": "inf"}`) and never maps them to
-  `null`; `content_hash` distinguishes them from `null` (LANG-F-003).
+- Non-finite floats are never Active values. A literal that parses to
+  `inf` or `nan` is E023 at parse (LANG-B-009); an arithmetic or quantity
+  result that overflows or is NaN is T001 (LANG-B-901); a resilient
+  coercion that would produce one is T002. The JSON export's
+  `{"$active.float": "inf"|"-inf"|"nan"}` tag is defense in depth for a
+  host-held value: it keeps such a value distinguishable from `null` in
+  `content_hash`, and it is neither a value source nor an alternate
+  spelling (LANG-F-003, `spec/converters.md` §"Non-finite floats").
 - `Quantity(f64, Unit)`: equality requires equal canonical value **and** equal canonical unit (same-dimension literals normalize first: `1kHz == 1000Hz` and `20Cel == 293.15K` are true; cross-dimension equality is false, never an error).
 - Ordering (`<` `<=` `>` `>=`) compares numerically: `Float`/`Float`,
   `Int`/`Int`, and mixed `Int`/`Float` (promoted exactly, including
-  values beyond 2^53). `Float` ordering follows IEEE 754, so a NaN —
-  reachable through overflow arithmetic such as infinity minus
-  infinity — compares false with every value; mixed comparisons with a
-  NaN are likewise false.
+  values beyond 2^53). `Float` ordering follows IEEE 754, so a NaN
+  compares false with every value, and mixed comparisons with a NaN are
+  likewise false. Evaluation cannot produce a NaN (a non-finite result
+  is T001), so that rule describes only a host-held defense-in-depth
+  value.
 - `==`/`!=` are structural for all values (see `value_eq`): an `Int` and a
   `Float` are different structures even when numerically equal, while
   ordering between them is numeric. Float equality is exact, not an
-  epsilon window.
+  epsilon window. Arrays compare element-wise in order; tables compare
+  their key sets and the value at each key, so insertion order does not
+  affect equality (the same order-insensitive identity `content_hash`
+  gives). Secrets never compare equal, including to themselves
+  (`spec/secrets.md` §2).
 - `+` on two tables is the L-P09 merge, not arithmetic: the operands unify
   recursively at Local priority (the same priority as a local leaf), equal
   values agree, and a scalar, array, or shape disagreement at a path is
@@ -621,10 +631,11 @@ normalization (Chapter 4).
 | Bool | `== !=` | Bool | Bool |
 | String | `== !=` | String | Bool (exact bytes) |
 | String | `+` or ordering | any | T001 (no concatenation) |
-| Array/Table | `== !=` | any | **Currently false in the shipped engine** (open gap P37-N1); ordering is T001 |
+| Array/Table | `== !=` | Array/Table | Structural: arrays element-wise in order; tables by key set and value, independent of insertion order; ordering is T001 |
 | Secret | any operator | any | Arithmetic/ordering T001; `==`/`!=` produce a material boolean that the export redacts (open observation P37-N2) |
 | Blob | any operator | any | T001 |
-| Mismatched kinds | any | any | T001 naming both kinds |
+| Mismatched kinds | `== !=` | any | Bool false (different structures, never an error) |
+| Mismatched kinds | arithmetic/ordering | any | T001 naming both kinds |
 
 `Int` division by zero, quantity division by zero, and duration division
 by zero are T001. Affine temperatures (`K Cel Fahr`) and decibels (`dB`)
@@ -648,7 +659,8 @@ export normalizes the sign of zero). Decibel negation is preserved —
 A unary negation of a zero duration is zero (`-0s`); any other negated
 duration is T001, since a duration is non-negative. Duration scaling
 overflow saturates at `u64::MAX`, the same documented policy as duration
-addition; a NaN factor is reported as NaN, never as a negative result.
+addition; a NaN factor is T001 `float operation produced NaN`, never a
+negative-duration result.
 
 **Bytes are integers at evaluation.** A byte magnitude canonicalizes to
 `Int` (LANG-B-005), so `bytes / duration` is the `scalar / time` rule and

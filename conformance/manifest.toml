@@ -687,3 +687,12 @@ kind = "clean"
 id = "0095-envelope-patch-valid"
 file = "cases/0095-envelope-patch-valid.active"
 kind = "clean"
+
+# SOLID-049: `==`/`!=` are structural. Arrays compare element-wise in
+# order; tables compare their key sets and values, independent of
+# insertion order; an empty array and an empty table are different
+# structures (false). The Rust core and the Oracle must agree.
+[[cases]]
+id = "0096-composite-equality"
+file = "cases/0096-composite-equality.active"
+kind = "clean"

@@ -7315,18 +7315,72 @@ fn envelope_payload(value: &Value) -> Option<&Value> {
 }
 
 fn value_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Int(x), Value::Int(y)) => x == y,
-        // Structural equality (spec section 3.3): exact f64 comparison,
-        // not an epsilon window, so two distinct values never compare
-        // equal. NaN stays unequal to itself, as IEEE defines it.
-        (Value::Float(x), Value::Float(y)) => x == y,
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::DurationMs(x), Value::DurationMs(y)) => x == y,
-        (Value::Quantity(x, ux), Value::Quantity(y, uy)) => x == y && ux == uy,
-        _ => false,
+    // Structural equality (spec section 3.3). An explicit worklist keeps
+    // arbitrary depth off the call stack; values are acyclic, so the walk
+    // always terminates. Tables compare as mappings: the key sets must
+    // agree and every key's value must be equal, independent of insertion
+    // order (content_hash sorts keys for the same reason).
+    let mut work: Vec<(&Value, &Value)> = vec![(a, b)];
+    while let Some((a, b)) = work.pop() {
+        match (a, b) {
+            (Value::Null, Value::Null) => {}
+            (Value::Bool(x), Value::Bool(y)) if x == y => {}
+            (Value::Int(x), Value::Int(y)) if x == y => {}
+            // Exact f64 comparison, not an epsilon window, so two distinct
+            // values never compare equal. NaN stays unequal to itself, as
+            // IEEE defines it (and no source literal can be non-finite).
+            (Value::Float(x), Value::Float(y)) if x == y => {}
+            (Value::String(x), Value::String(y)) if x == y => {}
+            (Value::DurationMs(x), Value::DurationMs(y)) if x == y => {}
+            (Value::Quantity(x, ux), Value::Quantity(y, uy)) if x == y && ux == uy => {}
+            (Value::Array(x), Value::Array(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                work.extend(x.iter().zip(y.iter()));
+            }
+            (Value::Table(x), Value::Table(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for (key, value) in x {
+                    match y.get(key) {
+                        Some(other) => work.push((value, other)),
+                        None => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod equality_tests {
+    use super::value_eq;
+    use crate::ir::Value;
+
+    #[test]
+    fn deeply_nested_values_compare_without_exhausting_the_stack() {
+        // The comparison is iterative, so depth never lands on the call
+        // stack. Build three trees far deeper than the process stack can
+        // carry, measure, then forget them: the derived drop glue is
+        // recursive and would itself overflow at this depth.
+        let depth = 100_000;
+        let mut left = Value::Null;
+        let mut right = Value::Null;
+        let mut other = Value::Int(1);
+        for _ in 0..depth {
+            left = Value::Array(vec![left]);
+            right = Value::Array(vec![right]);
+            other = Value::Array(vec![other]);
+        }
+        let same = value_eq(&left, &right);
+        let different = value_eq(&left, &other);
+        std::mem::forget((left, right, other));
+        assert!(same, "two identical deep values must compare equal");
+        assert!(!different, "one differing leaf must break equality");
     }
 }
 

@@ -10,8 +10,13 @@ Read with spec/reproducibility.md (provenance, lockfiles).
    text, lockfiles, graphs, or generated docs — only the
    `***SECRET***` marker does (C-036, audited).
 2. **Evaluated configuration integrity**: what deploys must be
-   what was reviewed. Protected by content hashes (C-051) and,
-   for overlays, signatures (this item).
+   what was reviewed. Protected by content hashes (C-051) over the
+   **redacted** evaluated tree: a non-secret change changes the hash;
+   a secret rotation, addition, or removal does **not** (spec/
+   reproducibility.md §3). The hash proves the redacted projection,
+   not the secret material, and no unredacted hash is defined — secrets
+   never enter hash inputs. For overlays, signatures bind the sender and
+   the same redacted content identity (this item).
 3. **Provenance accuracy**: the record of where values came from
    (env names, include files, profile). Recorded verbatim for
    plain inputs; secret-bound inputs contribute hashes only.

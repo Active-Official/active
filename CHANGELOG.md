@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: content hashes prove the redacted projection, not secrets (SOLID-036)
+
+The threat model claimed content hashes protected "what deploys must be
+what was reviewed" without qualification. `content_hash` is over the
+canonical redacted form, so a secret rotation, addition, or removal
+leaves it unchanged. Asset 2 now states that split: a non-secret change
+changes the hash; secret material does not; no unredacted hash is
+defined, so secrets never enter hash inputs; overlay signatures bind the
+sender and the same redacted content identity. This matches
+`spec/reproducibility.md` §3.
+
 ### Docs: threat model states schema-injected values and trace coverage (SOLID-035, SOLID-116)
 
 The schema-author trust row said schemas "never inject values", but

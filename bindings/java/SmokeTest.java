@@ -38,6 +38,46 @@ public class SmokeTest {
                     "redaction broken: " + json);
             System.out.println("secret redacted ok");
         }
+        threadConfinement();
         System.out.println("SMOKE-OK");
+    }
+
+    // SOLID-026: the C handle is confined to its creating thread. Another
+    // thread must get an exception for use AND for close (the native free
+    // is not thread-safe); the owner closes, and a second close is a no-op.
+    static void threadConfinement() {
+        final Active confined = new Active("port = 8080\n");
+        final boolean[] threw = new boolean[2];
+        Thread other = new Thread(() -> {
+            try {
+                confined.eval();
+            } catch (IllegalStateException e) {
+                threw[0] = true;
+            }
+            try {
+                confined.close();
+            } catch (IllegalStateException e) {
+                threw[1] = true;
+            }
+        });
+        other.start();
+        try {
+            other.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            check(false, "interrupted while joining the probe thread");
+        }
+        check(threw[0], "cross-thread eval must throw");
+        check(threw[1], "cross-thread close must throw");
+        confined.close();
+        confined.close();
+        boolean closedUse = false;
+        try {
+            confined.eval();
+        } catch (IllegalStateException e) {
+            closedUse = true;
+        }
+        check(closedUse, "use after close must fail cleanly");
+        System.out.println("thread confinement ok");
     }
 }

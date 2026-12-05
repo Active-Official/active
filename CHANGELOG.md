@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: Java binding enforces creating-thread confinement (SOLID-026)
+
+The Java binding freed the module from a `Cleaner` action (a different
+thread) and allowed sequential cross-thread calls, violating the C ABI's
+single-thread handle confinement. Every public method now records and
+checks the creating thread and throws `IllegalStateException` from any
+other thread, including `close()`; `close()` frees directly on the owner
+and is idempotent. The Cleaner fallback is removed because the native
+free is not thread-safe, so callers must close explicitly on the creating
+thread (documented in the binding README/SPEC). Verified with the JDK 21
+smoke in the all-toolchains container (`thread confinement ok`); the
+pre-fix binding failed the same test.
+
 ### Audit: WASM validates the out_len slot against the live registry (SOLID-025)
 
 Every WASM eval export wrote the envelope length through `out_len` after

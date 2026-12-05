@@ -4,6 +4,6 @@ Status: smoke-proven in a Linux container (JDK 21, JNI shim, Linux staticlib); r
 
 Mechanism: JNI.
 
-JNIEnv native methods over the frozen C ABI; handles as long-lived long fields holding native pointers, freed in close() plus Cleaner fallback; ABI gate in static initializer; errors map to typed ActiveException.
+JNIEnv native methods over the frozen C ABI; handles as long-lived long fields holding native pointers, freed in close() on the creating thread; ABI gate in static initializer; errors map to typed ActiveException. Every public method enforces creating-thread confinement and throws IllegalStateException from another thread; there is no Cleaner fallback because the native free is not thread-safe (SOLID-026).
 
 Ownership mapping: every active_* owned return is freed exactly once with its matching free function; diagnostic codes are borrowed and never freed; modules stay thread-confined per docs/FFI.md. Agent-loop surface (check, eval, diagnostics with codes) mirrors bindings/python/active.py one to one. Full manifest wiring follows the Go smoke pattern once implemented.

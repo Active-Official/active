@@ -7,7 +7,22 @@
 //! `Engine` and assert the budget trips deterministically — never a
 //! multi-megabyte result under a small ceiling.
 
-use active_core::{parse, Budget, Engine};
+use active_core::{parse_with, Budget, Engine, ParseOptions};
+
+/// Fixture parses are not wall-budget tests; a loaded runner can exceed
+/// the 100 ms default (E029). The structural budget keeps the assertion
+/// about the size ceiling.
+fn parse_amp(src: &str) -> active_core::Module {
+    parse_with(
+        src,
+        "amp",
+        ParseOptions {
+            max_wall_ms: 60_000,
+            ..Default::default()
+        },
+    )
+    .expect("parse")
+}
 
 fn engine_with_total(limit: u64) -> Engine {
     let mut engine = Engine::new();
@@ -32,7 +47,7 @@ fn amplification_source(depth: usize) -> String {
 #[test]
 fn doubling_an_env_string_trips_the_total_size_budget() {
     let src = amplification_source(12);
-    let module = parse(&src, "amp").expect("parse");
+    let module = parse_amp(&src);
     let mut engine = engine_with_total(100_000);
     engine.env.insert("AMP_BIG".to_string(), "E".repeat(1024));
     let err = engine.evaluate(&module).expect_err("must trip the budget");
@@ -56,7 +71,7 @@ fn cloning_a_large_dynamic_string_trips_the_budget() {
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    let module = parse(&(lines.join("\n") + "\n"), "amp").expect("parse");
+    let module = parse_amp(&(lines.join("\n") + "\n"));
     let mut engine = engine_with_total(100_000);
     engine.env.insert("AMP_BIG".to_string(), "E".repeat(1024));
     let err = engine.evaluate(&module).expect_err("must trip the budget");
@@ -65,7 +80,7 @@ fn cloning_a_large_dynamic_string_trips_the_budget() {
 
 #[test]
 fn ordinary_documents_stay_within_a_generous_budget() {
-    let module = parse("a = \"hello\"\nb = \"${a} world\"\n", "amp").expect("parse");
+    let module = parse_amp("a = \"hello\"\nb = \"${a} world\"\n");
     let engine = engine_with_total(1_000_000);
     let (value, _d) = engine.evaluate(&module).expect("must evaluate");
     let json = active_core::convert::value_to_pretty_json(&value);

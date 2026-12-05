@@ -90,6 +90,56 @@ fn schema_field_collisions_are_disambiguated() {
 }
 
 #[test]
+fn a_schema_property_collides_with_schema_after_the_rename() {
+    // SOLID-104: `schema` (a table) is renamed; a property already named
+    // `schema_` keeps its name, and the renamed one is suffixed.
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "schema": {"type": "object", "properties": {"a": {"type": "string"}}},
+            "schema_": {"type": "string"}
+        }
+    });
+    let (text, _notes) =
+        active_core::convert::import::jsonschema_to_active(&schema.to_string()).expect("import");
+    assert!(text.contains("schema__1"), "{text}");
+    let module = parse(&text, "schema-collision").expect("imported source parses");
+    let schema_id = module.schema.expect("schema");
+    let active_core::ir::Node::SchemaTable { fields, .. } =
+        module.get(schema_id).expect("schema table")
+    else {
+        panic!("root is a schema table")
+    };
+    assert!(fields.contains_key("schema_"), "{text}");
+    assert!(
+        fields.keys().any(|name| name.starts_with("schema__")),
+        "{text}"
+    );
+}
+
+#[test]
+fn yaml_numeric_and_string_keys_with_the_same_text_both_survive() {
+    // SOLID-105: numeric 1 and string "1" stringify to `1`; the second
+    // must be suffixed, not overwrite the first.
+    let (text, notes) =
+        active_core::convert::import::yaml_text_to_active("1: a\n\"1\": b\n").expect("import");
+    assert!(
+        notes
+            .iter()
+            .any(|d| d.code == "W007" && d.message.contains("collided")),
+        "{notes:?}"
+    );
+    let module = parse(&text, "yaml-collision").expect("parse");
+    let (value, diags) = Engine::new().evaluate(&module).expect("evaluate");
+    assert!(diags.is_empty(), "{diags:?}");
+    let json: serde_json::Value =
+        serde_json::from_str(&active_core::convert::value_to_pretty_json(&value)).expect("json");
+    // Both keys survive; the identifier rule prefixes the digit-led names.
+    assert_eq!(json["_1"], "a", "{json}");
+    assert_eq!(json["_1_2"], "b", "{json}");
+}
+
+#[test]
 fn duplicate_keys_follow_one_documented_policy_per_format() {
     // YAML rejects duplicates (the YAML spec makes them an error) and the
     // message names the JSON difference; JSON keeps the last value because

@@ -1921,7 +1921,7 @@
     "origin": "yaml/yaml-test-suite@da267a5 (MIT, (c) 2016-2020 Ingy dot Net)",
     "source": "src/M5DY.yaml#0/0",
     "case": "Spec Example 2.11. Mapping between Sequences",
-    "import_codes": "[\"W007\", \"W007\"]",
+    "import_codes": "[\"W007\", \"W007\", \"W007\"]",
     "delta": "active-import-semantics-pinned"
   },
   "M6YH_0_0": {

@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: import field names stay unique after renames and stringification (SOLID-104, SOLID-105)
+
+The JSON Schema importer's contextual `schema` → `schema_` rename ran
+after uniqueness allocation, so a property already named `schema_` was
+overwritten (or the renamed field collided). The rename now joins the
+same `disambiguate` allocation, keeping the pre-existing `schema_` and
+emitting the renamed field as `schema__1` (or the next free suffix). The
+YAML importer stringified non-string keys into a map with overwrite, so
+numeric `1` and string `"1"` lost a value; stringified keys now share a
+`taken` set and the second is suffixed with a W007 collision note. The
+ported yaml-test M5DY case (two sequence keys stringified to `key`) now
+keeps both values; its expectation and manifest note count are updated.
+
 ### Fix: L011 sees let-bound and sibling-relative self `requires` (SOLID-103)
 
 `literal_text` read only a direct string literal, so a `let`-bound

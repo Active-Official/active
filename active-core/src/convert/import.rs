@@ -429,6 +429,10 @@ impl Emitter {
             ),
             serde_yaml::Value::Mapping(map) => {
                 let mut out = serde_json::Map::new();
+                // Stringified keys share one namespace; a number 1 and a
+                // string "1" must both survive with distinct names
+                // (SOLID-105), not overwrite each other.
+                let mut taken = std::collections::HashSet::new();
                 for (key, val) in map {
                     let key_str = match key {
                         serde_yaml::Value::String(s) => s.clone(),
@@ -449,6 +453,17 @@ impl Emitter {
                             rendered
                         }
                     };
+                    let base = key_str;
+                    let key_str = disambiguate(base.clone(), &mut taken);
+                    if key_str != base {
+                        self.note(
+                            "W007",
+                            format!(
+                                "YAML key '{base}' collided after stringification; \
+                                 emitted as '{key_str}'"
+                            ),
+                        );
+                    }
                     let child = if path.is_empty() {
                         key_str.clone()
                     } else {
@@ -1065,8 +1080,24 @@ impl SchemaConverter {
             // A property literally named `schema` holding a table would be
             // consumed as a schema declaration: suffix exactly then.
             let name = if name == "schema" && rendered.starts_with("Table") {
-                self.note("property 'schema' holding a table renamed to 'schema_' (would consume as declaration)".to_string());
-                "schema_".to_string()
+                // The rename must join the uniqueness allocation: a
+                // property already named `schema_` keeps its name, and the
+                // renamed field takes the next free suffix (SOLID-104).
+                taken.remove("schema");
+                let preexisting = props
+                    .keys()
+                    .any(|other| other != key && self.field_name(other) == "schema_");
+                let renamed = if preexisting || taken.contains("schema_") {
+                    disambiguate("schema__1".to_string(), &mut taken)
+                } else {
+                    taken.insert("schema_".to_string());
+                    "schema_".to_string()
+                };
+                self.note(format!(
+                    "property 'schema' holding a table renamed to '{renamed}' \
+                     (would consume as declaration)"
+                ));
+                renamed
             } else {
                 name
             };

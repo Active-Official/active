@@ -387,3 +387,82 @@ fn a_path_aliasing_the_synthetic_root_is_refused() {
         "{diagnostics:?}"
     );
 }
+
+/// The pre-fix unkeyed commitment, reproduced exactly: an attacker with a
+/// guessed env value can compute this offline. The keyed id must differ.
+fn offline_closure_id(c: &InputClosure) -> [u8; 32] {
+    fn put(hasher: &mut blake3::Hasher, text: &str) {
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"active-sandbox-closure/v1");
+    hasher.update(&[0u8]);
+    put(&mut hasher, &c.document);
+    put(&mut hasher, &c.source_name);
+    hasher.update(&(c.includes.len() as u64).to_le_bytes());
+    for (key, file) in &c.includes {
+        put(&mut hasher, key);
+        hasher.update(&file.sha256);
+    }
+    hasher.update(&(c.env.len() as u64).to_le_bytes());
+    for (name, value) in &c.env {
+        put(&mut hasher, name);
+        match value {
+            Some(value) => {
+                hasher.update(&[1u8]);
+                put(&mut hasher, value);
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+    }
+    match &c.profile_override {
+        Some(profile) => {
+            hasher.update(&[1u8]);
+            put(&mut hasher, profile);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[test]
+fn a_low_entropy_env_value_is_not_an_offline_oracle() {
+    // SOLID-031: the logged id commits to raw env values. An unkeyed
+    // hash lets anyone confirm a guessed low-entropy secret offline; the
+    // keyed id must not equal that unkeyed commitment.
+    let c = closure("p = env.P\n", &[], &[("P", Some("hunter2"))], None);
+    assert_ne!(
+        c.id(),
+        offline_closure_id(&c),
+        "the closure id must not be the offline-recomputable unkeyed hash"
+    );
+    // Stable within the process, so memo/dedup still work.
+    let again = closure("p = env.P\n", &[], &[("P", Some("hunter2"))], None);
+    assert_eq!(c.id(), again.id());
+}
+
+fn stable_and_unkeyed_free(env: &[(&str, Option<&str>)], profile: Option<&str>) {
+    let first = closure("p = env.P\n", &[], env, profile);
+    let second = closure("p = env.P\n", &[], env, profile);
+    assert_eq!(first.id(), second.id(), "{env:?}");
+    assert_ne!(first.id(), offline_closure_id(&first), "{env:?}");
+}
+
+#[test]
+fn closure_id_edge_values_are_stable_and_distinct() {
+    stable_and_unkeyed_free(&[("P", Some(""))], None);
+    stable_and_unkeyed_free(&[], None);
+    stable_and_unkeyed_free(&[("P", None)], None);
+    stable_and_unkeyed_free(&[("P", Some("short"))], None);
+    stable_and_unkeyed_free(&[("P", Some("high-entropy-0123456789abcdef"))], None);
+    assert_ne!(
+        closure("p = env.P\n", &[], &[("P", Some(""))], None).id(),
+        closure("p = env.P\n", &[], &[("P", None)], None).id(),
+        "empty value and absent value are different closures"
+    );
+}

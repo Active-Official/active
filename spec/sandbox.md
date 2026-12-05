@@ -37,13 +37,19 @@ InputClosure {
   closure-loader and guard class (missing identity, digest mismatch,
   undeclared env/profile/fallback). Hosts that branch on "outside the
   closure" handle both classes.
-- The closure id is BLAKE3 over the domain `active-sandbox-closure/v1`,
-  a `0x00`, then length-prefixed document, source name, sorted include
-  keys + digests, sorted env names + presence/value, and profile
-  presence/name. It contains no host path, time, or process id and is
-  the proof/memo token. The public `id` accessor is a commitment (a
-  host may log it for equality); it is not a secret and must not be
-  treated as one.
+- The closure id is a **keyed** BLAKE3 (a per-process 256-bit key from OS
+  randomness, never logged; a clock/pid/address derivation is the fallback
+  when OS randomness is unavailable) over the domain
+  `active-sandbox-closure/v2`, a `0x00`, then length-prefixed document,
+  source name, sorted include keys + digests, sorted env names +
+  presence/value, and profile presence/name. Keying closes the offline
+  oracle: the id commits to raw env values, so an unkeyed hash would let a
+  low-entropy secret be confirmed offline from a logged id (SOLID-031).
+  Ids are stable within one process (the proof/memo token, and a host may
+  log one for equality within a session) and differ across processes;
+  nothing in the shipped surfaces persists them. The public `id` accessor
+  is a within-process commitment, not a cross-process identity and not a
+  secret.
 - The host profile selection must name a profile the document declares;
   otherwise `Sandbox::parse` fails with E048. The document's own
   `active_profile` selecting a declared profile stays allowed.

@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Audit: sandbox closure IDs are keyed per process (SOLID-031)
+
+The closure id hashed raw env values with an unkeyed BLAKE3 domain
+`active-sandbox-closure/v1`, so a logged id was an offline oracle: a
+guessed low-entropy secret could be confirmed by recomputing the hash.
+The id is now a keyed BLAKE3 (domain `/v2`) with a per-process 256-bit
+key from OS randomness that is never logged (clock/pid/address fallback
+when randomness is unavailable). Ids stay stable within a process for
+memo/dedup and host equality logs, and differ across processes; nothing in
+the shipped surfaces persists them. Tests recompute the old unkeyed
+commitment and assert it no longer matches; the negative control restores
+the unkeyed hash and fails. Normative: `spec/sandbox.md` §1.
+
 ### Audit: JNI throws on a failed native check (SOLID-030)
 
 `nativeCheck` returned an empty diagnostic array when `active_check`

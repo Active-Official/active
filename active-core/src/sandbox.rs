@@ -425,10 +425,42 @@ impl InputClosure {
             .map(|value| value.as_deref())
     }
 
+    /// Per-process key for sandbox closure identities (SOLID-031).
+    ///
+    /// A closure id is logged/shared, and the id commits to raw env values; an
+    /// unkeyed hash is an offline oracle for a low-entropy secret. The key
+    /// never leaves the process and is never logged, so ids stay stable within
+    /// a process (memo/dedup) and cannot be recomputed from a logged id alone.
+    /// Cross-process ids differ by design; nothing in the shipped surfaces
+    /// persists them.
+    fn closure_id_key() -> &'static [u8; 32] {
+        static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| {
+            let mut key = [0u8; 32];
+            if getrandom::getrandom(&mut key).is_ok() {
+                return key;
+            }
+            // OS randomness unavailable (for example wasm32 without imports):
+            // derive a process-local key from the clock, pid, and an address.
+            // It is still absent from the logged id and is never logged.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"active-sandbox-closure-key-fallback/v1");
+            hasher.update(&now.to_le_bytes());
+            hasher.update(&std::process::id().to_le_bytes());
+            hasher.update(&(&KEY as *const _ as usize).to_le_bytes());
+            key.copy_from_slice(hasher.finalize().as_bytes());
+            key
+        })
+    }
+
     /// Deterministic closure identity (internal proof and memo token).
     pub fn id(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"active-sandbox-closure/v1");
+        let mut hasher = blake3::Hasher::new_keyed(Self::closure_id_key());
+        hasher.update(b"active-sandbox-closure/v2");
         hasher.update(&[0u8]);
         put_str(&mut hasher, &self.document);
         put_str(&mut hasher, &self.source_name);

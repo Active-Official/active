@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from active import ActiveError, Module
+from active import MAX_INPUT_BYTES, ActiveError, Module
 
 
 def _norm(text: str) -> str:
@@ -210,6 +210,37 @@ class BindingTest(unittest.TestCase):
             any(d.code == "BAD_ARGUMENT" for d in bad),
             f"an unknown budget field must be refused: {bad}",
         )
+
+    def test_oversized_source_is_refused_before_allocation(self) -> None:
+        # SOLID-081: the cap is checked before encoding/allocation. One
+        # byte over is refused; exactly at the cap and the empty document
+        # are accepted. A multibyte source between the character and byte
+        # bounds is caught by the byte check.
+        with self.assertRaises(ActiveError) as ctx:
+            Module._encode_source("a" * (MAX_INPUT_BYTES + 1))
+        self.assertIn("parse budget exceeded", str(ctx.exception))
+        with self.assertRaises(ActiveError) as ctx:
+            Module._encode_source("\u00e9" * (MAX_INPUT_BYTES // 2 + 1))
+        self.assertIn("parse budget exceeded", str(ctx.exception))
+        self.assertEqual(
+            len(Module._encode_source("a" * MAX_INPUT_BYTES)), MAX_INPUT_BYTES
+        )
+        self.assertEqual(Module._encode_source(""), b"")
+
+    def test_a_null_allocation_raises_instead_of_writing(self) -> None:
+        # SOLID-081: a null allocator result must never be written
+        # through; the binding raises its own error.
+        mod = Module()
+        try:
+            mod._alloc = lambda store, size: 0
+            with self.assertRaises(ActiveError) as ctx:
+                mod._write(b"x")
+            self.assertIn("allocation failed", str(ctx.exception))
+        finally:
+            mod.close()
+
+    def test_empty_source_is_accepted(self) -> None:
+        self.assertEqual(self.mod.check(""), [])
 
     def test_check_clean(self) -> None:
         self.assertEqual(self.mod.check('country = "NO"\n'), [])

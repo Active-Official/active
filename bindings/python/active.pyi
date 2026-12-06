@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 ABI_MAJOR: int
+MAX_INPUT_BYTES: int
 
 
 def default_wasm_path() -> Path: ...

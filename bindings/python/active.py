@@ -21,6 +21,12 @@ import wasmtime
 
 ABI_MAJOR = 1
 
+# LANG-C-003: the parser's input-bytes bound (spec/budgets.md §1). The
+# binding measures before it encodes/allocates so an oversized source is
+# refused without materialising it; the core still enforces the same cap
+# with E029 for every other embedding.
+MAX_INPUT_BYTES = 4 * 1024 * 1024
+
 
 def _binding_version() -> str:
     """Distribution version for release-asset URLs. Reads the installed
@@ -164,8 +170,38 @@ class Module:
         if self._closed:
             raise ActiveError("module is closed")
         ptr = self._alloc(self._store, len(data))
+        if not ptr:
+            # A null allocation (transport cap or OOM) must never reach
+            # `write`: that dereferences null. Fail as the binding's own
+            # error, not a host crash.
+            raise ActiveError(
+                f"allocation failed for {len(data)} bytes "
+                "(the WASM transport cap is 64 MiB)"
+            )
         self._mem.write(self._store, data, ptr)
         return ptr, len(data)
+
+    @staticmethod
+    def _encode_source(source: str) -> bytes:
+        """UTF-8 source bytes, refused before encoding if over E029's cap.
+
+        UTF-8 is never shorter than the character count, so the cheap
+        character check rejects an unbounded input without encoding it;
+        the byte check then catches a multibyte source between those
+        bounds. No allocation happens before either check.
+        """
+        if len(source) > MAX_INPUT_BYTES:
+            raise ActiveError(
+                f"parse budget exceeded: input is at least {len(source)} "
+                f"bytes; the limit is {MAX_INPUT_BYTES}"
+            )
+        data = source.encode("utf-8")
+        if len(data) > MAX_INPUT_BYTES:
+            raise ActiveError(
+                f"parse budget exceeded: input is {len(data)} bytes; "
+                f"the limit is {MAX_INPUT_BYTES}"
+            )
+        return data
 
     def _read(self, ptr: int, size: int) -> bytes:
         # wasmtime read(store, start, stop) returns the byte range.
@@ -183,7 +219,7 @@ class Module:
             raise ActiveError(f"length slot unreadable: {e}") from e
 
     def _call_eval(self, source: str) -> dict:
-        src = source.encode("utf-8")
+        src = self._encode_source(source)
         # Pointers start null so the finally below frees exactly what was
         # allocated: if _write raises (closed module), there is no module
         # allocation to free and no UnboundLocalError masks the real error.
@@ -249,7 +285,7 @@ class Module:
                 "module predates budget validation "
                 "(missing active_eval_json_budget); rebuild active_wasm.wasm"
             )
-        src = source.encode("utf-8")
+        src = self._encode_source(source)
         payload = json.dumps(budget, separators=(",", ":")).encode("utf-8")
         sptr: int | None = None
         sn: int = 0

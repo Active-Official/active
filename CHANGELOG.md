@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: refuse oversized and null-allocated Python inputs before touching memory (SOLID-081)
+
+`_write` now checks the allocator's pointer and raises `ActiveError`
+instead of writing through null. `_encode_source` checks the 4 MiB
+LANG-C-003 cap before encoding (a cheap character pre-check) and again on
+the encoded bytes before allocating; an oversized source is refused with
+the E029 message instead of being materialised. Tests cover the empty
+document, exactly at the cap, one byte over, a multibyte source between
+the character and byte bounds, and a forced null allocation; removing
+either check fails them.
+
 ### Fix: decode C-ABI UTF-8 with NewString in the Java and Kotlin shims (SOLID-079)
 
 Both shims passed the core's ordinary UTF-8 to `NewStringUTF`, which

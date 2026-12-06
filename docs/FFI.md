@@ -63,7 +63,9 @@ structurally tainted blobs); `active_value_project(value, path, len)`
 demanded-cone JSON (PROPOSAL §2.2; null on unknown path); `active_value_type(value) -> ActiveType` enum (10 = blob identity).
 
 Host callbacks: `active_set_include_loader(module, cb, userdata)` and
-`active_set_env_lookup(module, cb, userdata)`. Callbacks run on the calling
+`active_set_env_lookup(module, cb, userdata)`, plus the cross-CRT-safe
+`active_set_include_loader_with_free(module, cb, free_fn, userdata)` and
+`active_set_env_lookup_with_free(...)`. Callbacks run on the calling
 thread, must not re-enter eval on the same module, and return owned buffers
 under Model A below. Callback failures surface as diagnostics; they never
 hang the call.
@@ -193,10 +195,19 @@ plus a contested Misuse case failing closed (not UB).
 
 An include loader or env lookup returns a **malloc-allocated**,
 NUL-terminated UTF-8 string, or `NULL` for a miss. The library copies the
-bytes immediately and frees the pointer with `free`. Returning any other
-pointer — a string literal, a stack buffer, or memory from a different
-allocator — is **undefined behavior**, not merely unsupported: the
-library calls `free` on it.
+bytes immediately and frees the pointer. Returning any other pointer — a
+string literal, a stack buffer, or memory from a different allocator — is
+**undefined behavior**, not merely unsupported: the library calls `free`
+on it.
+
+**Windows cross-CRT rule (SOLID-086).** The legacy setters free with this
+library's C runtime. A host that may link a different CRT (different MSVC
+versions or build settings) must register the callback through
+`active_set_include_loader_with_free` or `active_set_env_lookup_with_free`
+and pass its own `free` as `free_fn`; the library then calls that function
+once per returned buffer, so the free runs in the CRT that allocated it.
+A null `free_fn` keeps the legacy `free` (same-CRT hosts). Freeing a
+host buffer across CRTs corrupts the heap, silently and later.
 
 C:
 

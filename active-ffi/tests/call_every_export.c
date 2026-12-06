@@ -43,6 +43,11 @@ int active_ffi_call_every_export(void) {
   active_set_env_lookup(module, lookup_cb, (void *)0);
   active_set_include_loader(module, (ActiveLookupFn)0, (void *)0);
   active_set_env_lookup(module, (ActiveLookupFn)0, (void *)0);
+  /* SOLID-086: cross-CRT-safe registration carries a host free. */
+  active_set_include_loader_with_free(module, lookup_cb, (ActiveBufferFreeFn)0,
+                                      (void *)0);
+  active_set_env_lookup_with_free(module, lookup_cb, (ActiveBufferFreeFn)0,
+                                  (void *)0);
   /* L-P35: per-handle and process-wide authority setters. */
   (void)active_set_capabilities(module, (const char *)0);
   (void)active_set_sandbox_capabilities((const char *)0);

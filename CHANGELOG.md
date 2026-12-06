@@ -10,6 +10,22 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: free callback buffers in the allocating CRT (SOLID-086)
+
+A host on a different Windows CRT could have its callback buffer freed by
+the library's `free`, corrupting the heap. The additive setters
+`active_set_include_loader_with_free` and
+`active_set_env_lookup_with_free` carry a per-callback
+`ActiveBufferFreeFn`; `take_buffer` calls it when present and keeps the
+legacy `libc::free` when null. The old setters keep their behavior with a
+prominent same-CRT warning in `active.h` and `docs/FFI.md`. The cbindgen
+header is regenerated (drift test green) and the export gate calls both
+new functions.
+
+A test registers a custom free for an include buffer and an env buffer,
+then shows the legacy setter stays on the libc path; ignoring the host
+free fails it.
+
 ### Fix: surface JSON-export failures in Kotlin, R, and OCaml (SOLID-084/085)
 
 A null `active_value_to_json` is a failure, not an empty value. Kotlin

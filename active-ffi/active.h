@@ -105,6 +105,13 @@ typedef struct ActiveValue ActiveValue;
 typedef char *(*ActiveLookupFn)(const char*, void*);
 
 /**
+ * Host free for callback-returned buffers (SOLID-086). The host sets it
+ * on the callback registration so the buffer is released in the CRT that
+ * allocated it; `None` keeps the legacy `libc::free` (same-CRT hosts).
+ */
+typedef void (*ActiveBufferFreeFn)(void*);
+
+/**
  * C layout of the parse options struct (docs/FFI.md section 2, LANG-G-008).
  * Field zero is the size word; `trusted` is 0 (tighten-only, default) or 1
  * (trusted mode). Any other value fails closed with `BAD_ARGUMENT`.
@@ -172,27 +179,68 @@ int32_t active_last_error(void);
  * Register the host include loader on a live handle (F-016). Null `cb`
  * unregisters (legacy hermetic behavior returns). Null module is a
  * no-op miss recorded as NULL_HANDLE for the next `active_last_error`.
+ *
+ * **Windows CRT warning (SOLID-086):** the core frees each returned
+ * buffer with this library's `free`. A host that may link a different C
+ * runtime must use active_set_include_loader_with_free so the buffer
+ * is released in the allocating CRT; freeing across CRTs corrupts the
+ * heap.
  * # Safety
  *
  * The module must be a live handle from `active_module_parse` on the
  * calling thread. The callback and userdata must outlive every later
  * check/eval on this handle, and the callback must not re-enter
  * evaluation on the same module. Buffers the callback returns must
- * be malloc-allocated (the core copies then frees with `free`).
+ * be malloc-allocated in the same C runtime as this library (the core
+ * copies then frees with `free`).
  */
 void active_set_include_loader(struct ActiveModule *module, ActiveLookupFn cb, void *userdata);
 
 /**
+ * Register the include loader with the host's deallocator (SOLID-086).
+ * `free_fn` is called exactly once on each non-null buffer the callback
+ * returns, so the free happens in the CRT that allocated it. Null
+ * `free_fn` keeps the legacy `free` (same-CRT hosts); null `cb`
+ * unregisters.
+ * # Safety
+ *
+ * Same obligations as active_set_include_loader; additionally,
+ * `free_fn` when non-null must deallocate every buffer `cb` returns and
+ * be callable on the calling thread.
+ */
+void active_set_include_loader_with_free(struct ActiveModule *module,
+                                         ActiveLookupFn cb,
+                                         ActiveBufferFreeFn free_fn,
+                                         void *userdata);
+
+/**
  * Register the host env lookup on a live handle (F-016). Semantics mirror
  * the snapshot map: consulted on miss before defaults, charged equally.
- * Null `cb` unregisters.
+ * Null `cb` unregisters. See the Windows CRT warning on
+ * active_set_include_loader: a host on a different CRT must use
+ * active_set_env_lookup_with_free.
  * # Safety
  *
  * Same obligations as `active_set_include_loader`: live handle,
  * calling thread, outliving callback and userdata, no re-entrancy,
- * malloc-allocated return buffers.
+ * malloc-allocated return buffers in the library's C runtime.
  */
 void active_set_env_lookup(struct ActiveModule *module, ActiveLookupFn cb, void *userdata);
+
+/**
+ * Register the env lookup with the host's deallocator (SOLID-086). The
+ * same contract as active_set_include_loader_with_free: `free_fn` is
+ * called once per non-null returned buffer; null keeps the legacy `free`.
+ * # Safety
+ *
+ * Same obligations as active_set_env_lookup; additionally, `free_fn`
+ * when non-null must deallocate every buffer `cb` returns and be
+ * callable on the calling thread.
+ */
+void active_set_env_lookup_with_free(struct ActiveModule *module,
+                                     ActiveLookupFn cb,
+                                     ActiveBufferFreeFn free_fn,
+                                     void *userdata);
 
 /**
  * L-P35: set the authorities this handle holds. `csv` is a

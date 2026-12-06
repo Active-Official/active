@@ -91,6 +91,9 @@ struct ActiveCallback {
         *const std::os::raw::c_char,
         *mut std::ffi::c_void,
     ) -> *mut std::os::raw::c_char,
+    /// Host deallocator for this callback's buffers (SOLID-086); `None`
+    /// keeps the legacy `libc::free` (same-CRT hosts).
+    free: ActiveBufferFreeFn,
     userdata: *mut std::ffi::c_void,
 }
 
@@ -107,6 +110,11 @@ pub type ActiveLookupFn = Option<
         *mut std::ffi::c_void,
     ) -> *mut std::os::raw::c_char,
 >;
+
+/// Host free for callback-returned buffers (SOLID-086). The host sets it
+/// on the callback registration so the buffer is released in the CRT that
+/// allocated it; `None` keeps the legacy `libc::free` (same-CRT hosts).
+pub type ActiveBufferFreeFn = Option<unsafe extern "C" fn(*mut std::ffi::c_void)>;
 
 /// L-P35: authorities the sandboxed entry points hold. The sandboxed ABI
 /// has no handle to carry them, so (like the parse limits) the host sets
@@ -272,6 +280,12 @@ fn parse_record_mode(text: &str) -> Result<(), i32> {
 /// Register the host include loader on a live handle (F-016). Null `cb`
 /// unregisters (legacy hermetic behavior returns). Null module is a
 /// no-op miss recorded as NULL_HANDLE for the next `active_last_error`.
+///
+/// **Windows CRT warning (SOLID-086):** the core frees each returned
+/// buffer with this library's `free`. A host that may link a different C
+/// runtime must use active_set_include_loader_with_free so the buffer
+/// is released in the allocating CRT; freeing across CRTs corrupts the
+/// heap.
 #[no_mangle]
 /// # Safety
 ///
@@ -279,10 +293,31 @@ fn parse_record_mode(text: &str) -> Result<(), i32> {
 /// calling thread. The callback and userdata must outlive every later
 /// check/eval on this handle, and the callback must not re-enter
 /// evaluation on the same module. Buffers the callback returns must
-/// be malloc-allocated (the core copies then frees with `free`).
+/// be malloc-allocated in the same C runtime as this library (the core
+/// copies then frees with `free`).
 pub unsafe extern "C" fn active_set_include_loader(
     module: *mut ActiveModule,
     cb: ActiveLookupFn,
+    userdata: *mut std::ffi::c_void,
+) {
+    unsafe { active_set_include_loader_with_free(module, cb, None, userdata) }
+}
+
+/// Register the include loader with the host's deallocator (SOLID-086).
+/// `free_fn` is called exactly once on each non-null buffer the callback
+/// returns, so the free happens in the CRT that allocated it. Null
+/// `free_fn` keeps the legacy `free` (same-CRT hosts); null `cb`
+/// unregisters.
+#[no_mangle]
+/// # Safety
+///
+/// Same obligations as active_set_include_loader; additionally,
+/// `free_fn` when non-null must deallocate every buffer `cb` returns and
+/// be callable on the calling thread.
+pub unsafe extern "C" fn active_set_include_loader_with_free(
+    module: *mut ActiveModule,
+    cb: ActiveLookupFn,
+    free_fn: ActiveBufferFreeFn,
     userdata: *mut std::ffi::c_void,
 ) {
     guard((), || {
@@ -293,23 +328,47 @@ pub unsafe extern "C" fn active_set_include_loader(
         // SAFETY: live handle per docs/FFI.md section 1; registration
         // mutates only this handle on the calling thread (section 6).
         let handle = unsafe { &mut *module };
-        handle.include_cb = cb.map(|f| ActiveCallback { f, userdata });
+        handle.include_cb = cb.map(|f| ActiveCallback {
+            f,
+            free: free_fn,
+            userdata,
+        });
         set_last(ACTIVE_ERR_OK);
     })
 }
 
 /// Register the host env lookup on a live handle (F-016). Semantics mirror
 /// the snapshot map: consulted on miss before defaults, charged equally.
-/// Null `cb` unregisters.
+/// Null `cb` unregisters. See the Windows CRT warning on
+/// active_set_include_loader: a host on a different CRT must use
+/// active_set_env_lookup_with_free.
 #[no_mangle]
 /// # Safety
 ///
 /// Same obligations as `active_set_include_loader`: live handle,
 /// calling thread, outliving callback and userdata, no re-entrancy,
-/// malloc-allocated return buffers.
+/// malloc-allocated return buffers in the library's C runtime.
 pub unsafe extern "C" fn active_set_env_lookup(
     module: *mut ActiveModule,
     cb: ActiveLookupFn,
+    userdata: *mut std::ffi::c_void,
+) {
+    unsafe { active_set_env_lookup_with_free(module, cb, None, userdata) }
+}
+
+/// Register the env lookup with the host's deallocator (SOLID-086). The
+/// same contract as active_set_include_loader_with_free: `free_fn` is
+/// called once per non-null returned buffer; null keeps the legacy `free`.
+#[no_mangle]
+/// # Safety
+///
+/// Same obligations as active_set_env_lookup; additionally, `free_fn`
+/// when non-null must deallocate every buffer `cb` returns and be
+/// callable on the calling thread.
+pub unsafe extern "C" fn active_set_env_lookup_with_free(
+    module: *mut ActiveModule,
+    cb: ActiveLookupFn,
+    free_fn: ActiveBufferFreeFn,
     userdata: *mut std::ffi::c_void,
 ) {
     guard((), || {
@@ -319,7 +378,11 @@ pub unsafe extern "C" fn active_set_env_lookup(
         }
         // SAFETY: live handle, calling thread (docs/FFI.md sections 1, 6).
         let handle = unsafe { &mut *module };
-        handle.env_cb = cb.map(|f| ActiveCallback { f, userdata });
+        handle.env_cb = cb.map(|f| ActiveCallback {
+            f,
+            free: free_fn,
+            userdata,
+        });
         set_last(ACTIVE_ERR_OK);
     })
 }
@@ -709,16 +772,32 @@ fn apply_budget(
 /// NUL-terminated bytes immediately, then free with libc `free`. The host
 /// allocated with malloc/calloc (documented in docs/FFI.md); null means
 /// miss. Runs inside the calling thread during parse/eval only.
-unsafe fn take_buffer(ptr: *mut std::os::raw::c_char) -> Option<String> {
+unsafe fn take_buffer(
+    ptr: *mut std::os::raw::c_char,
+    free_fn: ActiveBufferFreeFn,
+) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: host returned a malloc'd NUL-terminated string per protocol.
+    // SAFETY: host returned a NUL-terminated string per protocol.
     let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
     let owned = bytes.to_vec();
-    // SAFETY: paired free for the host malloc above.
-    unsafe {
-        libc::free(ptr as *mut std::ffi::c_void);
+    // SOLID-086: release the buffer in the CRT that allocated it when the
+    // registration supplied a free; otherwise keep the legacy libc free
+    // (same-CRT hosts).
+    match free_fn {
+        Some(free) => {
+            // SAFETY: registered by the host for exactly these buffers.
+            unsafe {
+                free(ptr as *mut std::ffi::c_void);
+            }
+        }
+        None => {
+            // SAFETY: legacy contract - the host used the same C runtime.
+            unsafe {
+                libc::free(ptr as *mut std::ffi::c_void);
+            }
+        }
     }
     String::from_utf8(owned).ok()
 }
@@ -743,7 +822,7 @@ fn handle_options(handle: &ActiveModule) -> active_core::ParseOptions {
             // must not re-enter evaluation on this module.
             let raw = unsafe { (cb.f)(cpath.as_ptr(), cb.userdata) };
             // SAFETY: ownership transfer per protocol (take_buffer docs).
-            match unsafe { take_buffer(raw) } {
+            match unsafe { take_buffer(raw, cb.free) } {
                 Some(content) => Ok(content),
                 None => Err("host include loader returned null (miss)".to_string()),
             }
@@ -778,7 +857,7 @@ fn handle_engine(handle: &ActiveModule) -> Engine {
             let raw = unsafe { (cb.f)(cname.as_ptr(), cb.userdata) };
             // SAFETY: ownership transfer per protocol; non-UTF8 counts as
             // miss (ambient entries must be Unicode, same rule as Engine).
-            unsafe { take_buffer(raw) }
+            unsafe { take_buffer(raw, cb.free) }
         });
         engine = engine.with_env_fallback(lookup);
     }
@@ -1874,6 +1953,86 @@ mod tests {
         _userdata: *mut std::ffi::c_void,
     ) -> *mut std::os::raw::c_char {
         malloc_str(&[0x66, 0x6f, 0x80, 0x6f])
+    }
+
+    #[test]
+    fn a_registered_free_owns_callback_buffers() {
+        // SOLID-086: the per-callback host free, when registered, releases
+        // the buffer in the allocating CRT. The legacy setters keep the
+        // libc path.
+        static CUSTOM_FREES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn custom_free(ptr: *mut std::ffi::c_void) {
+            CUSTOM_FREES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: malloc_str allocates with libc::malloc.
+            unsafe { libc::free(ptr) };
+        }
+        unsafe {
+            CUSTOM_FREES.store(0, std::sync::atomic::Ordering::SeqCst);
+
+            // Include buffer through the host free.
+            let src = b"include \"lib.active\"\n[out]\nval = 1\n";
+            let module = active_module_parse(src.as_ptr(), src.len(), std::ptr::null());
+            assert!(!module.is_null());
+            active_set_include_loader_with_free(
+                module,
+                Some(include_host),
+                Some(custom_free),
+                std::ptr::null_mut(),
+            );
+            let set = active_check(module, std::ptr::null());
+            assert!(!set.is_null());
+            active_diagnostics_free(set);
+            active_module_free(module);
+            let after_include = CUSTOM_FREES.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                after_include >= 1,
+                "the host free must release the include buffer"
+            );
+
+            // Env buffer through the host free.
+            let src = b"port = env.HOST_PORT\n";
+            let module = active_module_parse(src.as_ptr(), src.len(), std::ptr::null());
+            assert!(!module.is_null());
+            active_set_env_lookup_with_free(
+                module,
+                Some(env_host),
+                Some(custom_free),
+                std::ptr::null_mut(),
+            );
+            let value = active_eval(module, std::ptr::null());
+            assert!(!value.is_null());
+            let json = active_value_to_json(value);
+            assert!(!json.is_null());
+            let text = std::ffi::CStr::from_ptr(json)
+                .to_string_lossy()
+                .into_owned();
+            assert!(text.contains("9090"), "{text}");
+            active_string_free(json);
+            active_value_free(value);
+            active_module_free(module);
+            let after_env = CUSTOM_FREES.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                after_env > after_include,
+                "the host free must release the env buffer"
+            );
+
+            // Negative control: the legacy setter has no host free, so the
+            // libc path runs and the counter stays put.
+            let before = CUSTOM_FREES.load(std::sync::atomic::Ordering::SeqCst);
+            let module = active_module_parse(src.as_ptr(), src.len(), std::ptr::null());
+            assert!(!module.is_null());
+            active_set_env_lookup(module, Some(env_host), std::ptr::null_mut());
+            let value = active_eval(module, std::ptr::null());
+            assert!(!value.is_null());
+            active_value_free(value);
+            active_module_free(module);
+            assert_eq!(
+                CUSTOM_FREES.load(std::sync::atomic::Ordering::SeqCst),
+                before,
+                "the legacy setter must use the libc free"
+            );
+        }
     }
 
     #[test]

@@ -774,7 +774,22 @@ fn a_closed_root_contract_allows_document_metadata() {
         schema["properties"]["active_capabilities"]["type"], "array",
         "{schema}"
     );
+    assert_eq!(
+        schema["properties"]["active_profile"]["type"], "string",
+        "{schema}"
+    );
     assert_eq!(schema["additionalProperties"], false, "{schema}");
+    let ts = schema_to_typescript(&module, "Config").expect("ts");
+    for probe in [
+        "active_mode?: \"data\" | \"config\";",
+        "active_capabilities?: string[];",
+        "active_profile?: string;",
+        "active_mode: z.enum([\"data\", \"config\"]).optional()",
+        "active_capabilities: z.array(z.string()).optional()",
+        "active_profile: z.string().optional()",
+    ] {
+        assert!(ts.contains(probe), "missing {probe}:\n{ts}");
+    }
 }
 
 #[test]

@@ -274,6 +274,9 @@ pub fn schema_to_json_schema_with_profile(
                 properties
                     .entry("active_capabilities".to_string())
                     .or_insert_with(|| json!({"type": "array", "items": {"type": "string"}}));
+                properties
+                    .entry("active_profile".to_string())
+                    .or_insert_with(|| json!({"type": "string"}));
             }
         }
         map.insert(
@@ -1396,9 +1399,10 @@ impl TsGen<'_> {
     }
 
     fn emit_table(&mut self, name: &str, id: NodeId) {
-        let Some(Node::SchemaTable { fields, .. }) = self.module.get(id) else {
+        let Some(Node::SchemaTable { fields, closed, .. }) = self.module.get(id) else {
             return;
         };
+        let is_root = Some(id) == self.module.schema;
         let fields: Vec<(String, NodeId)> = fields.iter().map(|(k, v)| (k.clone(), *v)).collect();
         self.out.push_str(&format!("export interface {name} {{\n"));
         for (key, field) in &fields {
@@ -1422,6 +1426,20 @@ impl TsGen<'_> {
                 }
             }
             self.out.push_str(&format!("  {key}{mark}: {typ};\n"));
+        }
+        if *closed && is_root {
+            // The validator exempts all three document metadata keys at a
+            // closed root (G23), so the interface must allow them too.
+            let metadata = [
+                ("active_mode", "\"data\" | \"config\""),
+                ("active_capabilities", "string[]"),
+                ("active_profile", "string"),
+            ];
+            for (key, typ) in metadata {
+                if !fields.iter().any(|(name, _)| name == key) {
+                    self.out.push_str(&format!("  {key}?: {typ};\n"));
+                }
+            }
         }
         self.out.push_str("}\n");
         for (key, field) in &fields {
@@ -1561,6 +1579,21 @@ impl TsGen<'_> {
             self.out.push_str(&format!("  {key}: {expr},\n"));
         }
         if *closed {
+            if Some(id) == self.module.schema {
+                // The validator exempts these three at a closed root; a
+                // strict zod root must allow them or it rejects a valid
+                // document (SOLID-091).
+                let metadata = [
+                    ("active_mode", "z.enum([\"data\", \"config\"]).optional()"),
+                    ("active_capabilities", "z.array(z.string()).optional()"),
+                    ("active_profile", "z.string().optional()"),
+                ];
+                for (key, expr) in metadata {
+                    if !fields.iter().any(|(name, _)| name == key) {
+                        self.out.push_str(&format!("  {key}: {expr},\n"));
+                    }
+                }
+            }
             self.out.push_str("}).strict();\n");
         } else {
             self.out.push_str("});\n");

@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: closed-root generated contracts carry all metadata exemptions (SOLID-091)
+
+The validator exempts `active_mode`, `active_capabilities`, and
+`active_profile` at a closed root. The JSON Schema emitter omitted
+`active_profile`, and the zod strict root omitted all three, so both
+rejected valid documents. The JSON Schema, the TypeScript interface, and
+the zod strict root now carry all three as optional members (unless the
+schema declares the same name). The closed-root test checks all three
+surfaces; disabling the zod emission fails it.
+
 ### Fix: report JSON Schema composite defaults that Active cannot carry (SOLID-090)
 
 JSON Schema object/array defaults were silently dropped while the

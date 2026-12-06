@@ -73,10 +73,12 @@ full `--max-*` budget family.
 - `active fmt [--style brace|indent|preserve] [--write] [--check] <file>...`
   - canonical formatting; `--check` is the CI mode.
 - `active lint [--format text|json|sarif] [--disable-lint <rule>]... <file>...`
-  - ten rules: `unused-lets`, `depends-on`, `complexity`,
+  - seventeen rules: `unused-lets`, `depends-on`, `complexity`,
   `hardcoded-secrets`, `deprecated`, `schema-evolution`,
-  `unknown-capability`, `key-style`, `large-literal`, `data-mode`
-  (catalog: `docs/lint-rules.md`).
+  `unknown-capability`, `key-style`, `large-literal`, `data-mode`,
+  `requires-discipline`, `agent-annotations`, `ambiguous-repair`,
+  `canonical-order`, `mixed-syntax`, `include-hygiene`,
+  `interchange-self-contained` (catalog: `docs/lint-rules.md`).
 
 ## Security workflow
 

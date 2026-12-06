@@ -301,6 +301,31 @@ fn the_active_crate_ships_reachable_license_links() {
 }
 
 #[test]
+fn the_cli_reference_lists_every_lint_rule() {
+    let cli = read("docs-site/src/reference/cli.md");
+    let catalog = read("docs/lint-rules.md");
+    assert!(
+        cli.contains("seventeen rules"),
+        "cli.md must state the live rule count"
+    );
+    for rule in active_core::lint::ALL_RULES {
+        assert!(
+            cli.contains(&format!("`{rule}`")),
+            "docs-site/src/reference/cli.md does not list `{rule}`"
+        );
+        assert!(
+            catalog.contains(&format!("`{rule}`")),
+            "docs/lint-rules.md does not list `{rule}`"
+        );
+    }
+    assert_eq!(
+        active_core::lint::ALL_RULES.len(),
+        17,
+        "the rule count changed: update cli.md's count, this pin, and the catalog together"
+    );
+}
+
+#[test]
 fn the_release_checklist_points_at_the_record() {
     let checklist = read("docs/release-checklist.md");
     assert!(

@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: list every live lint rule in the CLI reference (SOLID-132)
+
+`docs-site/src/reference/cli.md` said ten lint rules; `ALL_RULES` and
+`RULE_CODES` now carry seventeen (L017 `interchange-self-contained`
+included), and `docs/lint-rules.md` already listed all seventeen. The
+reference now says seventeen and names them all. `docs_contract.rs`
+pins the count and requires every rule name in both the reference and
+the catalog. The gitignored Agent Handbook was corrected in place
+(MSRV 1.89, seven crates and their live names, `active` commands,
+`active-reviewer`, the examples test path, Docker 29.9.3, current MCP
+list). The frame-cap sub-claim stays false (spec/serve.md states the
+16 MiB cap), the source-literal repair-record exception was not found
+in the shipped diagnostics/repair docs, and the CodSpeed blocker is
+recorded resolved in BLOCKS.md.
+
 ### Fix: make the Neovim smoke execute the runtime (SOLID-131)
 
 The smoke returned success as soon as `luac -p` passed, so a

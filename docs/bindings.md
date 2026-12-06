@@ -14,6 +14,16 @@ also an `active_alloc` buffer (4 bytes on wasm32): it must be live, have
 room for a `usize`, and be aligned, or the export returns null instead of
 writing (SOLID-025).
 
+For the Tier-1 validate-with-budget surface, call
+`active_eval_json_budget(src_ptr, src_len, budget_ptr, budget_len,
+out_len)` with a JSON budget object (`max_nodes`, `max_depth`,
+`max_array_len`, `max_keys`, `max_wall_ms`, `max_value_size`,
+`max_total_value_size`). A missing field or an explicit `0` is the shipped
+default; the string `"unlimited"` is the disabled sentinel; an unknown
+field, a negative value, or a non-integer is a `BAD_ARGUMENT` envelope.
+On wasm32 `wall_supported` is false, and the wall field is accepted but
+not enforced (the count and size ceilings still bind).
+
 Native path: link `libactive`, include `active-ffi/active.h`, same calls
 through C (`active_module_parse`, `active_check`, `active_eval`,
 `active_value_to_json`, matching frees). Register include/env callbacks

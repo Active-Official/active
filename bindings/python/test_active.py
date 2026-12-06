@@ -185,6 +185,32 @@ class BindingTest(unittest.TestCase):
     def test_eval_value(self) -> None:
         self.assertEqual(self.mod.eval("port = 8080\n"), {"port": 8080})
 
+    def test_wall_clock_is_reported_not_claimed(self) -> None:
+        # wasm32 has no monotonic clock: the engine reports
+        # wall_supported=false and the binding surfaces it, so a host does
+        # not rely on a deadline this embedding cannot enforce.
+        self.assertFalse(self.mod.wall_supported())
+
+    def test_validate_with_budget_is_forwarded(self) -> None:
+        # Tier-1 validate-with-budget: the budget reaches the engine. A
+        # tight node ceiling refuses with X001, the sentinel disables it,
+        # and an unknown field is a BAD_ARGUMENT diagnostic (never a
+        # silent default).
+        tight = self.mod.validate("port = 8080\n", {"max_nodes": 1})
+        self.assertTrue(
+            any(d.code == "X001" for d in tight),
+            f"a tight node budget must refuse with X001: {tight}",
+        )
+        self.assertEqual(
+            self.mod.validate("port = 8080\n", {"max_nodes": "unlimited"}),
+            [],
+        )
+        bad = self.mod.validate("port = 8080\n", {"nope": 1})
+        self.assertTrue(
+            any(d.code == "BAD_ARGUMENT" for d in bad),
+            f"an unknown budget field must be refused: {bad}",
+        )
+
     def test_check_clean(self) -> None:
         self.assertEqual(self.mod.check('country = "NO"\n'), [])
 

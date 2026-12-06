@@ -46,6 +46,24 @@ const { load } = require("./active.js");
 		);
 	}
 	assert.throws(() => m.evaluate("timeout = 5s + 512MiB\n"), /refused/);
+	// Tier-1 validate-with-budget: the budget is forwarded to the engine,
+	// not ignored. A tight node ceiling refuses with X001; the sentinel
+	// disables it; an unknown field is a BAD_ARGUMENT diagnostic.
+	const tight = m.validate("port = 8080\n", { max_nodes: 1 });
+	assert.ok(
+		tight.some((d) => d.code === "X001"),
+		`a tight node budget must refuse with X001: ${JSON.stringify(tight)}`,
+	);
+	assert.deepStrictEqual(
+		m.validate("port = 8080\n", { max_nodes: "unlimited" }),
+		[],
+		"the unlimited sentinel disables the node ceiling",
+	);
+	const badBudget = m.validate("port = 8080\n", { nope: 1 });
+	assert.ok(
+		badBudget.some((d) => d.code === "BAD_ARGUMENT"),
+		`an unknown budget field must be refused: ${JSON.stringify(badBudget)}`,
+	);
 	// Repair entry point: the verdict stays a refusal (ok:false) while the
 	// engine's best-effort tree and diagnostics remain available, and a
 	// parse failure carries no tree at all.
@@ -128,6 +146,19 @@ const { load } = require("./active.js");
 		);
 		assert.strictEqual(allowed.ok, true, "granting authority must evaluate");
 		assert.deepStrictEqual(JSON.parse(allowed.json), { p: null });
+		// LANG-C-012: wasm32 has no monotonic clock, so the wall budget is
+		// not enforced. The engine reports it and the shim surfaces it on
+		// every path (plain and capability-scoped).
+		assert.strictEqual(
+			api.evaluate("p = 1\n").wall_supported,
+			false,
+			"wasm32 must report wall_supported=false",
+		);
+		assert.strictEqual(
+			allowed.wall_supported,
+			false,
+			"the capability path surfaces wall_supported too",
+		);
 		// A ~30 KB source makes a single leaked buffer per call plain.
 		const big = 'v = "' + "a".repeat(30000) + '"\n';
 		const caps = "evaluate,read-secrets";

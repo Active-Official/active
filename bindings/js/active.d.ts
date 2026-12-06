@@ -21,19 +21,37 @@ export interface Diagnostic {
 	severity: "error" | "warning" | "info" | "hint" | null;
 }
 
+/**
+ * A host budget. A missing field (or an explicit `0`) is the shipped
+ * default; a number is that ceiling; `"unlimited"` is the disabled
+ * sentinel. On wasm32 the wall field is accepted but not enforced.
+ */
+export interface ActiveBudget {
+	max_nodes?: number | "unlimited";
+	max_depth?: number | "unlimited";
+	max_array_len?: number | "unlimited";
+	max_keys?: number | "unlimited";
+	max_wall_ms?: number | "unlimited";
+	max_value_size?: number | "unlimited";
+	max_total_value_size?: number | "unlimited";
+}
+
 /** Opaque Active evaluator. One instance per task; do not share threads. */
 export declare class Module {
 	/**
 	 * Parse and evaluate; return structured diagnostics (empty if clean).
-	 * One entry per envelope item, in core order (no dedup).
+	 * One entry per envelope item, in core order (no dedup). An optional
+	 * budget is forwarded to the engine; a malformed budget returns a
+	 * BAD_ARGUMENT diagnostic instead of evaluating.
 	 */
-	check(source: string): Diagnostic[];
+	check(source: string, budget?: ActiveBudget): Diagnostic[];
 	/**
 	 * Validation step of the agent loop: same hermetic verdict as check().
 	 * Kept as a separate entry point so portable agent code can call
-	 * validate() on every Tier-1 binding.
+	 * validate() on every Tier-1 binding. The optional budget is
+	 * forwarded, not ignored.
 	 */
-	validate(source: string): Diagnostic[];
+	validate(source: string, budget?: ActiveBudget): Diagnostic[];
 	/** Evaluate and return the redacted JSON value. Throws on refusal. */
 	evaluate(source: string): unknown;
 	/**

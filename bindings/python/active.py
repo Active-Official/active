@@ -136,6 +136,10 @@ class Module:
                 raise ActiveError(f"module missing export: {name}")
         self._alloc = exports["active_alloc"]
         self._eval = exports["active_eval_json"]
+        # Optional: a module built before the budget surface still works
+        # for the default path; a budget call fails loudly instead of
+        # ignoring the budget.
+        self._eval_budget = exports.get("active_eval_json_budget")
         self._free = exports["active_free"]
         self._mem = instance.exports(self._store)["memory"]
         major = exports["active_abi_version"](self._store)
@@ -145,6 +149,7 @@ class Module:
                 f"binding expects {ABI_MAJOR}"
             )
         self._closed = False
+        self._wall_supported: bool | None = None
 
     def __enter__(self) -> Module:
         return self
@@ -209,6 +214,7 @@ class Module:
                 raise ActiveError(f"envelope is not JSON: {e}") from e
             if not isinstance(env, dict):
                 raise ActiveError("envelope is not an object")
+            self._wall_supported = env.get("wall_supported") is True
             return env
         finally:
             if sptr is not None:
@@ -216,7 +222,72 @@ class Module:
             if slot is not None:
                 self._free(self._store, slot, 4)
 
-    def check(self, source: str) -> list[Diagnostic]:
+    def wall_supported(self) -> bool:
+        """Whether this embedding enforces a wall-clock deadline.
+
+        ``False`` on wasm32: the module has no monotonic clock, so the
+        wall-clock budget is not enforced and runs are bounded by the
+        count and size budgets only. The value comes from the engine's
+        own envelope, not a host guess; a module that omits it reads as
+        ``False`` (never claim a deadline the module did not report).
+        Hosts that need a hard timeout run the module under one.
+        """
+        if self._wall_supported is None:
+            self._call_eval("")
+        return bool(self._wall_supported)
+
+    def _call_eval_budget(self, source: str, budget: dict) -> dict:
+        """Evaluate with a host budget object through the WASM export.
+
+        The payload is the seven-field budget object; a missing field (or
+        an explicit 0) is the shipped default and ``"unlimited"`` is the
+        disabled sentinel, exactly as the core resolves it. A malformed
+        budget comes back as a BAD_ARGUMENT envelope, not a host error.
+        """
+        if self._eval_budget is None:
+            raise ActiveError(
+                "module predates budget validation "
+                "(missing active_eval_json_budget); rebuild active_wasm.wasm"
+            )
+        src = source.encode("utf-8")
+        payload = json.dumps(budget, separators=(",", ":")).encode("utf-8")
+        sptr: int | None = None
+        sn: int = 0
+        bptr: int | None = None
+        bn: int = 0
+        slot: int | None = None
+        res: int = 0
+        env_len: int = 0
+        try:
+            sptr, sn = self._write(src)
+            bptr, bn = self._write(payload)
+            slot, _ = self._write(b"\x00" * 4)
+            try:
+                res = self._eval_budget(self._store, sptr, sn, bptr, bn, slot)
+            except Exception as e:
+                raise ActiveError(f"evaluation trapped: {e}") from e
+            try:
+                env_len = self._u32(slot)
+                raw = self._read(res, env_len)
+            finally:
+                self._free(self._store, res, env_len)
+            try:
+                env = json.loads(raw)
+            except Exception as e:
+                raise ActiveError(f"envelope is not JSON: {e}") from e
+            if not isinstance(env, dict):
+                raise ActiveError("envelope is not an object")
+            self._wall_supported = env.get("wall_supported") is True
+            return env
+        finally:
+            if sptr is not None:
+                self._free(self._store, sptr, sn)
+            if bptr is not None:
+                self._free(self._store, bptr, bn)
+            if slot is not None:
+                self._free(self._store, slot, 4)
+
+    def check(self, source: str, budget: dict | None = None) -> list[Diagnostic]:
         """Parse and evaluate; return structured diagnostics (empty if clean).
 
         The module runs the hermetic engine (resilient default), so this
@@ -224,9 +295,15 @@ class Module:
         envelope item, in core order (no dedup: recovery can legitimately
         repeat a code, and strict hosts compare the full list). Fail closed:
         an envelope without items is a version-skewed module, never a
-        clean bill — returning [] here would be a false clean.
+        clean bill — returning [] here would be a false clean. An optional
+        budget object is forwarded to the engine (see ``validate``).
         """
-        return self._diagnostics(self._call_eval(source))
+        env = (
+            self._call_eval(source)
+            if budget is None
+            else self._call_eval_budget(source, budget)
+        )
+        return self._diagnostics(env)
 
     def _diagnostics(self, env: dict) -> list[Diagnostic]:
         """Structured diagnostics from one envelope (shared by check and
@@ -257,7 +334,7 @@ class Module:
             )
         return out
 
-    def validate(self, source: str) -> list[Diagnostic]:
+    def validate(self, source: str, budget: dict | None = None) -> list[Diagnostic]:
         """Validation step of the agent loop: the hermetic verdict.
 
         Returns the same structured diagnostics as check(): on this
@@ -265,19 +342,28 @@ class Module:
         check (diagnose) and validate (verify) share one verdict path
         and must always agree — the differential harness pins that.
 
+        An optional ``budget`` object carries the seven engine ceilings
+        (``max_nodes``, ``max_depth``, ``max_array_len``, ``max_keys``,
+        ``max_wall_ms``, ``max_value_size``, ``max_total_value_size``).
+        A missing field (or an explicit 0) is the shipped default;
+        ``"unlimited"`` is the disabled sentinel. A malformed budget is
+        refused as a BAD_ARGUMENT diagnostic, never ignored.
+
         Budgets, three layers, all fail-closed:
         * iteration budget: enforced by the caller (reference loops pass
           max_iters and stop on stuck codes);
         * engine budgets: the hermetic engine ships hard defaults
-          (nodes, depth, array length, wall clock); exceeding them
-          refuses instead of truncating;
-        * custom per-call budgets: not a parameter here by design. The
-          zero-import WASM module runs fixed hermetic defaults so every
-          host sees identical verdicts. Hosts that need custom budgets
-          drive the C ABI surface (active_check with ActiveBudget),
-          which is the same core with a budget pointer.
+          (nodes, depth, array length, and wall clock); the count and
+          size ceilings refuse instead of truncating. On this WASM
+          (wasm32) embedding the wall-clock deadline is NOT enforced:
+          the module has no monotonic clock and its envelope reports
+          ``wall_supported = false`` (see ``wall_supported()``). Runs
+          are bounded by the count and size budgets only; hosts that
+          need a hard timeout run the module under one;
+        * the optional per-call ``budget`` above, forwarded to the same
+          engine (the C ABI surface exposes the same ceilings natively).
         """
-        return self.check(source)
+        return self.check(source, budget)
 
     def eval(self, source: str) -> dict:
         """Evaluate and return the redacted JSON value (raises on refusal).

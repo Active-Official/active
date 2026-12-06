@@ -10,6 +10,13 @@ async function main(source: string): Promise<unknown> {
 async function drive(mod: Module, source: string): Promise<unknown> {
 	const diags: Diagnostic[] = mod.check(source);
 	const recheck: Diagnostic[] = mod.validate(source);
+	const budgeted: Diagnostic[] = mod.validate(source, {
+		max_nodes: 1000,
+		max_total_value_size: "unlimited",
+	});
+	// @ts-expect-error a budget field is a number or "unlimited", not a boolean.
+	mod.validate(source, { max_nodes: true });
+	void [recheck, budgeted];
 	for (const d of [...diags, ...recheck]) {
 		const code: string = d.code;
 		const message: string = d.message;

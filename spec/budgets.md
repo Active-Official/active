@@ -159,7 +159,14 @@ means the shipped default, not unlimited: `Budget::resolve()` replaces zeros
 with `Budget::default()`'s value at every evaluation boundary, so no one
 disables a ceiling with a zeroed struct by accident. Disabling a limit is
 explicit - `Budget::unlimited()` (the `eval::UNLIMITED` sentinel,
-`u64::MAX`). The surfaces keep one rule with different spellings, because
+`u64::MAX`). The C ABI carries the same rule. The WASM JSON budget
+argument (`active_eval_json_budget`) follows it too: a missing or zero
+field is the shipped default, while the string `"unlimited"` is the
+sentinel; unknown fields, negatives, and non-integers are refused with
+`BAD_ARGUMENT`. On wasm32 the wall field is accepted but not enforced
+(the envelope reports `wall_supported: false`), and the count and size
+ceilings still bind.
+The surfaces keep one rule with different spellings, because
 only the CLI can see "absent": the library resolves a zero field to the
 default, the FFI's `ActiveBudget` treats `0` as the shipped default (a test
 pins it) and has no unlimited, and the CLI's `--max-*` flags use the default

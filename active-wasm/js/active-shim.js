@@ -93,8 +93,10 @@
 			return new TextEncoder().encode(input);
 		}
 
-		function evaluateWith(input, exportName) {
+		function evaluateWith(input, exportName, budgetJson) {
 			const src = encodeInput(input);
+			const budgetBytes =
+				budgetJson === undefined ? null : encodeInput(String(budgetJson));
 			const sp = ex.active_alloc(src.length);
 			// A request over the 64 MiB transport cap returns null; without
 			// this check `mem().set` would clobber the zero page and the
@@ -103,6 +105,7 @@
 				throw new Error("active-wasm: input allocation failed (64 MiB cap)");
 			}
 			let slot = 0;
+			let bp = 0;
 			let out = 0;
 			let n = 0;
 			try {
@@ -110,6 +113,13 @@
 				// throws then, and the finally below still frees both
 				// transient allocations.
 				mem().set(src, sp);
+				if (budgetBytes) {
+					bp = ex.active_alloc(budgetBytes.length);
+					if (!bp) {
+						throw new Error("active-wasm: budget allocation failed");
+					}
+					mem().set(budgetBytes, bp);
+				}
 				slot = ex.active_alloc(4);
 				if (!slot) {
 					throw new Error("active-wasm: envelope length allocation failed");
@@ -118,7 +128,9 @@
 				if (typeof run !== "function") {
 					throw new Error(`active-wasm: module does not export ${exportName}`);
 				}
-				out = run(sp, src.length, slot);
+				out = budgetBytes
+					? run(sp, src.length, bp, budgetBytes.length, slot)
+					: run(sp, src.length, slot);
 				if (!out) {
 					throw new Error("active-wasm: evaluation returned no envelope");
 				}
@@ -132,6 +144,12 @@
 				const env = JSON.parse(read(out, n));
 				return deepFreeze({
 					ok: env.ok === true,
+					// LANG-C-012: the engine reports whether this build can
+					// enforce a wall-clock deadline (false on wasm32, which
+					// has no monotonic clock). A module that omits the field
+					// reads as false: never claim a deadline it did not
+					// report.
+					wall_supported: env.wall_supported === true,
 					json: JSON.stringify(env.json),
 					diagnostics: String(env.diagnostics || ""),
 					// Passed through verbatim when present, ABSENT otherwise:
@@ -143,12 +161,25 @@
 			} finally {
 				if (out) ex.active_free(out, n);
 				if (slot) ex.active_free(slot, 4);
+				if (bp) ex.active_free(bp, budgetBytes.length);
 				ex.active_free(sp, src.length);
 			}
 		}
 
 		function evaluate(input) {
 			return evaluateWith(input, "active_eval_json");
+		}
+
+		/**
+		 * Evaluate with a host budget object (or a JSON string). The
+		 * module refuses an unknown field, a negative value, or a
+		 * non-integer with a BAD_ARGUMENT envelope; a module built before
+		 * the export throws instead of silently using the defaults.
+		 */
+		function evaluateWithBudget(input, budget) {
+			const payload =
+				typeof budget === "string" ? budget : JSON.stringify(budget);
+			return evaluateWith(input, "active_eval_json_budget", payload);
 		}
 
 		// L-P05: refuse env reads, unpinned includes, and profile overrides
@@ -206,6 +237,12 @@
 				const env = JSON.parse(read(out, n));
 				return deepFreeze({
 					ok: env.ok === true,
+					// LANG-C-012: the engine reports whether this build can
+					// enforce a wall-clock deadline (false on wasm32, which
+					// has no monotonic clock). A module that omits the field
+					// reads as false: never claim a deadline it did not
+					// report.
+					wall_supported: env.wall_supported === true,
 					json: JSON.stringify(env.json),
 					diagnostics: String(env.diagnostics || ""),
 					...(env.items !== undefined ? { items: env.items } : {}),
@@ -271,6 +308,7 @@
 
 		const api = Object.freeze({
 			evaluate,
+			evaluateWithBudget,
 			evaluatePure,
 			evaluateSandboxed,
 			evaluateWithCapabilities,

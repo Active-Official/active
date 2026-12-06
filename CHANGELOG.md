@@ -10,6 +10,23 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Feature: surface wall support and add budgeted validation to WASM (SOLID-076/077)
+
+The shim now returns `wall_supported` on every envelope (false on
+wasm32, which has no monotonic clock), and the Python binding exposes
+`wall_supported()` and qualifies its budget docstring: the wall deadline
+is not enforced on wasm32, while the count and size ceilings still bind.
+
+Both bindings accept an optional budget on `check`/`validate`. A new
+`active_eval_json_budget` WASM export parses the seven `Budget` fields
+(a missing field or `0` is the shipped default, `"unlimited"` is the
+sentinel, and an unknown/negative/non-integer field is a
+`BAD_ARGUMENT` envelope) and forwards it to the engine rather than
+ignoring it. Tests pin X001 on a tight node budget, the sentinel,
+`BAD_ARGUMENT`, `wall_supported=false`, and the stub/type surfaces; the
+shim, the TypeScript declarations, the Python stub, `docs/bindings.md`,
+and `spec/budgets.md` document the surface.
+
 ### Docs: list every live lint rule in the CLI reference (SOLID-132)
 
 `docs-site/src/reference/cli.md` said ten lint rules; `ALL_RULES` and

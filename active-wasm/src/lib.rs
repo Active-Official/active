@@ -320,6 +320,69 @@ fn eval_inner(source: &str, pure: bool) -> String {
 }
 
 fn eval_inner_caps(source: &str, pure: bool, caps: Option<&str>) -> String {
+    eval_inner_full(source, pure, caps, None)
+}
+
+/// Parse the budget object accepted by [`active_eval_json_budget`].
+///
+/// The keys are the seven `Budget` fields. A missing key (or an explicit
+/// zero) is the shipped default, exactly like `Budget::resolve`; the
+/// string `"unlimited"` (or a numeric string, for u64 precision) is the
+/// disabled sentinel. Unknown keys, non-integers, and negatives are
+/// refused instead of silently ignored.
+fn budget_from_json(text: &str) -> Result<active_core::Budget, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("budget is not valid JSON: {e}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "budget must be a JSON object".to_string())?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "max_nodes"
+                | "max_depth"
+                | "max_array_len"
+                | "max_keys"
+                | "max_wall_ms"
+                | "max_value_size"
+                | "max_total_value_size"
+        ) {
+            return Err(format!("unknown budget field `{key}`"));
+        }
+    }
+    let field = |name: &str| -> Result<u64, String> {
+        match object.get(name) {
+            None => Ok(0),
+            Some(serde_json::Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                format!("budget field `{name}` must be a non-negative integer or \"unlimited\"")
+            }),
+            Some(serde_json::Value::String(text)) if text == "unlimited" => Ok(u64::MAX),
+            Some(serde_json::Value::String(text)) => text.parse::<u64>().map_err(|_| {
+                format!("budget field `{name}` must be a non-negative integer or \"unlimited\"")
+            }),
+            Some(_) => Err(format!(
+                "budget field `{name}` must be a non-negative integer or \"unlimited\""
+            )),
+        }
+    };
+    Ok(active_core::Budget {
+        max_nodes: field("max_nodes")?,
+        max_depth: field("max_depth")?,
+        max_array_len: field("max_array_len")?,
+        max_keys: field("max_keys")?,
+        max_wall_ms: field("max_wall_ms")?,
+        max_value_size: field("max_value_size")?,
+        max_total_value_size: field("max_total_value_size")?,
+    }
+    .resolve())
+}
+
+fn eval_inner_full(
+    source: &str,
+    pure: bool,
+    caps: Option<&str>,
+    budget: Option<active_core::Budget>,
+) -> String {
     let module = match parse(source, "wasm") {
         Ok(m) => m,
         Err(diags) => {
@@ -334,6 +397,12 @@ fn eval_inner_caps(source: &str, pure: bool, caps: Option<&str>) -> String {
     // which aborts on wasm32-unknown-unknown. Hosts resolve env before
     // calling in (same rule as the FFI boundary).
     let mut engine = Engine::hermetic().with_pure(pure);
+    if let Some(budget) = budget {
+        // Already resolved by `budget_from_json`; the engine's own
+        // resolution is idempotent, but assigning the resolved value keeps
+        // the report trace identical to the numbers the host passed.
+        engine.budget = budget;
+    }
     if let Some(csv) = caps {
         let names: Vec<&str> = csv
             .split(',')
@@ -431,6 +500,80 @@ pub unsafe extern "C" fn active_eval_json(
         let bytes = unsafe { slice::from_raw_parts(src_ptr, src_len) };
         match str::from_utf8(bytes) {
             Ok(text) => eval_inner(text, false),
+            Err(_) => envelope_err("UTF8", "source is not valid UTF-8", "null"),
+        }
+    })) {
+        Ok(env) => env,
+        Err(_) => envelope_err("PANIC", "evaluation panicked; input rejected", "null"),
+    };
+    let bytes = envelope.into_bytes();
+    let len = bytes.len();
+    let (ptr, _) = retain(bytes);
+    // SAFETY: out_len was checked writable in a live registry buffer.
+    unsafe {
+        *out_len = len;
+    }
+    ptr
+}
+
+/// Evaluate UTF-8 source under a host-supplied budget (Tier-1
+/// validate-with-budget surface). The envelope shape is identical to
+/// [`active_eval_json`], including `wall_supported`; a malformed budget
+/// returns a `BAD_ARGUMENT` envelope instead of evaluating.
+///
+/// `budget_ptr`/`budget_len` hold a JSON object with the seven `Budget`
+/// fields. A missing field or an explicit `0` means the shipped default;
+/// the string `"unlimited"` (or a numeric string) is the disabled
+/// sentinel. An empty budget (`budget_len == 0`) is the default budget.
+/// On wasm32 the wall-clock field is accepted but not enforced; the
+/// envelope's `wall_supported` reports that.
+///
+/// # Safety
+///
+/// Same obligations as [`active_eval_json`] for `src_ptr`, `out_len`, and
+/// the registry; when `budget_len` is non-zero, those many bytes at
+/// `budget_ptr` must be live in the registry.
+#[no_mangle]
+pub unsafe extern "C" fn active_eval_json_budget(
+    src_ptr: *const u8,
+    src_len: usize,
+    budget_ptr: *const u8,
+    budget_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if !out_len_writable(out_len) {
+        return std::ptr::null_mut();
+    }
+    let envelope = match catch_unwind(AssertUnwindSafe(|| {
+        if src_ptr.is_null() {
+            return envelope_err("ABI", "null pointer argument", "null");
+        }
+        if let Some(message) = source_bounds_error(src_ptr, src_len) {
+            return envelope_err("ABI", message, "null");
+        }
+        let budget = if budget_len == 0 {
+            None
+        } else {
+            if budget_ptr.is_null() {
+                return envelope_err("ABI", "null budget pointer", "null");
+            }
+            if let Some(message) = source_bounds_error(budget_ptr, budget_len) {
+                return envelope_err("ABI", message, "null");
+            }
+            // SAFETY: the registry proves `budget_len` bytes are live.
+            let budget_bytes = unsafe { slice::from_raw_parts(budget_ptr, budget_len) };
+            match str::from_utf8(budget_bytes) {
+                Ok(text) => match budget_from_json(text) {
+                    Ok(budget) => Some(budget),
+                    Err(message) => return envelope_err("BAD_ARGUMENT", &message, "null"),
+                },
+                Err(_) => return envelope_err("UTF8", "budget is not valid UTF-8", "null"),
+            }
+        };
+        // SAFETY: the registry proves `src_len` bytes are live at `src_ptr`.
+        let bytes = unsafe { slice::from_raw_parts(src_ptr, src_len) };
+        match str::from_utf8(bytes) {
+            Ok(text) => eval_inner_full(text, false, None, budget),
             Err(_) => envelope_err("UTF8", "source is not valid UTF-8", "null"),
         }
     })) {

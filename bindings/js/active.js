@@ -82,9 +82,13 @@ class Module {
 		if (this._closed) throw new Error("module is closed");
 	}
 
-	check(source) {
+	check(source, budget) {
 		this._guard();
-		return this._diagnostics(this._api.evaluate(source));
+		const env =
+			budget === undefined
+				? this._api.evaluate(source)
+				: this._api.evaluateWithBudget(source, budget);
+		return this._diagnostics(env);
 	}
 
 	_diagnostics(env) {
@@ -126,13 +130,15 @@ class Module {
 		});
 	}
 
-	validate(source) {
+	validate(source, budget) {
 		// Validation step of the agent loop: same hermetic verdict as
 		// check(), kept as a separate entry point so portable agent code
-		// can call validate() on every Tier-1 binding. Budgets are the
-		// engine's hard shipped defaults (fail-closed); per-call custom
-		// budgets belong to the C ABI surface.
-		return this.check(source);
+		// can call validate() on every Tier-1 binding. An optional budget
+		// is forwarded to the engine, not ignored: the count/size ceilings
+		// stay hard, and a zero field (or a missing one) is the shipped
+		// default. On wasm32 the wall field is accepted but not enforced
+		// (see wallSupported()).
+		return this.check(source, budget);
 	}
 
 	evaluate(source) {

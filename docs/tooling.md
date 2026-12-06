@@ -62,6 +62,13 @@ Containers keep their shape; only material leaves are replaced, and
 known secret substrings are redacted anywhere they appear. Schema:
 `docs/schemas/inspect-value.json`.
 
+The schema report (`active schema inspect`, no `--path`) lists every
+field with its kind, type, requiredness, constraints, and provenance. It
+also carries `truncated` and `truncated_at_depth`: a hand-built arena
+nested past the 64-level inspection bound reports truncation instead of
+silently dropping fields (a parsed schema cannot reach it, because the
+parser caps schema nesting at 64).
+
 Every path report also carries an `effects` object (L-P45,
 `spec/effects.md`): the closed set `reads-env`, `contains-secret`,
 `came-from-include`, `came-from-profile`, with bounded labels (env

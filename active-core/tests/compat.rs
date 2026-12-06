@@ -1025,3 +1025,16 @@ fn a_field_can_gain_requires_and_deprecation_at_once() {
         "{findings:?}"
     );
 }
+
+#[test]
+fn schema_presence_transitions_have_stable_documented_codes() {
+    let appeared = active_core::convert::compat::schema_appeared();
+    assert_eq!(appeared.code, code::SCHEMA_APPEARED);
+    assert_eq!(appeared.severity, "info");
+    assert!(!appeared.is_breaking());
+
+    let removed = active_core::convert::compat::schema_removed();
+    assert_eq!(removed.code, code::SCHEMA_REMOVED);
+    assert_eq!(removed.severity, "error");
+    assert!(removed.is_breaking());
+}

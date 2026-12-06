@@ -37,6 +37,13 @@ pub mod code {
     /// old documents, but it closes a migration window consumers planned
     /// around.
     pub const DEPRECATION_CHANGED: &str = "C047";
+    /// A schema block appeared where the previous generation declared none
+    /// (L-P59 §6.8). Informational: a contract appears where none was
+    /// promised.
+    pub const SCHEMA_APPEARED: &str = "C048";
+    /// A schema block was removed (L-P59 §6.8). Breaking: the contract
+    /// consumers relied on is withdrawn.
+    pub const SCHEMA_REMOVED: &str = "C049";
     /// Breaking-change summary for a non-empty error set.
     pub const BREAKING_SUMMARY: &str = "E040";
 }
@@ -73,6 +80,26 @@ impl CompatFinding {
     pub fn is_breaking(&self) -> bool {
         self.severity == "error"
     }
+}
+
+/// The schema-less → schema transition: a contract appears where none was
+/// promised. Informational, never blocking (L-P59 §6.8).
+pub fn schema_appeared() -> CompatFinding {
+    CompatFinding::info(
+        code::SCHEMA_APPEARED,
+        "schema",
+        "a schema block appeared where the previous generation declared none".to_string(),
+    )
+}
+
+/// The schema → schema-less transition: the contract is withdrawn.
+/// Breaking (L-P59 §6.8).
+pub fn schema_removed() -> CompatFinding {
+    CompatFinding::error(
+        code::SCHEMA_REMOVED,
+        "schema",
+        "the schema block was removed: the contract consumers relied on is withdrawn".to_string(),
+    )
 }
 
 /// Parsed `major.minor.patch` for ordering. Returns None for

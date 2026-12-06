@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Feature: redacted schema-only extraction (RELAY-8, L-P59)
+
+`active_core::convert::schema_extract` builds a deterministic,
+self-contained encoding of a document's schema closure for live-config
+retention: schema tables, fields, arrays, constraint arguments, and
+metadata only, with material expressions replaced by the secret marker.
+`module_from_schema_form` rebuilds a module that `compat::compare`
+accepts, so compatibility survives a restart without journaling source or
+secret literals. Every node variant is encoded explicitly; an
+unpreservable expression is refused. Tests pin determinism, secret
+removal, the documented secret-default equality, hostile-form refusal, and
+schema-less documents. Compatibility gains `C048` (a schema block
+appeared; informational) and `C049` (a schema block was removed;
+breaking) for the schema-less transitions `compare` cannot express.
+
 ### Feature: the document envelope type (RELAY-7)
 
 `active_core::envelope::DocumentEnvelope` (with `DocumentReceipt`,

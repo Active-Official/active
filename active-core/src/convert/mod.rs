@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod membrane;
 pub mod project;
 pub mod repair;
+pub mod schema_extract;
 pub mod suggest;
 pub mod value_inspect;
 

@@ -232,7 +232,7 @@ Type mapping (SS = ACTIVE schema type):
 | String | `string` (+minLength/maxLength/pattern) | `string` | `string` | `String` |
 | Bool | `boolean` | `boolean` | `bool` | `bool` |
 | Null | `null` | `null` | `interface{}` | `()` |
-| Duration | `object` `{"$active.duration": {"ms": integer}}` (matches §1 export; `minimum: 0` always, bounds in canonical ms) | `number` (ms) | `int64` (ms) | `u64` (ms) |
+| Duration | `object` `{"$active.duration": {"ms": integer}}` (matches §1 export; `minimum: 0` always, bounds in canonical ms) | `{ "$active.duration": { ms: number } }` (zod validates the wrapper; bounds apply to `ms`) | `int64` (ms) | `u64` (ms) |
 | Bytes | `integer` (normalizes to Int) | `number` | `int64` | `u64` |
 | Blob | `object` `{"$active.blob": {hash, size, media_type, tainted, payload_b64?}}` (+ size bound; media is an `enum` of the authored type and the tainted marker) | `string` (identity) | `string` | `String` |
 | Table | `object` + properties | `interface` | `struct` | `struct` |

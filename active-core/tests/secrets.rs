@@ -3248,3 +3248,44 @@ fn identity_redaction_keeps_long_substring_matching() {
         format!("path/{MARKER}#0")
     );
 }
+
+#[test]
+fn separator_spanning_short_secrets_are_redacted() {
+    use active_core::secret::{SecretProfile, MARKER};
+
+    // A 1-3 byte secret that spans a separator is below the substring floor
+    // and matches no single segment; the boundary-aligned run pass must
+    // catch it without widening short-substring matching.
+    let module = parse("s = secret(\"a.b\")\n", "identity").expect("parse");
+    let profile = SecretProfile::analyze(&module);
+    assert_eq!(
+        profile.redact_identity("root.a.b"),
+        format!("root.{MARKER}")
+    );
+    assert_eq!(
+        profile.redact_identity("root.a.b.c"),
+        format!("root.{MARKER}.c")
+    );
+    // A partial segment is not a material run.
+    assert_eq!(profile.redact_identity("root.a.bc"), "root.a.bc");
+
+    let module = parse("s = secret(\"s/#\")\n", "identity").expect("parse");
+    let profile = SecretProfile::analyze(&module);
+    assert_eq!(
+        profile.redact_identity("root/s/#"),
+        format!("root/{MARKER}")
+    );
+    assert_eq!(
+        profile.redact_identity("root/s/#.tail"),
+        format!("root/{MARKER}.tail")
+    );
+    assert_eq!(profile.redact_identity("root/s/#0"), "root/s/#0");
+
+    // Longest first: the spanning value must win over its own prefix.
+    let module = parse("one = secret(\"a\")\ntwo = secret(\"a.b\")\n", "identity").expect("parse");
+    let profile = SecretProfile::analyze(&module);
+    assert_eq!(
+        profile.redact_identity("root.a.b"),
+        format!("root.{MARKER}")
+    );
+}

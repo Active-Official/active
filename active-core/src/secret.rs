@@ -3211,6 +3211,51 @@ pub fn redact_identity_with(redactor: &SecretRedactor, identity: &str) -> String
     if redactor.is_empty() || identity.is_empty() {
         return identity.to_string();
     }
+    // Separator-spanning material (L-P51 round 4, SOLID-008). A 1-3 byte
+    // secret like `a.b` or `s/#` is below the four-byte substring floor and
+    // no single segment/token equals it, so the passes below miss it when it
+    // spans a `.`/`/`/`#` boundary. Match it as an exact run whose two ends
+    // sit on separators (or the identity ends), longest value first so a
+    // shorter value cannot consume part of a longer one. This does not widen
+    // short-substring matching: `ana` inside `banana` and `a.b` inside
+    // `a.bc` still do not match.
+    let mut working = identity.to_string();
+    let mut spanning: Vec<String> = redactor.values.borrow().clone();
+    spanning.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let separator = |byte: u8| matches!(byte, b'.' | b'/' | b'#');
+    for secret in &spanning {
+        if secret.len() < 2 || secret.len() > working.len() || !secret.bytes().any(separator) {
+            continue;
+        }
+        let snapshot = working.clone();
+        let bytes = snapshot.as_bytes();
+        let mut rebuilt = String::with_capacity(working.len());
+        let mut last = 0;
+        let mut index = 0;
+        let mut replaced = false;
+        while index + secret.len() <= bytes.len() {
+            let end = index + secret.len();
+            let hit = &bytes[index..end] == secret.as_bytes()
+                && working.is_char_boundary(index)
+                && working.is_char_boundary(end)
+                && (index == 0 || separator(bytes[index - 1]))
+                && (end == bytes.len() || separator(bytes[end]));
+            if hit {
+                rebuilt.push_str(&working[last..index]);
+                rebuilt.push_str(MARKER);
+                last = end;
+                index = end;
+                replaced = true;
+            } else {
+                index += 1;
+            }
+        }
+        if replaced {
+            rebuilt.push_str(&working[last..]);
+            working = rebuilt;
+        }
+    }
+    let identity = working.as_str();
     let redact_piece = |piece: &str| -> String {
         if redactor.contains_exact(piece) {
             return MARKER.to_string();

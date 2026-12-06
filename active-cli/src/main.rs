@@ -6296,6 +6296,29 @@ fn main() -> anyhow::Result<()> {
         }
     };
     HELD_CAPABILITIES.set(held).ok();
+    // L-P51 round 4: `--trace` is evaluate + inspect + apply, and all three
+    // are checked here, before parsing or any output work. Apply alone (the
+    // workspace write) does not imply the inspect authority the trace
+    // renderer uses, and neither implies evaluate.
+    if let Commands::Debug {
+        trace: Some(_),
+        trace_replay: false,
+        ..
+    } = &cli.command
+    {
+        for required in [
+            active_core::Capability::Evaluate,
+            active_core::Capability::Inspect,
+            active_core::Capability::Apply,
+        ] {
+            if !held.contains(required) {
+                anyhow::bail!(
+                    "E049: capability '{}' is not granted",
+                    required.as_str()
+                );
+            }
+        }
+    }
     if let Some(required) = required_authority(&cli.command) {
         if !held.contains(required) {
             anyhow::bail!(

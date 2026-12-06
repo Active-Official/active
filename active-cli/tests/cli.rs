@@ -11222,6 +11222,64 @@ fn trace_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn trace_requires_evaluate_inspect_and_apply_before_any_work() {
+    // L-P51 round 4: `--trace` is evaluate + inspect + apply. Every
+    // two-capability subset must refuse at authority resolution, before
+    // any trace file is written.
+    let dir = trace_dir("authority");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "port = 8080\n").expect("write doc");
+    for (caps, missing) in [
+        (["evaluate", "inspect"], "apply"),
+        (["apply", "inspect"], "evaluate"),
+        (["evaluate", "apply"], "inspect"),
+    ] {
+        let trace = dir.join(format!("refused-{missing}.json"));
+        let mut command = active();
+        command
+            .args(["debug", "--from"])
+            .arg(&doc)
+            .args(["--trace"])
+            .arg(&trace);
+        for cap in caps {
+            command.args(["--capability", cap]);
+        }
+        let out = command.output().expect("run active");
+        assert!(!out.status.success(), "missing {missing}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("E049") && stderr.contains(missing),
+            "missing {missing}: {stderr}"
+        );
+        assert!(!trace.exists(), "no trace may be written without {missing}");
+    }
+
+    let trace = dir.join("allowed.json");
+    let out = active()
+        .args(["debug", "--from"])
+        .arg(&doc)
+        .args(["--trace"])
+        .arg(&trace)
+        .args([
+            "--capability",
+            "evaluate",
+            "--capability",
+            "inspect",
+            "--capability",
+            "apply",
+        ])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(trace.exists(), "the fully granted run writes the trace");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn lp51_trace_write_query_and_replay_by_hash() {
     let dir = trace_dir("roundtrip");
     let doc = dir.join("doc.active");

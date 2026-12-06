@@ -62,6 +62,23 @@ fn the_record_and_the_shipped_version_agree() {
 }
 
 #[test]
+fn the_secret_identity_rule_matches_the_shipped_boundary_rule() {
+    let doc = read("spec/secrets.md");
+    assert!(
+        doc.contains("boundary-aligned run, longest first"),
+        "spec/secrets.md must state the boundary-aligned run rule"
+    );
+    assert!(
+        doc.contains("Markers\n  are opaque"),
+        "spec/secrets.md must state that markers are opaque"
+    );
+    assert!(
+        !doc.contains("four-byte substring rule for values that span a separator"),
+        "spec/secrets.md still states the retired separator-spanning substring rule"
+    );
+}
+
+#[test]
 fn the_record_pins_a_concrete_standalone_triple() {
     let doc = read("docs/interop-pairing.md");
     for component in ["active-infinity", "active-rpc"] {

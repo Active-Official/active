@@ -92,8 +92,15 @@ media/payload, and a budget trip.
   segments, and every run of alphanumerics/`_` is a whole token, so a
   one- to three-byte material value is matched exactly at any length
   (including beside punctuation: `'ab'`, `(ab)`, `ab:`), while an
-  unrelated word such as `banana` is untouched. A final whole-string pass
-  applies the four-byte substring rule for values that span a separator.
+  unrelated word such as `banana` is untouched. A value of two or more
+  bytes whose two ends sit on a `.`/`/`/`#` separator (or an identity
+  end) is matched as a boundary-aligned run, longest first; that rule
+  catches `a.b` and `s/#` without widening short-substring matching
+  (`a.b` inside `a.bc` and `ana` inside `banana` stay intact). Markers
+  are opaque: no later pass redacts text inside an already-emitted marker,
+  so a material value that is itself a substring of the marker (`SECRET`)
+  cannot corrupt it. A final whole-string pass applies the four-byte
+  substring rule outside any marker.
   JSON lint reports redact both the message and the path field; SARIF
   carries no path field and is unchanged. The schema-inspect document
   (`convert::schema_inspect`) redacts each entry's `path` and `name` with

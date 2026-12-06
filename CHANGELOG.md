@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: secret identity redaction cost and spec (L-P51 round-4 re-review)
+
+`SecretRedactor` caches its separator-spanning index (two or more bytes
+whose ends sit on `.`/`/`/`#`), longest first, and invalidates it on
+insert; `redact_identity_with` borrows the cache instead of cloning and
+sorting the whole material set on every diagnostic and trace path, and
+drops the per-candidate snapshot. The segment, token, and final passes are
+marker-aware, so a material value that is itself a substring of the marker
+(`SECRET`) can no longer corrupt an already-emitted marker. `spec/
+secrets.md` now states the shipped boundary-aligned run rule and marker
+opacity; a docs-contract test pins the wording and the two examples stay
+pinned by the secrets suite (a cache unit test covers invalidation).
+
 ### Feature: redacted schema-only extraction (RELAY-8, L-P59)
 
 `active_core::convert::schema_extract` builds a deterministic,

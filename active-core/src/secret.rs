@@ -267,6 +267,11 @@ pub struct SecretRedactor {
     /// the unsplit text before the ordinary pass; otherwise a secret
     /// that embeds the marker could never be redacted.
     marker_patterns: std::cell::RefCell<Vec<String>>,
+    /// Values that can span a `.`/`/`/`#` separator, longest first. Built
+    /// once and invalidated on insert (L-P51 re-review, MEDIUM A): identity
+    /// redaction runs on every diagnostic and trace path, and rebuilding
+    /// this list per call made the cost grow with the whole material set.
+    spanning: std::cell::RefCell<Option<Vec<String>>>,
 }
 
 impl Drop for SecretRedactor {
@@ -288,6 +293,11 @@ impl Drop for SecretRedactor {
         }
         for mut value in self.seen.drain() {
             value.zeroize();
+        }
+        if let Some(values) = self.spanning.get_mut() {
+            for value in values {
+                value.zeroize();
+            }
         }
     }
 }
@@ -325,6 +335,7 @@ impl Default for SecretRedactor {
             linear_only: std::cell::Cell::new(false),
             long_filtered: std::cell::RefCell::new(None),
             marker_patterns: std::cell::RefCell::new(Vec::new()),
+            spanning: std::cell::RefCell::new(None),
         }
     }
 }
@@ -362,6 +373,7 @@ impl SecretRedactor {
         // A substring cache built before this value existed would miss
         // it; drop it so the next probe sees the whole set.
         self.long_filtered.borrow_mut().take();
+        self.spanning.borrow_mut().take();
         self.min_len.set(self.min_len.get().min(text.len()));
         if text.contains(MARKER) {
             // Segment scanning cannot see a pattern that spans the
@@ -413,6 +425,31 @@ impl SecretRedactor {
 
     pub fn is_empty(&self) -> bool {
         self.values.borrow().is_empty()
+    }
+
+    /// The cached separator-spanning index, longest first.
+    fn ensure_spanning(&self) {
+        if self.spanning.borrow().is_some() {
+            return;
+        }
+        let mut values: Vec<String> = self
+            .values
+            .borrow()
+            .iter()
+            .filter(|value| {
+                value.len() >= 2 && value.bytes().any(|byte| matches!(byte, b'.' | b'/' | b'#'))
+            })
+            .cloned()
+            .collect();
+        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        *self.spanning.borrow_mut() = Some(values);
+    }
+
+    /// Borrow the spanning index, building it on first use. Kept private:
+    /// the values are secret material.
+    fn spanning_index(&self) -> std::cell::Ref<'_, Option<Vec<String>>> {
+        self.ensure_spanning();
+        self.spanning.borrow()
     }
 
     pub fn len(&self) -> usize {
@@ -3198,61 +3235,81 @@ impl SecretProfile {
     }
 }
 
+/// Apply `f` to the text outside every [`MARKER`] occurrence, leaving the
+/// markers themselves opaque. A secret that is a substring of the marker
+/// (`SECRET`) must never be redacted inside an already-redacted identity
+/// (L-P51 re-review, LOW marker re-processing).
+fn map_outside_markers<F: Fn(&str) -> String>(text: &str, f: F) -> String {
+    if !text.contains(MARKER) {
+        return f(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find(MARKER) {
+        out.push_str(&f(&rest[..position]));
+        out.push_str(MARKER);
+        rest = &rest[position + MARKER.len()..];
+    }
+    out.push_str(&f(rest));
+    out
+}
+
 /// Identity redaction against a plain value set.
 ///
 /// `.` delimits path segments and every run of alphanumerics/`_` is a
 /// whole token; each is exact-matched at any length (so a 1-3 byte
 /// secret between punctuation is caught while `banana` is not), and a
-/// final pass applies the four-byte substring rule for text that
-/// spans a separator. [`SecretProfile::redact_identity`] delegates
-/// here; parse diagnostics use it directly because their module is
-/// still being built when the messages are minted (SOLID-012).
+/// final pass applies the four-byte substring rule outside any marker.
+/// A value of two or more bytes whose two ends sit on a `.`/`/`/`#`
+/// separator (or an identity end) is matched as a boundary-aligned run,
+/// longest first; that rule is what catches `a.b` and `s/#` without
+/// widening short-substring matching (`a.b` inside `a.bc` stays intact).
+/// [`SecretProfile::redact_identity`] delegates here; parse diagnostics
+/// use it directly because their module is still being built when the
+/// messages are minted (SOLID-012).
 pub fn redact_identity_with(redactor: &SecretRedactor, identity: &str) -> String {
     if redactor.is_empty() || identity.is_empty() {
         return identity.to_string();
     }
-    // Separator-spanning material (L-P51 round 4, SOLID-008). A 1-3 byte
-    // secret like `a.b` or `s/#` is below the four-byte substring floor and
-    // no single segment/token equals it, so the passes below miss it when it
-    // spans a `.`/`/`/`#` boundary. Match it as an exact run whose two ends
-    // sit on separators (or the identity ends), longest value first so a
-    // shorter value cannot consume part of a longer one. This does not widen
-    // short-substring matching: `ana` inside `banana` and `a.b` inside
-    // `a.bc` still do not match.
+    // Separator-spanning material. The index is cached on the redactor
+    // (invalidated on insert), so this pass borrows instead of cloning and
+    // sorting the whole material set on every diagnostic and trace path.
     let mut working = identity.to_string();
-    let mut spanning: Vec<String> = redactor.values.borrow().clone();
-    spanning.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    let separator = |byte: u8| matches!(byte, b'.' | b'/' | b'#');
-    for secret in &spanning {
-        if secret.len() < 2 || secret.len() > working.len() || !secret.bytes().any(separator) {
-            continue;
-        }
-        let snapshot = working.clone();
-        let bytes = snapshot.as_bytes();
-        let mut rebuilt = String::with_capacity(working.len());
-        let mut last = 0;
-        let mut index = 0;
-        let mut replaced = false;
-        while index + secret.len() <= bytes.len() {
-            let end = index + secret.len();
-            let hit = &bytes[index..end] == secret.as_bytes()
-                && working.is_char_boundary(index)
-                && working.is_char_boundary(end)
-                && (index == 0 || separator(bytes[index - 1]))
-                && (end == bytes.len() || separator(bytes[end]));
-            if hit {
-                rebuilt.push_str(&working[last..index]);
-                rebuilt.push_str(MARKER);
-                last = end;
-                index = end;
-                replaced = true;
-            } else {
-                index += 1;
+    {
+        let spanning = redactor.spanning_index();
+        if let Some(values) = spanning.as_deref() {
+            let separator = |byte: u8| matches!(byte, b'.' | b'/' | b'#');
+            for secret in values {
+                if secret.len() > working.len() {
+                    continue;
+                }
+                let bytes = working.as_bytes();
+                let mut rebuilt = String::with_capacity(working.len());
+                let mut last = 0;
+                let mut index = 0;
+                let mut replaced = false;
+                while index + secret.len() <= bytes.len() {
+                    let end = index + secret.len();
+                    let hit = &bytes[index..end] == secret.as_bytes()
+                        && working.is_char_boundary(index)
+                        && working.is_char_boundary(end)
+                        && (index == 0 || separator(bytes[index - 1]))
+                        && (end == bytes.len() || separator(bytes[end]));
+                    if hit {
+                        rebuilt.push_str(&working[last..index]);
+                        rebuilt.push_str(MARKER);
+                        last = end;
+                        index = end;
+                        replaced = true;
+                    } else {
+                        index += 1;
+                    }
+                }
+                if replaced {
+                    rebuilt.push_str(&working[last..]);
+                    working = rebuilt;
+                }
             }
-        }
-        if replaced {
-            rebuilt.push_str(&working[last..]);
-            working = rebuilt;
         }
     }
     let identity = working.as_str();
@@ -3266,37 +3323,43 @@ pub fn redact_identity_with(redactor: &SecretRedactor, identity: &str) -> String
     };
 
     // Path segments: a key that is exactly a short secret (including
-    // one with punctuation) is caught here.
-    let mut segmented = String::with_capacity(identity.len());
-    for (index, segment) in identity.split('.').enumerate() {
-        if index > 0 {
-            segmented.push('.');
-        }
-        segmented.push_str(&redact_piece(segment));
-    }
-
-    // Whole tokens: prose and identifiers beside arbitrary
-    // punctuation (`'ab'`, `(ab)`, `ab:`).
-    let mut out = String::with_capacity(segmented.len());
-    let mut token = String::new();
-    for ch in segmented.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            token.push(ch);
-        } else {
-            if !token.is_empty() {
-                out.push_str(&redact_piece(&token));
-                token.clear();
+    // one with punctuation) is caught here. Markers are opaque.
+    let segmented = map_outside_markers(identity, |chunk| {
+        let mut out = String::with_capacity(chunk.len());
+        for (index, segment) in chunk.split('.').enumerate() {
+            if index > 0 {
+                out.push('.');
             }
-            out.push(ch);
+            out.push_str(&redact_piece(segment));
         }
-    }
-    if !token.is_empty() {
-        out.push_str(&redact_piece(&token));
-    }
+        out
+    });
+
+    // Whole tokens: prose and identifiers beside arbitrary punctuation
+    // (`'ab'`, `(ab)`, `ab:`). Markers stay opaque through this pass too.
+    let tokenized = map_outside_markers(&segmented, |chunk| {
+        let mut out = String::with_capacity(chunk.len());
+        let mut token = String::new();
+        for ch in chunk.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                token.push(ch);
+            } else {
+                if !token.is_empty() {
+                    out.push_str(&redact_piece(&token));
+                    token.clear();
+                }
+                out.push(ch);
+            }
+        }
+        if !token.is_empty() {
+            out.push_str(&redact_piece(&token));
+        }
+        out
+    });
 
     // Whole identity: a value that spans a separator or embeds in a
-    // longer run at the usual four-byte floor.
-    redact_piece(&out)
+    // longer run at the usual four-byte floor, outside every marker.
+    map_outside_markers(&tokenized, redact_piece)
 }
 
 impl SecretProfile {
@@ -3315,5 +3378,45 @@ impl SecretProfile {
     /// surface uses (L-P51 review 3, SOLID-008).
     pub fn redact_identity(&self, identity: &str) -> String {
         redact_identity_with(&self.exact_literals, identity)
+    }
+}
+
+#[cfg(test)]
+mod spanning_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_spanning_index_is_cached_and_invalidated_on_insert() {
+        let mut redactor = SecretRedactor::new();
+        assert_eq!(
+            redactor
+                .spanning_index()
+                .as_deref()
+                .map(|values| values.len()),
+            Some(0)
+        );
+        redactor.insert("plain");
+        assert_eq!(
+            redactor
+                .spanning_index()
+                .as_deref()
+                .map(|values| values.len()),
+            Some(0)
+        );
+        redactor.insert("a.b");
+        {
+            let index = redactor.spanning_index();
+            let values = index.as_deref().expect("built");
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0], "a.b");
+        }
+        redactor.insert("longer/c");
+        {
+            let index = redactor.spanning_index();
+            let values = index.as_deref().expect("built");
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[0], "longer/c");
+            assert_eq!(values[1], "a.b");
+        }
     }
 }

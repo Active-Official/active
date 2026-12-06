@@ -3250,6 +3250,29 @@ fn identity_redaction_keeps_long_substring_matching() {
 }
 
 #[test]
+fn a_secret_inside_the_marker_never_corrupts_it() {
+    use active_core::secret::{SecretProfile, MARKER};
+
+    // `s/#` spans a separator and becomes the marker; the marker's own text
+    // contains "SECRET", which is also a material value here. The later
+    // segment/token passes must treat the marker as opaque, or they would
+    // redact inside it and nest markers.
+    let module = parse("a = secret(\"s/#\")\nb = secret(\"SECRET\")\n", "identity").expect("parse");
+    let profile = SecretProfile::analyze(&module);
+    assert_eq!(profile.redact_identity("s/#"), MARKER);
+    assert_eq!(
+        profile.redact_identity("root/s/#"),
+        format!("root/{MARKER}")
+    );
+    assert_eq!(
+        profile.redact_identity("root/s/#/tail"),
+        format!("root/{MARKER}/tail")
+    );
+    let rendered = profile.redact_identity("root/s/#/tail");
+    assert_eq!(rendered.matches(MARKER).count(), 1, "{rendered}");
+}
+
+#[test]
 fn separator_spanning_short_secrets_are_redacted() {
     use active_core::secret::{SecretProfile, MARKER};
 

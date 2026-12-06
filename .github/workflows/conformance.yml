@@ -247,7 +247,11 @@ jobs:
       - name: Playground browser test (sharing consent)
         # SOLID-080: evaluate must write neither the URL hash nor
         # localStorage; Share is consent-gated; ?nopersist=1 disables
-        # both. Drives the real page in the runner's Chrome.
+        # both. Drives the real page in the runner's Chrome. Linux-only:
+        # the matrix also runs on Windows/macOS, where this step's bash
+        # and $RUNNER_TEMP usage do not apply, and one Linux leg is the
+        # gate.
+        if: runner.os == 'Linux'
         run: |
           npm install --prefix "$RUNNER_TEMP/pw" --no-save playwright-core@1.55.0
           NODE_PATH="$RUNNER_TEMP/pw/node_modules" node playground/test-browser.js

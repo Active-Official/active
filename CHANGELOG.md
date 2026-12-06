@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: enforce the requires biconditional in the zod contract (SOLID-094)
+
+The zod emitter made a `requires` field optional with no conditional
+rule, so a present-when-disabled field (T010) and an absent-when-enabled
+field (T004) both passed. A table-level `superRefine` now computes the
+trigger's enabled state with the runtime's zero/false/empty rule
+(including the duration and quantity wrappers) and rejects both
+directions. Dotted or cross-object targets stay annotated, as JSON Schema
+does. The codegen check compiles a Bool-trigger schema and proves the two
+valid shapes pass while both invalid shapes fail.
+
 ### Fix: tighten the zero-quantity condition and refuse negative duration minima (SOLID-092/093)
 
 The `Any`/`OneOf` disabled-trigger branch now requires the quantity

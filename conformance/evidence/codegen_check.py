@@ -270,6 +270,53 @@ results.append(
     "and out-of-range ms rejected"
 )
 
+# SOLID-094: zod enforces the requires biconditional (present iff the
+# trigger is enabled), not merely optionality.
+req_schema = WORK / "req-schema.active"
+req_schema.write_text(
+    'schema = { mode = Bool, cert = String(requires = "mode") }\n'
+    'mode = true\ncert = "c"\n',
+    encoding="utf-8",
+    newline="\n",
+)
+req_ts = gen_from(req_schema, "typescript", WORK / "req-val.ts")
+assert ".superRefine((value, ctx) => {" in req_ts, req_ts
+p = run(
+    [
+        "node",
+        str(tsc_js),
+        "--target",
+        "es2020",
+        "--module",
+        "commonjs",
+        "--outDir",
+        str(WORK / "reqout"),
+        str(WORK / "req-val.ts"),
+    ]
+)
+assert p.returncode == 0, f"requires tsc emit failed:\n{p.stderr[-2000:]}"
+(WORK / "req-check.js").write_text(
+    "const { ConfigSchema } = require('./reqout/req-val.js');\n"
+    "ConfigSchema.parse({ mode: true, cert: 'c' });\n"
+    "ConfigSchema.parse({ mode: false });\n"
+    "for (const bad of [{ mode: false, cert: 'c' }, { mode: true }]) {\n"
+    "  let threw = false;\n"
+    "  try { ConfigSchema.parse(bad); } catch { threw = true; }\n"
+    "  if (!threw) { console.error('FAIL: requires zod accepted ' + JSON.stringify(bad));"
+    " process.exit(1); }\n"
+    "}\n"
+    "console.log('requires-zod-ok');\n",
+    encoding="utf-8",
+)
+p = run(["node", str(WORK / "req-check.js")], cwd=WORK)
+assert p.returncode == 0 and "requires-zod-ok" in p.stdout, (
+    f"requires zod check failed:\n{p.stdout}\n{p.stderr}"
+)
+results.append(
+    "typescript: requires biconditional enforced (present-when-disabled and "
+    "missing-when-enabled rejected)"
+)
+
 # 3. Go: must pass gofmt + go vet inside a scratch module, and carry
 # validation tags for the constrained fields.
 go_src = gen("go", WORK / "gen-val.go.txt")

@@ -456,6 +456,49 @@ fn trigger_condition(module: &Module, id: NodeId) -> TriggerCondition {
     TriggerCondition::Enabled(disabled)
 }
 
+/// A JavaScript expression that is true when the value at `access` leaves
+/// the trigger disabled (same rule as evaluate's `value_enabled` and
+/// `trigger_condition`). `None` for a target whose shape cannot be
+/// expressed (the caller annotates instead).
+fn zod_disabled_expr(module: &Module, id: NodeId, access: &str) -> Option<String> {
+    let expr = match module.get(id) {
+        Some(Node::SchemaField { field }) => match &field.typ {
+            ActiveType::Null => "true".to_string(),
+            ActiveType::Bool => format!("{access} === false"),
+            ActiveType::Int | ActiveType::Bytes | ActiveType::Float => {
+                format!("{access} === 0")
+            }
+            ActiveType::String | ActiveType::Enum(_) => format!("{access} === \"\""),
+            ActiveType::Duration => format!(
+                "{access} && typeof {access} === \"object\" && {access}[\"$active.duration\"]?.ms === 0"
+            ),
+            ActiveType::Table { .. } => format!(
+                "{access} && typeof {access} === \"object\" && !Array.isArray({access}) \
+                 && Object.keys({access}).length === 0"
+            ),
+            ActiveType::Secret | ActiveType::Blob => "false".to_string(),
+            ActiveType::Any | ActiveType::OneOf => format!(
+                "{access} === false || {access} === 0 || {access} === \"\" \
+                 || (Array.isArray({access}) && {access}.length === 0) \
+                 || ({access} && typeof {access} === \"object\" \
+                     && Object.keys({access}).length === 0) \
+                 || ({access} && typeof {access} === \"object\" \
+                     && {access}[\"$active.duration\"]?.ms === 0) \
+                 || ({access} && typeof {access} === \"object\" \
+                     && {access}[\"$active.quantity\"]?.value === 0)"
+            ),
+        },
+        Some(Node::SchemaArray { .. }) => {
+            format!("Array.isArray({access}) && {access}.length === 0")
+        }
+        Some(Node::SchemaTable { .. }) => format!(
+            "{access} && typeof {access} === \"object\" && Object.keys({access}).length === 0"
+        ),
+        _ => return None,
+    };
+    Some(format!("({expr})"))
+}
+
 fn json_schema_node(
     module: &Module,
     profile: &crate::secret::SecretProfile,
@@ -1600,6 +1643,39 @@ impl TsGen<'_> {
             let expr = self.zod_type(&tname, *field);
             self.out.push_str(&format!("  {key}: {expr},\n"));
         }
+        let mut refines = String::new();
+        for (key, field_id) in &fields {
+            let Some(Node::SchemaField { field }) = self.module.get(*field_id) else {
+                continue;
+            };
+            let Some(target) = crate::convert::requires_target(self.module, field) else {
+                continue;
+            };
+            // A dotted/root target crosses objects; the JSON Schema
+            // target annotates it and zod cannot read another object.
+            if target.contains('.') {
+                continue;
+            }
+            let Some((_, trigger_id)) = fields.iter().find(|(name, _)| name == &target) else {
+                continue;
+            };
+            let Some(disabled) =
+                zod_disabled_expr(self.module, *trigger_id, &format!("value[{target:?}]"))
+            else {
+                continue;
+            };
+            let key_lit = serde_json::json!(key).to_string();
+            let target_lit = serde_json::json!(target).to_string();
+            refines.push_str(&format!(
+                "  if ({key_lit} in value && !(({target_lit} in value) && !{disabled})) {{\n\
+                 \x20   ctx.addIssue({{ code: z.ZodIssueCode.custom, path: [{key_lit}], \
+                 message: \"present while its requires trigger is disabled\" }});\n\
+                 \x20 }} else if (!({key_lit} in value) && (({target_lit} in value) && !{disabled})) {{\n\
+                 \x20   ctx.addIssue({{ code: z.ZodIssueCode.custom, path: [{key_lit}], \
+                 message: \"missing while its requires trigger is enabled\" }});\n\
+                 \x20 }}\n"
+            ));
+        }
         if *closed {
             if Some(id) == self.module.schema {
                 // The validator exempts these three at a closed root; a
@@ -1616,10 +1692,16 @@ impl TsGen<'_> {
                     }
                 }
             }
-            self.out.push_str("}).strict();\n");
+            self.out.push_str("}).strict()");
         } else {
-            self.out.push_str("});\n");
+            self.out.push_str("})");
         }
+        if !refines.is_empty() {
+            self.out.push_str(".superRefine((value, ctx) => {\n");
+            self.out.push_str(&refines);
+            self.out.push_str("})");
+        }
+        self.out.push_str(";\n");
     }
 
     fn emit_zod_nested(&mut self, hint: &str, id: NodeId) {

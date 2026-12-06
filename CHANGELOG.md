@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: require the expected verdict in the WASM conformance runner (SOLID-083)
+
+The runner compared code sets but accepted a successful envelope for a
+refused case and a refused envelope for a diagnosed one. Codes stay
+sorted-unique sets (the committed vectors are sets; duplicates remain
+legitimate). `diagnosed` now requires `ok: true` plus matching value and
+code set; `refused` requires `ok: false`, the code set, and the value
+(deep-equal when `expected/<id>.json` exists, null when absent; the
+shim's empty-string refusal encoding reads as null). The runner
+self-checks these rules on every run, so weakening them aborts before a
+case is trusted. `0097-removed-in-present` gained its expected tree (a
+refused envelope can still carry the best-effort value), keeping 88/102
+with 14 pinned.
+
 ### Fix: make playground sharing explicit and add no-persistence mode (SOLID-080)
 
 Evaluation no longer writes the URL hash or localStorage. Sharing is the

@@ -307,11 +307,17 @@ jobs:
       - name: Editor smoke (VS Code extension + Neovim layer)
         # Activates the real extension against a stubbed VS Code API and
         # probes redaction through the same CLI it calls. The Neovim layer
-        # is EXECUTED here (setup + command registration); `luac -p` alone
-        # is only a syntax check and must never stand in for the runtime.
+        # is EXECUTED where a toolchain is installed (setup + command
+        # registration); `luac -p` alone is only a syntax check and must
+        # never stand in for the runtime. The matrix includes Windows,
+        # where apt/sudo do not exist: install only on Linux and let the
+        # smoke SKIP openly elsewhere.
+        shell: bash
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq neovim lua5.4
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq neovim lua5.4
+          fi
           node editors/vscode/scripts/smoke.js
           python editors/neovim/smoke.py
       - name: Run agent-kit eval (reference loops)

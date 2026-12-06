@@ -34,16 +34,21 @@ fn schema_root(module: &Module) -> Result<NodeId, String> {
 
 /// One field entry plus recursion into nested tables and arrays.
 /// `depth` mirrors the parser ceiling so hand-built arenas terminate.
+#[allow(clippy::too_many_arguments)]
 fn push_field(
     module: &Module,
     profile: &crate::secret::SecretProfile,
     out: &mut Vec<JsonValue>,
+    truncated: &mut bool,
     path: String,
     name: String,
     id: NodeId,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
+        // Never drop fields silently (SOLID-097): the caller gets a
+        // truncation marker in the report.
+        *truncated = true;
         return;
     }
     match module.get(id) {
@@ -102,6 +107,7 @@ fn push_field(
                     module,
                     profile,
                     out,
+                    truncated,
                     child_path,
                     key.clone(),
                     *child,
@@ -147,6 +153,7 @@ fn push_field(
                     module,
                     profile,
                     out,
+                    truncated,
                     format!("{path}[]"),
                     name.clone(),
                     *element,
@@ -367,10 +374,12 @@ pub fn schema_inspect_with_profile(
     }
     let profile = crate::secret::SecretProfile::analyze_with_profile(module, override_profile);
     let mut fields = Vec::new();
+    let mut truncated = false;
     push_field(
         module,
         &profile,
         &mut fields,
+        &mut truncated,
         String::new(),
         String::new(),
         root,
@@ -421,6 +430,12 @@ pub fn schema_inspect_with_profile(
             crate::ir::Mode::Config => "config",
         },
         "fields": fields,
+        "truncated": truncated,
+        "truncated_at_depth": if truncated {
+            JsonValue::from(MAX_DEPTH as u64)
+        } else {
+            JsonValue::Null
+        },
         "checks": checks,
     }))
 }

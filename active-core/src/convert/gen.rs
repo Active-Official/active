@@ -142,10 +142,37 @@ fn pascal_case(s: &str) -> String {
     if out.is_empty() {
         return "Type".to_string();
     }
-    if out.starts_with(|c: char| c.is_ascii_digit()) {
-        out.insert(0, '_');
+    if out.starts_with(|c: char| c.is_ascii_digit() || c == '_') {
+        // SOLID-098: Go needs an exported name (uppercase first letter)
+        // for a digit- or underscore-leading key; the JSON tag carries the
+        // wire key, so the Go spelling may differ.
+        out.insert(0, 'X');
     }
     out
+}
+
+/// A Python identifier for a wire key, preserving case (SOLID-098). The
+/// original key is used as-is when it is already an identifier; illegal
+/// characters become `_`, a leading digit gains `_`, and an empty name
+/// becomes `field`. The caller records the mapping when it differs.
+fn py_ident(s: &str) -> String {
+    let mut clean: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        clean = "field".to_string();
+    }
+    if clean.starts_with(|c: char| c.is_ascii_digit()) {
+        clean.insert(0, '_');
+    }
+    clean
 }
 
 fn sanitize_ident(s: &str, fallback: &str) -> String {
@@ -2747,8 +2774,9 @@ impl PythonGen<'_> {
             self.out.push_str("    pass\n");
         }
         let mut taken_names = std::collections::HashSet::new();
+        let mut wire_keys: Vec<(String, String)> = Vec::new();
         for (key, field) in &fields {
-            let mut field_name = sanitize_ident(&key.to_lowercase(), "field");
+            let mut field_name = py_ident(key);
             if PYTHON_KEYWORDS.contains(&field_name.as_str()) {
                 field_name.push('_');
             }
@@ -2756,6 +2784,7 @@ impl PythonGen<'_> {
                 field_name.push('_');
             }
             if field_name != *key {
+                wire_keys.push((field_name.clone(), key.clone()));
                 self.out
                     .push_str(&format!("    # key: {}\n", comment_line(key)));
             }
@@ -2816,6 +2845,15 @@ impl PythonGen<'_> {
                 typ = format!("NotRequired[{typ}]");
             }
             self.out.push_str(&format!("    {field_name}: {typ}\n"));
+        }
+        if !wire_keys.is_empty() {
+            // The TypedDict spelling differs from the wire key; expose the
+            // mapping as code so a serializer can round-trip (SOLID-098).
+            self.out.push_str(&format!("\n{name}.__wire_keys__ = {{\n"));
+            for (field, wire) in &wire_keys {
+                self.out.push_str(&format!("    {field:?}: {wire:?},\n"));
+            }
+            self.out.push_str("}\n");
         }
         self.out.push('\n');
         for (key, field) in &fields {

@@ -508,6 +508,35 @@ fn jsonschema_imported_schema_constrains_values() {
 }
 
 #[test]
+fn a_non_finite_quantity_is_tagged_not_null() {
+    // SOLID-095: serde maps inf/-inf/NaN to null, which would be
+    // indistinguishable from a real null. The wire carries the same tag a
+    // non-finite float uses.
+    use active_core::types::Unit;
+    for (value, tag) in [
+        (f64::INFINITY, "inf"),
+        (f64::NEG_INFINITY, "-inf"),
+        (f64::NAN, "nan"),
+    ] {
+        let quantity = active_core::Value::Quantity(value, Unit::Seconds);
+        let json = active_core::convert::value_to_json(&quantity);
+        assert_eq!(
+            json["$active.quantity"]["value"]["$active.float"], tag,
+            "{json}"
+        );
+        assert!(
+            !json["$active.quantity"]["value"].is_null(),
+            "a non-finite quantity must never serialise as null: {json}"
+        );
+    }
+    let finite = active_core::Value::Quantity(1.5, Unit::Seconds);
+    let json = active_core::convert::value_to_json(&finite);
+    assert_eq!(json["$active.quantity"]["value"], 1.5, "{json}");
+    let null = active_core::convert::value_to_json(&active_core::Value::Null);
+    assert!(null.is_null(), "{null}");
+}
+
+#[test]
 fn jsonschema_boolean_and_garbage_shapes() {
     let (open, _) = jsonschema_to_active("true").expect("true imports");
     assert!(open.contains("schema = {}"), "{open}");

@@ -10,6 +10,23 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: converter round-trip correctness (SOLID-095/096/097/098)
+
+- A non-finite quantity now exports as the tagged `$active.float` form
+  rather than null (evaluation still refuses it with T001); a finite
+  quantity and a real null are unchanged.
+- An integer duration magnitude normalizes to milliseconds through exact
+  integer arithmetic, so `2^53+1` round-trips exactly; fractional
+  durations keep the f64 path.
+- Schema inspection reports `truncated` and `truncated_at_depth` instead
+  of silently dropping fields past depth 64 (the parser cap makes this
+  reachable for hand-built arenas).
+- Go names derived from digit- or underscore-leading keys are exported
+  while the JSON tag keeps the wire key; Python `TypedDict`s preserve case
+  and emit a `__wire_keys__` mapping for sanitized names.
+
+Tests cover each case, and each negative control fails.
+
 ### Fix: enforce the requires biconditional in the zod contract (SOLID-094)
 
 The zod emitter made a `requires` field optional with no conditional

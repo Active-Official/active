@@ -6602,6 +6602,14 @@ fn patch_rename(root: &mut Value, segs: &[PathSeg], new_name: &str) -> RenameOut
 }
 
 pub(crate) fn normalize_quantity(v: &Value, unit: &Unit) -> Result<Value, String> {
+    // SOLID-096: an integer magnitude keeps its exact value through a
+    // time unit. The f64 path below cannot represent >= 2^53 and would
+    // silently change the duration.
+    if let Value::Int(n) = v {
+        if let Some(ms) = unit.normalize_time_to_ms_int(*n) {
+            return Ok(Value::DurationMs(ms));
+        }
+    }
     let num = match v {
         Value::Int(n) => *n as f64,
         Value::Float(f) => *f,

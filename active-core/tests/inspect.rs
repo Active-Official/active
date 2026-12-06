@@ -142,6 +142,38 @@ items = [{ name = "a" }]
 }
 
 #[test]
+fn a_schema_past_the_depth_ceiling_reports_truncation() {
+    // SOLID-097: the depth guard must not drop fields while returning Ok.
+    // The parser itself caps schema nesting at 64, so a hand-built arena
+    // is the reachable case for the inspect guard.
+    use active_core::ir::{Node, SchemaField, SchemaMeta};
+    use active_core::types::ActiveType;
+    let mut module = active_core::Module::new("deep");
+    let int = module.add_node(Node::SchemaField {
+        field: SchemaField::bare(ActiveType::Int, None),
+    });
+    let mut id = int;
+    for _ in 0..70 {
+        let mut fields = indexmap::IndexMap::new();
+        fields.insert("x".to_string(), id);
+        id = module.add_node(Node::SchemaTable {
+            fields,
+            closed: false,
+            meta: SchemaMeta::default(),
+        });
+    }
+    module.schema = Some(id);
+    let doc = schema_inspect(&module).expect("inspect");
+    assert_eq!(doc["truncated"], true, "{doc}");
+    assert_eq!(doc["truncated_at_depth"], 64, "{doc}");
+
+    let shallow = parse("schema = { a = Int }\na = 1\n", "shallow").expect("parse");
+    let doc = schema_inspect(&shallow).expect("inspect");
+    assert_eq!(doc["truncated"], false, "{doc}");
+    assert!(doc["truncated_at_depth"].is_null(), "{doc}");
+}
+
+#[test]
 fn inspect_entries_share_one_shape() {
     let doc = fields();
     let keys = [

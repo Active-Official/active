@@ -123,7 +123,26 @@ fn json_of(v: &Value, include_payloads: bool) -> JsonValue {
         // import mangled the unit and lost the type (LANG-B-019).
         Value::Quantity(n, unit) => {
             // Zero is signless in the canonical spelling (G13/P3b).
-            let value = if *n == 0.0 { 0.0 } else { *n };
+            let value = if !n.is_finite() {
+                // A non-finite quantity is refused with T001 before export
+                // on the evaluation path; a host-built Value can still
+                // reach this choke point. serde would turn it into null,
+                // indistinguishable from a real null (SOLID-095), so tag
+                // it exactly like a non-finite float.
+                json!({
+                    "$active.float": if n.is_nan() {
+                        "nan"
+                    } else if n.is_sign_negative() {
+                        "-inf"
+                    } else {
+                        "inf"
+                    }
+                })
+            } else if *n == 0.0 {
+                json!(0.0)
+            } else {
+                json!(*n)
+            };
             json!({
                 "$active.quantity": { "unit": unit.suffix(), "value": value }
             })

@@ -401,6 +401,37 @@ impl Unit {
         Some(ms.round().max(0.0) as u64)
     }
 
+    /// Normalize an **integer** magnitude + time unit into milliseconds
+    /// without the f64 round trip (SOLID-096). A value at or above 2^53 is
+    /// not representable in f64, so the float path would silently change
+    /// it; integer inputs stay exact. Rounding matches `f64::round` for
+    /// non-negative fractions (half away from zero), and a negative
+    /// magnitude clamps to zero like the float path.
+    pub fn normalize_time_to_ms_int(&self, value: i64) -> Option<u64> {
+        let (num, den): (u128, u128) = match self {
+            Unit::Nanoseconds => (1, 1_000_000),
+            Unit::Microseconds => (1, 1_000),
+            Unit::Milliseconds => (1, 1),
+            Unit::Seconds => (1_000, 1),
+            Unit::Minutes => (60_000, 1),
+            Unit::Hours => (3_600_000, 1),
+            Unit::Days => (86_400_000, 1),
+            Unit::Weeks => (604_800_000, 1),
+            _ => return None,
+        };
+        if value < 0 {
+            return Some(0);
+        }
+        let scaled = (value as u128).saturating_mul(num);
+        let ms = if den == 1 {
+            scaled
+        } else {
+            // Half-up keeps `1500us` at 2ms, matching the float path.
+            scaled.saturating_add(den / 2) / den
+        };
+        Some(u64::try_from(ms).unwrap_or(u64::MAX))
+    }
+
     /// Normalize a numeric value + byte unit into bytes.
     pub fn normalize_to_bytes(&self, value: f64) -> Option<u64> {
         let bytes = match self {

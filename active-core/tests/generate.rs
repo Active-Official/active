@@ -327,6 +327,53 @@ fn a_negative_duration_minimum_is_refused_not_clamped() {
 }
 
 #[test]
+fn go_and_python_preserve_wire_keys() {
+    // SOLID-098: a Go field derived from a digit- or underscore-leading
+    // key must be exported, and the JSON tag carries the wire key. A
+    // Python TypedDict keeps a valid identifier's case; a sanitized name
+    // gets a `__wire_keys__` mapping back to the wire key.
+    use active_core::ir::{Node, SchemaField, SchemaMeta};
+    use active_core::types::ActiveType;
+    let mut module = active_core::Module::new("wire");
+    let int = module.add_node(Node::SchemaField {
+        field: SchemaField::bare(ActiveType::Int, None),
+    });
+    let mut fields = indexmap::IndexMap::new();
+    for key in ["1x", "MixedCase", "ok-name"] {
+        fields.insert(key.to_string(), int);
+    }
+    let root = module.add_node(Node::SchemaTable {
+        fields,
+        closed: false,
+        meta: SchemaMeta::default(),
+    });
+    module.schema = Some(root);
+
+    let go = schema_to_go(&module, "Config").expect("go");
+    assert!(
+        go.contains("X1x"),
+        "digit-leading Go name must be exported:\n{go}"
+    );
+    assert!(go.contains("json:\"1x\""), "wire key lost:\n{go}");
+    assert!(go.contains("MixedCase"), "case must survive:\n{go}");
+    assert!(go.contains("OkName"), "hyphen name:\n{go}");
+    assert!(go.contains("json:\"ok-name\""), "wire key lost:\n{go}");
+
+    let py = schema_to_python(&module, "Config").expect("python");
+    assert!(py.contains("MixedCase: int"), "case must survive:\n{py}");
+    assert!(py.contains("_1x: int"), "digit-leading name:\n{py}");
+    assert!(py.contains("ok_name: int"), "hyphen name:\n{py}");
+    assert!(
+        py.contains("\"_1x\": \"1x\"") && py.contains("\"ok_name\": \"ok-name\""),
+        "wire mapping missing:\n{py}"
+    );
+    assert!(
+        !py.contains("\"MixedCase\":"),
+        "a valid identifier needs no mapping:\n{py}"
+    );
+}
+
+#[test]
 fn python_target_escapes_and_dedupes() {
     let module = parse(
         "schema = { class = String(description = \"a\\nb\") }\n",

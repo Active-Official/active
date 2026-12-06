@@ -397,6 +397,18 @@ fn strings_have_equality_but_no_ordering() {
 }
 
 #[test]
+fn large_integer_durations_keep_exact_milliseconds() {
+    // SOLID-096: 2^53+1 is not representable in f64. An integer duration
+    // must reach the wire exactly, not through the float path.
+    let json = eval_json("[t]\na = 9007199254740993ms\nb = 9007199254740993s\n");
+    assert!(json.contains("\"ms\": 9007199254740993"), "{json}");
+    assert!(json.contains("\"ms\": 9007199254740993000"), "{json}");
+    // Exactly 2^53 stays exact too.
+    let json = eval_json("[t]\nc = 9007199254740992ms\n");
+    assert!(json.contains("\"ms\": 9007199254740992"), "{json}");
+}
+
+#[test]
 fn division_by_zero_float_refuses() {
     // Float division by zero is refused. A NaN is still reachable through
     // overflow arithmetic (infinity minus infinity); there, ordering is

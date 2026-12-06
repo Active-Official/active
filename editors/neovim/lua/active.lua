@@ -59,7 +59,9 @@ function M.refresh()
   return vim.b.active_status
 end
 
---- Status line entry point: reads the cache only (fast per redraw).
+--- Status line entry point: the first redraw (cache nil) runs
+--- `M.refresh()` and therefore spawns the CLI processes; later redraws
+--- read the cache only.
 function M.status()
   if vim.b.active_status == nil then
     return M.refresh()

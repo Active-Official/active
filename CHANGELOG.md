@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: make the Neovim smoke execute the runtime (SOLID-131)
+
+The smoke returned success as soon as `luac -p` passed, so a
+syntax-valid module that fails at load time was never caught. It now
+runs `luac` and, independently, an `nvim --headless` check that
+`dofile`s the module, calls `setup`, and asserts the command registers;
+the marker is read from combined output (headless nvim prints to
+stderr). CI installs nvim and Lua before the smoke, so the runtime runs
+there. The `status()` comment now says the first redraw spawns the CLI
+processes and later redraws read the cache. Negative controls: a
+syntax-valid `error("runtime-boom")` fails the new gate, while the old
+short-circuit still reports a false pass.
+
 ### Fix: discard a stale VS Code status refresh (SOLID-130)
 
 `refreshStatus` awaited three CLI calls and then painted the bar with no

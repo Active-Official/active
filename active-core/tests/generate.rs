@@ -461,7 +461,7 @@ fn zod_carries_integer_duration_and_byte_bounds() {
     let ts = schema_to_typescript(&module, "Config").expect("ts");
     for probe in [
         "n: z.number().int().min(1).max(9)",
-        "d: z.number().int().min(1000).max(2000)",
+        "d: z.object({ \"$active.duration\": z.object({ ms: z.number().int().min(1000).max(2000) }) })",
         "b: z.number().int().min(1024).max(2048)",
     ] {
         assert!(ts.contains(probe), "missing {probe}:\n{ts}");

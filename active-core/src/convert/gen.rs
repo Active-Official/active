@@ -358,7 +358,7 @@ fn zod_default_expr(field: &SchemaField, value: &JsonValue) -> Option<String> {
         ActiveType::Duration => value
             .get("$active.duration")
             .and_then(|inner| inner.get("ms"))
-            .map(|ms| ms.to_string()),
+            .map(|ms| format!("{{ \"$active.duration\": {{ ms: {ms} }} }}")),
         ActiveType::Bytes | ActiveType::Int | ActiveType::Float => {
             value.as_f64().map(|_| value.to_string())
         }
@@ -1481,9 +1481,11 @@ impl TsGen<'_> {
                     .collect();
                 branches.join(" | ")
             }
-            ActiveType::Int | ActiveType::Float | ActiveType::Duration | ActiveType::Bytes => {
-                "number".to_string()
+            ActiveType::Duration => {
+                // The exported form is the wrapper, not the magnitude.
+                "{ \"$active.duration\": { ms: number } }".to_string()
             }
+            ActiveType::Int | ActiveType::Float | ActiveType::Bytes => "number".to_string(),
             ActiveType::String | ActiveType::Secret => "string".to_string(),
             ActiveType::Blob => "{ \"$active.blob\": { hash: string; size: number; media_type: string; tainted: boolean; payload_b64?: string } }".to_string(),
             ActiveType::Table { .. } => "Record<string, unknown>".to_string(),
@@ -1625,7 +1627,21 @@ impl TsGen<'_> {
             ActiveType::Bool => "z.boolean()".to_string(),
             ActiveType::Int => "z.number().int()".to_string(),
             ActiveType::Float => "z.number()".to_string(),
-            ActiveType::Duration | ActiveType::Bytes => "z.number().int()".to_string(),
+            ActiveType::Duration => {
+                // Wire wrapper (LANG-F-001): Duration exports as
+                // {"$active.duration":{"ms":N}}, never a bare number, so
+                // the zod contract must accept exactly that shape. Bounds
+                // apply to the inner millisecond magnitude.
+                let mut ms = "z.number().int()".to_string();
+                if let Some(min) = literal_number(self.module, field.min) {
+                    ms.push_str(&format!(".min({min})"));
+                }
+                if let Some(max) = literal_number(self.module, field.max) {
+                    ms.push_str(&format!(".max({max})"));
+                }
+                format!("z.object({{ \"$active.duration\": z.object({{ ms: {ms} }}) }})")
+            }
+            ActiveType::Bytes => "z.number().int()".to_string(),
             ActiveType::Secret => "z.string()".to_string(),
             ActiveType::Blob => {
                 // The wire wrapper (spec/blob.md §5). Carry what a zod
@@ -1728,11 +1744,12 @@ impl TsGen<'_> {
                     out.push_str(&format!(".max({max})"));
                 }
             }
-            // Durations and bytes are exported as integer magnitudes
-            // (canonical ms / bytes), so their bounds belong on the zod
-            // number too - the JSON Schema emitter already carries them
-            // (LANG-B-005; the TS target used to drop them).
-            ActiveType::Duration | ActiveType::Bytes => {
+            // Bytes are exported as integer magnitudes (canonical bytes),
+            // so their bounds belong on the zod number too - the JSON
+            // Schema emitter already carries them (LANG-B-005). Duration
+            // is a wrapper object; its bounds live on the inner `ms`
+            // above.
+            ActiveType::Bytes => {
                 if let Some(min) = literal_number(self.module, field.min) {
                     out.push_str(&format!(".min({min})"));
                 }

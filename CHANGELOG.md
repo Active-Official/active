@@ -10,6 +10,16 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: generated Duration contracts use the wire wrapper (SOLID-089)
+
+The TypeScript/zod generators (shared by Pulumi and CDK) emitted a
+Duration as a bare integer, but the wire form is
+`{"$active.duration":{"ms":N}}`. The zod leaf and the TypeScript
+interface now use the wrapper, and bounds or defaults apply to the inner
+`ms`. A dedicated codegen check compiles a Duration schema and proves
+the wrapper is accepted while a plain number, fractional `ms`, and
+out-of-range `ms` are rejected.
+
 ### Docs: name the required VS Code binaries and fail clearly when missing (SOLID-087)
 
 The VSIX README claimed "no Rust needed" while the extension needs the

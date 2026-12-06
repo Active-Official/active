@@ -218,6 +218,58 @@ assert p.returncode == 0 and "zod-ok" in p.stdout, (
 results.append("typescript: zod runtime accepts good, rejects 5 bad")
 results.append(f"typescript: head: {ts.splitlines()[0][:100]} deterministic=True")
 
+# SOLID-089: Duration exports as {"$active.duration":{"ms":N}}, never a
+# bare number. The TypeScript contract (shared by Pulumi and CDK) must
+# model and validate that wrapper.
+dur_schema = WORK / "dur-schema.active"
+dur_schema.write_text(
+    "schema = { timeout = Duration(min = 1ms, max = 5m) }\ntimeout = 30s\n",
+    encoding="utf-8",
+    newline="\n",
+)
+dur_ts = gen_from(dur_schema, "typescript", WORK / "dur-val.ts")
+assert 'timeout: { "$active.duration": { ms: number } };' in dur_ts, dur_ts
+assert (
+    'z.object({ "$active.duration": z.object({ ms: z.number().int().min(1).max(300000) }) })'
+    in dur_ts
+), dur_ts
+p = run(
+    [
+        "node",
+        str(tsc_js),
+        "--target",
+        "es2020",
+        "--module",
+        "commonjs",
+        "--outDir",
+        str(WORK / "durout"),
+        str(WORK / "dur-val.ts"),
+    ]
+)
+assert p.returncode == 0, f"duration tsc emit failed:\n{p.stderr[-2000:]}"
+(WORK / "dur-check.js").write_text(
+    "const { ConfigSchema } = require('./durout/dur-val.js');\n"
+    "ConfigSchema.parse({ timeout: { '$active.duration': { ms: 30000 } } });\n"
+    "for (const bad of [{ timeout: 30000 },"
+    " { timeout: { '$active.duration': { ms: 1.5 } } },"
+    " { timeout: { '$active.duration': { ms: 600000 } } }]) {\n"
+    "  let threw = false;\n"
+    "  try { ConfigSchema.parse(bad); } catch { threw = true; }\n"
+    "  if (!threw) { console.error('FAIL: duration zod accepted ' + JSON.stringify(bad));"
+    " process.exit(1); }\n"
+    "}\n"
+    "console.log('duration-zod-ok');\n",
+    encoding="utf-8",
+)
+p = run(["node", str(WORK / "dur-check.js")], cwd=WORK)
+assert p.returncode == 0 and "duration-zod-ok" in p.stdout, (
+    f"duration zod check failed:\n{p.stdout}\n{p.stderr}"
+)
+results.append(
+    "typescript: Duration wrapper accepted; plain number, fractional ms, "
+    "and out-of-range ms rejected"
+)
+
 # 3. Go: must pass gofmt + go vet inside a scratch module, and carry
 # validation tags for the constrained fields.
 go_src = gen("go", WORK / "gen-val.go.txt")

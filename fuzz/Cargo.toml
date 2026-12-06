@@ -77,3 +77,10 @@ path = "fuzz_targets/formatter_eval.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "schema_form"
+path = "fuzz_targets/schema_form.rs"
+test = false
+doc = false
+bench = false

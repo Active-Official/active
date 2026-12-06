@@ -28,6 +28,10 @@ pub const SCHEMA_FORM_HASH_DOMAIN: &[u8] = b"active/live-config/schema-form/v1\0
 /// The largest schema form accepted, matching the document payload ceiling.
 pub const MAX_SCHEMA_FORM_BYTES: usize = 32 * 1024 * 1024;
 
+/// The largest schema-form value nesting accepted. A hostile retained form
+/// cannot exhaust the stack during compatibility or recovery.
+const MAX_SCHEMA_FORM_DEPTH: usize = 256;
+
 /// The header every schema form starts with.
 const FORM_MAGIC: &[u8] = b"active-live-schema\0";
 /// The format version. A bump is a format change.
@@ -103,7 +107,7 @@ pub fn extract_schema_form(
         .collect();
 
     let mut writer = Writer::new();
-    writer.bytes(FORM_MAGIC);
+    writer.raw(FORM_MAGIC);
     writer.u32(FORM_VERSION);
     writer.u32(u32::try_from(order.len()).map_err(|_| "schema form is too large")?);
     for id in &order {
@@ -341,7 +345,7 @@ fn encode_node(
     match node {
         Node::Literal(value) => {
             writer.u8(T_LITERAL);
-            encode_value(writer, value, profile)?;
+            encode_value(writer, value, profile, 0)?;
         }
         Node::Env { name, default } => {
             writer.u8(T_ENV);
@@ -505,7 +509,8 @@ fn encode_type(writer: &mut Writer, typ: &ActiveType, profile: &SecretProfile) {
         }
         ActiveType::Enum(members) => {
             writer.u8(8);
-            writer.u32(u32::try_from(members.len()).unwrap_or(u32::MAX));
+            let count = writer.checked_len(members.len());
+            writer.u32(count);
             for member in members {
                 writer.text(&sweep(profile, member));
             }
@@ -568,7 +573,8 @@ fn encode_constraint(writer: &mut Writer, constraint: &Constraint, profile: &Sec
         }
         Constraint::Enum(members) => {
             writer.u8(1);
-            writer.u32(u32::try_from(members.len()).unwrap_or(u32::MAX));
+            let count = writer.checked_len(members.len());
+            writer.u32(count);
             for member in members {
                 writer.text(&sweep(profile, member));
             }
@@ -610,7 +616,11 @@ fn encode_value(
     writer: &mut Writer,
     value: &Value,
     profile: &SecretProfile,
+    depth: usize,
 ) -> Result<(), ExtractError> {
+    if depth > MAX_SCHEMA_FORM_DEPTH {
+        return Err("schema form value is nested too deeply");
+    }
     match value {
         Value::Null => writer.u8(V_NULL),
         Value::Bool(flag) => {
@@ -642,7 +652,7 @@ fn encode_value(
             writer.u8(V_ARRAY);
             writer.u32(u32::try_from(items.len()).map_err(|_| "array literal is too large")?);
             for item in items {
-                encode_value(writer, item, profile)?;
+                encode_value(writer, item, profile, depth + 1)?;
             }
         }
         Value::Table(entries) => {
@@ -650,7 +660,7 @@ fn encode_value(
             writer.u32(u32::try_from(entries.len()).map_err(|_| "table literal is too large")?);
             for (name, item) in entries {
                 writer.text(&sweep(profile, name));
-                encode_value(writer, item, profile)?;
+                encode_value(writer, item, profile, depth + 1)?;
             }
         }
         Value::Secret(_) => writer.u8(V_REDACTED),
@@ -668,7 +678,7 @@ fn encode_value(
                 return Ok(());
             }
             writer.u8(V_BLOB);
-            writer.bytes(hash);
+            writer.raw(hash);
             writer.u64(*size);
             writer.text(&sweep(profile, media_type));
             match payload {
@@ -683,7 +693,10 @@ fn encode_value(
     Ok(())
 }
 
-fn decode_value(reader: &mut Reader<'_>) -> Result<Value, ExtractError> {
+fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractError> {
+    if depth > MAX_SCHEMA_FORM_DEPTH {
+        return Err("schema form value is nested too deeply");
+    }
     Ok(match reader.u8()? {
         V_NULL => Value::Null,
         V_BOOL => Value::Bool(reader.bool()?),
@@ -701,7 +714,7 @@ fn decode_value(reader: &mut Reader<'_>) -> Result<Value, ExtractError> {
             let count = reader.count()?;
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
-                items.push(decode_value(reader)?);
+                items.push(decode_value(reader, depth + 1)?);
             }
             Value::Array(items)
         }
@@ -710,7 +723,7 @@ fn decode_value(reader: &mut Reader<'_>) -> Result<Value, ExtractError> {
             let mut entries = indexmap::IndexMap::with_capacity(count);
             for _ in 0..count {
                 let name = reader.text()?;
-                entries.insert(name, decode_value(reader)?);
+                entries.insert(name, decode_value(reader, depth + 1)?);
             }
             Value::Table(entries)
         }
@@ -745,7 +758,7 @@ fn decode_value(reader: &mut Reader<'_>) -> Result<Value, ExtractError> {
 fn decode_node(reader: &mut Reader<'_>, count: usize) -> Result<Node, ExtractError> {
     Ok(match reader.u8()? {
         T_REDACTED => Node::Literal(Value::String(MARKER.to_string())),
-        T_LITERAL => Node::Literal(decode_value(reader)?),
+        T_LITERAL => Node::Literal(decode_value(reader, 0)?),
         T_ENV => Node::Env {
             name: reader.text()?,
             default: reader.optional_index(count)?,
@@ -947,25 +960,57 @@ fn binary_tag(op: BinOp) -> u8 {
 }
 
 /// Sweep material text from a retained schema string. An exact material
-/// value becomes the marker; embedded occurrences are replaced by the
-/// profile's substring rule.
+/// value becomes the marker; embedded occurrences are replaced at any length
+/// (schema text is contract, not arbitrary prose, and a 1-3 byte secret
+/// embedded in a pattern must not survive). Markers are opaque.
 fn sweep(profile: &SecretProfile, text: &str) -> String {
-    if profile.literals().contains_exact(text) {
+    if profile.exact_literals().contains_exact(text) {
         return MARKER.to_string();
     }
+    if !text.contains(MARKER) {
+        return redact_any_occurrence(profile, text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find(MARKER) {
+        out.push_str(&redact_any_occurrence(profile, &rest[..position]));
+        out.push_str(MARKER);
+        rest = &rest[position + MARKER.len()..];
+    }
+    out.push_str(&redact_any_occurrence(profile, rest));
+    out
+}
+
+fn redact_any_occurrence(profile: &SecretProfile, text: &str) -> String {
     profile
-        .literals()
-        .redact_text(text)
+        .exact_literals()
+        .redact_every_occurrence(text)
         .unwrap_or_else(|| text.to_string())
 }
 
 struct Writer {
     bytes: Vec<u8>,
+    /// A length or count did not fit the u32 field. `finish` refuses the form
+    /// rather than writing a length that disagrees with its bytes.
+    invalid: bool,
 }
 
 impl Writer {
     fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: Vec::new(),
+            invalid: false,
+        }
+    }
+
+    fn checked_len(&mut self, length: usize) -> u32 {
+        match u32::try_from(length) {
+            Ok(value) => value,
+            Err(_) => {
+                self.invalid = true;
+                u32::MAX
+            }
+        }
     }
 
     fn u8(&mut self, value: u8) {
@@ -989,11 +1034,17 @@ impl Writer {
     }
 
     fn bytes(&mut self, value: &[u8]) {
+        let length = self.checked_len(value.len());
+        self.u32(length);
+        self.bytes.extend_from_slice(value);
+    }
+
+    /// Raw bytes with no length prefix (magic, fixed-width hashes).
+    fn raw(&mut self, value: &[u8]) {
         self.bytes.extend_from_slice(value);
     }
 
     fn text(&mut self, value: &str) {
-        self.u32(u32::try_from(value.len()).unwrap_or(u32::MAX));
         self.bytes(value.as_bytes());
     }
 
@@ -1018,6 +1069,9 @@ impl Writer {
     }
 
     fn finish(self) -> Result<Vec<u8>, ExtractError> {
+        if self.invalid {
+            return Err("schema form length exceeds its field width");
+        }
         if self.bytes.len() > MAX_SCHEMA_FORM_BYTES {
             return Err("schema form exceeds its size ceiling");
         }
@@ -1217,5 +1271,41 @@ mod tests {
         let module = parser::parse("port = 8080\n", "test").expect("parse");
         let profile = SecretProfile::analyze(&module);
         assert_eq!(extract_schema_form(&module, &profile), Ok(None));
+    }
+
+    #[test]
+    fn embedded_short_secrets_are_swept_from_schema_text() {
+        let source = "let s = secret(\"ab\")\nschema = { v = String(pattern = \"prefix-ab-suffix\") }\nv = \"x\"\n";
+        let (_, bytes) = form(source);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("prefix-ab"), "{text}");
+        let rebuilt = module_from_schema_form(&bytes).expect("rebuild");
+        let rendered = format!("{rebuilt:?}");
+        assert!(!rendered.contains("prefix-ab"), "{rendered}");
+    }
+
+    #[test]
+    fn an_overlong_length_is_refused_rather_than_written() {
+        let mut writer = Writer::new();
+        assert_eq!(writer.checked_len(u32::MAX as usize + 1), u32::MAX);
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn a_deeply_nested_form_is_refused_without_recursing_forever() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(FORM_MAGIC);
+        bytes.extend_from_slice(&FORM_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.push(T_LITERAL);
+        for _ in 0..(MAX_SCHEMA_FORM_DEPTH + 8) {
+            bytes.push(V_ARRAY);
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+        }
+        bytes.push(V_NULL);
+        bytes.push(1);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert!(module_from_schema_form(&bytes).is_err());
     }
 }

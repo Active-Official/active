@@ -1517,6 +1517,20 @@ impl TsGen<'_> {
                         .push_str(&format!("  /** @deprecated {} */\n", ts_comment(&reason)));
                 }
             }
+            if let Some(Node::SchemaField { field }) = self.module.get(*field) {
+                if let Some(target) = crate::convert::requires_target(self.module, field) {
+                    // A target outside this object cannot be read by the
+                    // table's superRefine; say so instead of silently
+                    // marking the field optional (SOLID-094).
+                    if target.contains('.') || !fields.iter().any(|(name, _)| name == &target) {
+                        let target = self.profile.redact_authored_text(&target).unwrap_or(target);
+                        self.out.push_str(&format!(
+                            "  /** requires: {} (cross-object; validate at the document root) */\n",
+                            ts_comment(&target)
+                        ));
+                    }
+                }
+            }
             self.out.push_str(&format!("  {key}{mark}: {typ};\n"));
         }
         if *closed && is_root {

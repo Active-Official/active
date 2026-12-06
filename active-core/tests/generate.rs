@@ -919,6 +919,14 @@ fn a_cross_object_requires_target_is_annotated_not_faked() {
             .is_none(),
         "{schema}"
     );
+    // The TypeScript contract cannot enforce a cross-object trigger from
+    // inside the nested schema either; it must say so instead of silently
+    // marking the field optional.
+    let ts = schema_to_typescript(&module, "Config").expect("ts");
+    assert!(
+        ts.contains("requires: mode (cross-object; validate at the document root)"),
+        "{ts}"
+    );
 
     // A dotted sibling path also crosses nested objects: annotate it.
     let module = parse(

@@ -10,6 +10,14 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: annotate cross-object requires in generated TypeScript (SOLID-094)
+
+A `requires` target outside the table's own object cannot be enforced by
+the zod `superRefine`, so the TypeScript interface now carries a
+`requires: ... (cross-object; validate at the document root)` JSDoc on
+that field instead of silently marking it optional. The cross-object test
+asserts the annotation; disabling it fails.
+
 ### Fix: converter round-trip correctness (SOLID-095/096/097/098)
 
 - A non-finite quantity now exports as the tagged `$active.float` form

@@ -93,11 +93,15 @@ fn cdylib_parse_eval_json_roundtrip() {
         assert_eq!(len(set), 0);
         let value = eval(module, std::ptr::null());
         assert!(!value.is_null());
-        let json = cstr(to_json(value));
+        let json_ptr = to_json(value);
+        let json = cstr(json_ptr);
         assert!(json.contains("8080"), "{json}");
-        free_str(to_json(value));
+        free_str(json_ptr);
         free_val(value);
         free_set(set);
+        // The bad-document block below shadows `module`; release this
+        // handle first or it leaks on the successful path.
+        free_mod(module);
 
         let bad = b"timeout = 5s + 512MiB\n";
         let module = parse(bad.as_ptr(), bad.len(), std::ptr::null());

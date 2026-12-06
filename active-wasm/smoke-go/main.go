@@ -39,6 +39,13 @@ func run() error {
 	eval := mod.ExportedFunction("active_eval_json")
 	free := mod.ExportedFunction("active_free")
 	abi := mod.ExportedFunction("active_abi_version")
+	// Every allocation is released on every return path. The defers run
+	// before `rt.Close` (registered first), so the calls stay valid.
+	freeAt := func(ptr uint32, n uint64) {
+		if _, err := free.Call(ctx, uint64(ptr), n); err != nil {
+			fmt.Fprintln(os.Stderr, "free:", err)
+		}
+	}
 
 	write := func(s string) (uint32, uint64) {
 		b := []byte(s)
@@ -71,12 +78,15 @@ func run() error {
 	fmt.Println("abi: 1")
 
 	sp, sn := write("port = 8080\n")
+	defer freeAt(sp, sn)
 	slot, _ := write("\x00\x00\x00\x00")
+	defer freeAt(slot, 4)
 	out, err := eval.Call(ctx, uint64(sp), sn, uint64(slot))
 	if err != nil {
 		return fmt.Errorf("eval trap: %w", err)
 	}
 	envLen := u32le(slot)
+	defer func() { freeAt(uint32(out[0]), envLen) }()
 	var env struct {
 		Ok   bool           `json:"ok"`
 		JSON map[string]any `json:"json"`
@@ -85,21 +95,21 @@ func run() error {
 	if err := json.Unmarshal(read(uint32(out[0]), envLen), &env); err != nil {
 		return err
 	}
-	free.Call(ctx, uint64(sp), sn)
-	free.Call(ctx, out[0], envLen)
-	free.Call(ctx, uint64(slot), 4)
 	if !env.Ok || env.JSON["port"] != 8080.0 {
 		return fmt.Errorf("unexpected envelope: %+v", env)
 	}
 	fmt.Println("eval port=8080 ok")
 
 	sp2, sn2 := write("timeout = 5s + 512MiB\n")
+	defer freeAt(sp2, sn2)
 	slot2, _ := write("\x00\x00\x00\x00")
+	defer freeAt(slot2, 4)
 	out2, err := eval.Call(ctx, uint64(sp2), sn2, uint64(slot2))
 	if err != nil {
 		return fmt.Errorf("eval trap: %w", err)
 	}
 	envLen2 := u32le(slot2)
+	defer func() { freeAt(uint32(out2[0]), envLen2) }()
 	var env2 struct {
 		Ok   bool   `json:"ok"`
 		Diag string `json:"diagnostics"`

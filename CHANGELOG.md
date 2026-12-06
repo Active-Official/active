@@ -10,6 +10,18 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: free every smoke allocation on the successful paths (SOLID-129)
+
+The Rust native smoke called `active_value_to_json` twice and freed only
+the second string, and it never freed the first module before shadowing
+the handle. It now calls `to_json` once, frees that pointer, and frees
+both modules. The Go smoke frees both allocation sets through defers, so
+every return path (including errors) releases its buffers in LIFO order
+before the runtime closes. Valgrind on the Linux cdylib (with a raised
+wall clock so the instrumented run can finish) reports zero definite
+and zero indirect leaks after the fix; the pre-fix shape reports 83
+bytes definitely lost and 12 indirectly lost.
+
 ### Test: make the binding stub and type gates check what they claim (SOLID-128)
 
 The JS type test bound only `evaluate`; it now binds

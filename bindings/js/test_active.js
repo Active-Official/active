@@ -5,6 +5,93 @@
 const assert = require("assert");
 const { load } = require("./active.js");
 
+// Self-contained packaging gate (SOLID-078): the published tarball must
+// carry the wasm it instantiates and both entry points, and the browser
+// entry must load without Node builtins.
+async function checkPackaging() {
+	const fs = require("fs");
+	const path = require("path");
+	const { execFileSync } = require("child_process");
+	const npm = "npm";
+	const pkgDir = __dirname;
+	const wasm = path.join(
+		pkgDir,
+		"..",
+		"..",
+		"target",
+		"wasm32-unknown-unknown",
+		"release",
+		"active_wasm.wasm",
+	);
+	assert.ok(
+		fs.existsSync(wasm),
+		"build target/wasm32-unknown-unknown/release/active_wasm.wasm before the packaging gate",
+	);
+	execFileSync(npm, ["run", "prepack", "--silent"], {
+		cwd: pkgDir,
+		stdio: "ignore",
+		shell: true,
+	});
+	try {
+		const out = execFileSync(
+			npm,
+			["pack", "--dry-run", "--json", "--ignore-scripts"],
+			{ cwd: pkgDir, encoding: "utf8", shell: true },
+		);
+		const files = JSON.parse(out)[0].files.map((entry) => entry.path);
+		for (const required of [
+			"active.js",
+			"active-core.js",
+			"browser.js",
+			"active.d.ts",
+			"active-shim.js",
+			"active_wasm.wasm",
+		]) {
+			assert.ok(
+				files.includes(required),
+				`packed tarball is missing ${required}: ${files.join(", ")}`,
+			);
+		}
+
+		// The browser entry: no Node builtins, bytes from fetch.
+		const bytes = fs.readFileSync(path.join(pkgDir, "active_wasm.wasm"));
+		const NodeModule = require("module");
+		const originalLoad = NodeModule._load;
+		NodeModule._load = function (request, parent, isMain) {
+			if (request === "fs" || request === "path" || request === "node:fs") {
+				throw new Error(`browser entry required Node builtin: ${request}`);
+			}
+			return originalLoad.call(this, request, parent, isMain);
+		};
+		const savedFetch = global.fetch;
+		global.fetch = async () => new Response(bytes, { status: 200 });
+		try {
+			const { load: browserLoad } = require(path.join(pkgDir, "browser.js"));
+			const browserModule = await browserLoad(
+				"https://example.test/active_wasm.wasm",
+			);
+			assert.deepStrictEqual(browserModule.evaluate("a = 1\n"), {
+				a: 1,
+			});
+			assert.strictEqual(browserModule.wallSupported(), false);
+			assert.deepStrictEqual(
+				browserModule.validate("a = 1\n", { max_nodes: 1 }).map((d) => d.code),
+				["X001"],
+			);
+			browserModule.close();
+		} finally {
+			global.fetch = savedFetch;
+			NodeModule._load = originalLoad;
+		}
+	} finally {
+		execFileSync(npm, ["run", "postpack", "--silent"], {
+			cwd: pkgDir,
+			stdio: "ignore",
+			shell: true,
+		});
+	}
+}
+
 (async () => {
 	const m = await load();
 	assert.deepStrictEqual(m.evaluate("port = 8080\n"), { port: 8080 });
@@ -94,6 +181,11 @@ const { load } = require("./active.js");
 	assert.ok(!JSON.stringify(v).includes("hunter2"));
 	const src = "let x = 1 + 2\n[out]\nv = x * 3\n";
 	assert.deepStrictEqual(m.evaluate(src), m.evaluate(src));
+	assert.strictEqual(
+		m.wallSupported(),
+		false,
+		"wasm32 reports wall_supported=false; the binding must not claim a deadline",
+	);
 	m.close();
 
 	// WASM resolution: $ACTIVE_WASM_PATH wins; bogus paths fail
@@ -219,6 +311,7 @@ const { load } = require("./active.js");
 		"worker target unused on a page",
 	);
 	assert.strictEqual(typeof load, "function", "CommonJS export");
+	await checkPackaging();
 	console.log("js-ok");
 })().catch((e) => {
 	console.error("js-FAIL:", e.message);

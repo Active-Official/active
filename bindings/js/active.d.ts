@@ -66,6 +66,12 @@ export declare class Module {
 	};
 	/** Release the module. Using it afterwards throws. */
 	close(): void;
+	/**
+	 * LANG-C-012: whether this embedding enforces a wall-clock deadline.
+	 * False on wasm32 (no monotonic clock): the count and size ceilings
+	 * still bind. The value comes from the engine's own envelope.
+	 */
+	wallSupported(): boolean;
 }
 
 /** Alias for consumers that import the instance type by name. */

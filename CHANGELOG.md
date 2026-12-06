@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Feature: make the JS package self-contained and browser-capable (SOLID-078)
+
+The published package now carries `active_wasm.wasm`: prepack copies the
+release artifact and fails if it is missing, postpack removes it, and the
+`files` list includes it. The Node entry (`active.js`) keeps `fs`/`path`
+and the path precedence; a new `browser.js` uses fetch only (selected by
+the `browser` field), and both wrap the same `Module` class in
+`active-core.js`. Tests pack the tarball and assert every required file,
+then load `browser.js` with Node builtins blocked and fetch-provided
+bytes; removing the wasm from `files` fails the gate.
+
 ### Feature: surface wall support and add budgeted validation to WASM (SOLID-076/077)
 
 The shim now returns `wall_supported` on every envelope (false on

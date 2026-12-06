@@ -4,17 +4,21 @@
   "description": "Active: explicit, deterministic, hermetic configuration language (WASM-first JS/TS binding)",
   "keywords": ["active", "config", "configuration", "language", "wasm", "deterministic", "agents"],
   "main": "active.js",
+  "browser": "browser.js",
   "types": "active.d.ts",
   "files": [
     "active.js",
+    "active-core.js",
+    "browser.js",
     "active.d.ts",
     "active-shim.js",
+    "active_wasm.wasm",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],
   "scripts": {
     "prepack": "node ./scripts/copy-shim.js",
-    "postpack": "node -e \"for (const f of ['active-shim.js','LICENSE-MIT','LICENSE-APACHE']) require('fs').rmSync(f, {force:true})\"",
+    "postpack": "node -e \"for (const f of ['active-shim.js','active_wasm.wasm','LICENSE-MIT','LICENSE-APACHE']) require('fs').rmSync(f, {force:true})\"",
     "test": "node ./test_active.js"
   },
   "engines": {

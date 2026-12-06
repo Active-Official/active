@@ -26,6 +26,19 @@ m.close();
 best-effort tree for re-emit and re-check, and is `null` when the engine
 produced no tree (a parse failure).
 
+## Browser and bundlers
+
+`package.json` maps the `browser` condition to `browser.js`, which uses no
+Node builtins: `load()` fetches `active_wasm.wasm` (or accepts a
+`Response`, URL, `ArrayBuffer`, or view) and hands it to the zero-import
+shim. The Node entry stays `active.js` (filesystem paths, `$ACTIVE_WASM_PATH`
+precedence). Both wrap the same `Module` class.
+
+The published tarball is self-contained: it carries `active_wasm.wasm`,
+the shim, both entry points, and both license files. `npm pack` runs the
+staging script and fails if the release wasm artifact is missing, so a
+package that cannot run is never produced.
+
 ## Tests
 
 `test_active.js` drives the shipped module: eval value, clean check,

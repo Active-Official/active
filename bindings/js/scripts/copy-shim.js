@@ -11,6 +11,19 @@ const pairs = [
 	["..", "..", "..", "active-wasm", "js", "active-shim.js", "active-shim.js"],
 	["..", "..", "..", "LICENSE-MIT", "LICENSE-MIT"],
 	["..", "..", "..", "LICENSE-APACHE", "LICENSE-APACHE"],
+	// The package is self-contained: the published tarball carries the
+	// module it instantiates. A pack without a built wasm fails here
+	// instead of producing a package that cannot run.
+	[
+		"..",
+		"..",
+		"..",
+		"target",
+		"wasm32-unknown-unknown",
+		"release",
+		"active_wasm.wasm",
+		"active_wasm.wasm",
+	],
 ];
 for (const parts of pairs) {
 	const dstName = parts[parts.length - 1];

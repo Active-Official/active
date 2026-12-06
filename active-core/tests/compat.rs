@@ -902,6 +902,111 @@ fn deprecation_changes_are_informational() {
 }
 
 #[test]
+fn secret_material_never_reaches_compatibility_messages_or_paths() {
+    // SOLID-023 / C047 check: a schema that names secret material in a
+    // default, a pattern, an enum, a field name, and a requires target must
+    // never echo that material in a finding's message or path.
+    let old = r#"schema = {
+  token = String(default = secret("C47CANARY"))
+  a = String(pattern = "C47CANARY.*")
+  b = Enum("C47CANARY", "x")
+  C47CANARY = String
+  m = Bool
+  c = String(requires = "m")
+}
+"#;
+    let new = r#"schema = {
+  token = String(default = secret("C47CANARY"))
+  a = String(pattern = "C47CANARYX.*")
+  b = Enum("C47CANARYX", "x")
+  C47CANARY = Int
+  m = Bool
+  c = String(requires = "C47CANARY")
+}
+"#;
+    let findings = compare_docs(old, new);
+    assert!(findings.len() >= 3, "{findings:?}");
+    for finding in &findings {
+        assert!(
+            !finding.message.contains("C47CANARY"),
+            "message leaked the canary: {finding:?}"
+        );
+        assert!(
+            !finding.path.contains("C47CANARY"),
+            "path leaked the canary: {finding:?}"
+        );
+    }
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code::TYPE_CHANGED && f.severity == "error"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn c047_never_echoes_the_deprecation_note_in_any_direction() {
+    // The note is schema prose; adding, removing, or rewording it is
+    // informational and must never copy the note (or material in it) into
+    // the finding.
+    let plain = "schema = { token = String(default = secret(\"C47CANARY\")), x = Int }\n";
+    let deprecated =
+        "schema = { token = String(default = secret(\"C47CANARY\")), x = Int(deprecated = \"C47CANARY note\") }\n";
+    let reworded = "schema = { token = String(default = secret(\"C47CANARY\")), x = Int(deprecated = \"C47CANARY rewritten\") }\n";
+    for (what, old, new) in [
+        ("add", plain, deprecated),
+        ("remove", deprecated, plain),
+        ("reword", deprecated, reworded),
+    ] {
+        let findings = compare_docs(old, new);
+        let c047: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.code == code::DEPRECATION_CHANGED)
+            .collect();
+        assert_eq!(c047.len(), 1, "{what}: {findings:?}");
+        assert_eq!(c047[0].severity, "info", "{what}: {c047:?}");
+        for finding in &findings {
+            assert!(
+                !finding.message.contains("C47CANARY"),
+                "{what}: message leaked the note: {finding:?}"
+            );
+            assert!(
+                !finding.path.contains("C47CANARY"),
+                "{what}: path leaked the note: {finding:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_secret_default_or_requires_target_does_not_echo() {
+    let old = r#"schema = {
+  token = String(default = secret("C47CANARY"))
+  m = Bool
+  c = String(requires = "m")
+}
+"#;
+    let new = r#"schema = {
+  token = String(default = secret("C47CANARY"))
+  m = Bool
+  c = String(requires = secret("C47CANARY"))
+}
+"#;
+    let findings = compare_docs(old, new);
+    assert!(!findings.is_empty(), "the requires change is reported");
+    for finding in &findings {
+        assert!(
+            !finding.message.contains("C47CANARY"),
+            "message leaked secret material: {finding:?}"
+        );
+        assert!(
+            !finding.path.contains("C47CANARY"),
+            "path leaked secret material: {finding:?}"
+        );
+    }
+}
+
+#[test]
 fn a_field_can_gain_requires_and_deprecation_at_once() {
     let old = "schema = { m = Bool, x = Int }\nm = true\nx = 1\n";
     let new =

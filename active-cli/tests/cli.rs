@@ -4518,6 +4518,43 @@ fn compatibility_redacts_an_environment_equal_enum_member() {
 }
 
 #[test]
+fn compatibility_outputs_never_echo_secret_material_or_the_note() {
+    // SOLID-023 / C047 check across both CLI formats: a secret literal
+    // named in a default, a pattern, and a deprecation note must never
+    // appear in the report.
+    let old = fixture(
+        "compat_c47_old.active",
+        "schema = { token = String(default = secret(\"C47CANARY\")), a = String(pattern = \"C47CANARY.*\"), x = Int(deprecated = \"C47CANARY note\") }\n",
+    );
+    let new = fixture(
+        "compat_c47_new.active",
+        "schema = { token = String(default = secret(\"C47CANARY\")), a = String(pattern = \"C47CANARYX.*\"), x = Int(deprecated = \"C47CANARY rewritten\") }\n",
+    );
+    for format in ["json", "text"] {
+        let out = active()
+            .arg("compatibility")
+            .arg(&old)
+            .arg(&new)
+            .args(["--format", format])
+            .output()
+            .expect("run active");
+        let body = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !body.contains("C47CANARY"),
+            "{format}: compatibility leaked secret material: {body}"
+        );
+        assert!(
+            body.contains("C047") || body.contains("C042"),
+            "{format}: expected a finding: {body}"
+        );
+    }
+}
+
+#[test]
 fn lint_redacts_an_environment_equal_deprecated_reason() {
     let value = "Zx9QwErTySeCrEtVaLuE";
     let f = fixture(

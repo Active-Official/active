@@ -16,6 +16,78 @@
 
 #define CLS "active/Active$ActiveException"
 
+/* Build a Java string from ordinary UTF-8 (SOLID-079).
+ *
+ * NewStringUTF expects *modified* UTF-8 (CESU-8): U+0000 as C0 80 and a
+ * supplementary character as a surrogate pair of 3-byte sequences. The
+ * core hands us ordinary UTF-8, so an emoji would be misdecoded (or the
+ * string truncated at a NUL). Decode to UTF-16 and use NewString, which
+ * has neither restriction. Invalid UTF-8 fails closed with NULL instead
+ * of producing a corrupted string.
+ */
+static jstring new_java_string(JNIEnv *env, const char *text) {
+  if (text == NULL) {
+    text = "";
+  }
+  size_t bytes = strlen(text);
+  /* UTF-16 is never longer than the UTF-8 byte count (a 4-byte sequence
+     becomes two units), so this bound is exact enough. */
+  jchar *units = (jchar *)malloc((bytes + 1) * sizeof(jchar));
+  if (units == NULL) {
+    return NULL;
+  }
+  const unsigned char *p = (const unsigned char *)text;
+  jsize len = 0;
+  size_t i = 0;
+  while (i < bytes) {
+    uint32_t cp;
+    size_t extra;
+    unsigned char b = p[i];
+    if (b < 0x80) {
+      cp = b;
+      extra = 0;
+    } else if ((b & 0xE0) == 0xC0) {
+      cp = b & 0x1F;
+      extra = 1;
+    } else if ((b & 0xF0) == 0xE0) {
+      cp = b & 0x0F;
+      extra = 2;
+    } else if ((b & 0xF8) == 0xF0) {
+      cp = b & 0x07;
+      extra = 3;
+    } else {
+      free(units);
+      return NULL;
+    }
+    if (i + extra >= bytes) {
+      free(units);
+      return NULL;
+    }
+    for (size_t k = 1; k <= extra; k++) {
+      if ((p[i + k] & 0xC0) != 0x80) {
+        free(units);
+        return NULL;
+      }
+      cp = (cp << 6) | (p[i + k] & 0x3F);
+    }
+    i += extra + 1;
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      free(units);
+      return NULL;
+    }
+    if (cp <= 0xFFFF) {
+      units[len++] = (jchar)cp;
+    } else {
+      cp -= 0x10000;
+      units[len++] = (jchar)(0xD800 + (cp >> 10));
+      units[len++] = (jchar)(0xDC00 + (cp & 0x3FF));
+    }
+  }
+  jstring out = (*env)->NewString(env, units, len);
+  free(units);
+  return out;
+}
+
 static void throw_active(JNIEnv *env, const char *msg) {
   jclass cls = (*env)->FindClass(env, CLS);
   if (cls == NULL) {
@@ -100,7 +172,7 @@ JNIEXPORT jobjectArray JNICALL Java_active_Active_nativeCheck(JNIEnv *env,
   }
   for (uintptr_t i = 0; i < n; i++) {
     const char *code = active_diagnostic_code(set, i);
-    jstring s = (*env)->NewStringUTF(env, code != NULL ? code : "?");
+    jstring s = new_java_string(env, code != NULL ? code : "?");
     if (s == NULL) {
       active_diagnostics_free(set);
       return NULL;
@@ -142,7 +214,7 @@ JNIEXPORT jstring JNICALL Java_active_Active_nativeEval(JNIEnv *env,
   if (json == NULL) {
     return NULL;
   }
-  jstring out = (*env)->NewStringUTF(env, json);
+  jstring out = new_java_string(env, json);
   active_string_free(json);
   return out;
 }

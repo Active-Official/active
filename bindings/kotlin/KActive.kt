@@ -54,6 +54,17 @@ fun main() {
     }
     println("units refused ok")
 
+    // SOLID-079: ordinary UTF-8 (BMP plus a supplementary character) must
+    // round-trip; NewStringUTF's modified-UTF-8 expectation would corrupt
+    // the emoji.
+    KModule("msg = \"\u00e9 \uD83D\uDE00\"\n").use { m: KModule ->
+        val json = nativeEval(m.handle)
+        check(json != null, "eval returned null")
+        check(json!!.contains("\u00e9"), "BMP character corrupted: $json")
+        check(json.contains("\uD83D\uDE00"), "supplementary character corrupted: $json")
+    }
+    println("utf-8 round-trip ok")
+
     KModule("token = secret(\"hunter2\")\n").use { m: KModule ->
         val json = nativeEval(m.handle)
         check(json != null, "eval returned null")

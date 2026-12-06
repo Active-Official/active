@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: decode C-ABI UTF-8 with NewString in the Java and Kotlin shims (SOLID-079)
+
+Both shims passed the core's ordinary UTF-8 to `NewStringUTF`, which
+expects modified UTF-8 (CESU-8): a supplementary character (an emoji) was
+misdecoded and `U+0000` could truncate the string. Both now decode UTF-8
+to UTF-16 and call `NewString`, which carries both exactly; invalid UTF-8
+fails closed with null. The smoke tests assert a BMP character and an
+emoji round-trip. The fixed Java and Kotlin smokes pass in the Linux
+toolchain image; the pre-fix shape corrupts the emoji (Java negative
+control).
+
 ### Feature: make the JS package self-contained and browser-capable (SOLID-078)
 
 The published package now carries `active_wasm.wasm`: prepack copies the

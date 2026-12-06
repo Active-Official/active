@@ -38,6 +38,16 @@ public class SmokeTest {
                     "redaction broken: " + json);
             System.out.println("secret redacted ok");
         }
+        // SOLID-079: the core returns ordinary UTF-8. NewStringUTF expects
+        // modified UTF-8, so a supplementary character (the emoji) would be
+        // misdecoded; NewString from UTF-16 must round-trip it exactly.
+        try (Active m = new Active("msg = \"\u00e9 \uD83D\uDE00\"\n")) {
+            String json = m.eval();
+            check(json.contains("\u00e9"), "BMP character corrupted: " + json);
+            check(json.contains("\uD83D\uDE00"),
+                    "supplementary character corrupted: " + json);
+            System.out.println("utf-8 round-trip ok");
+        }
         threadConfinement();
         nativeFailureIsNotClean();
         System.out.println("SMOKE-OK");

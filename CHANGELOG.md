@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Docs: name the required VS Code binaries and fail clearly when missing (SOLID-087)
+
+The VSIX README claimed "no Rust needed" while the extension needs the
+`active-lsp` language server and the `active` CLI, neither of which the
+vsix bundles. The README now lists both, how to obtain them, and both
+path settings. A missing CLI produces an error naming `active.cli.path`
+and the install command; a language-server start failure names
+`active.languageServer.path`. The editor smoke points the CLI at a
+missing path and asserts the actionable text; removing the ENOENT branch
+fails it.
+
 ### Fix: free callback buffers in the allocating CRT (SOLID-086)
 
 A host on a different Windows CRT could have its callback buffer freed by

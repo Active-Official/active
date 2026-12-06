@@ -11,24 +11,34 @@ always hold.
 
 ## Install
 
-- **Release vsix** (no Rust needed): download
-  `active-lang-<version>.vsix` from the
-  [GitHub releases](https://github.com/Active-Official/active/releases),
-  then `code --install-extension active-lang-<version>.vsix`
-  (`cursor --install-extension …` / VSCodium equivalent).
-- **From source**: `cargo install active-lsp`, then in `editors/vscode`
-  run `npm install && npx vsce package`, and install the vsix above.
-- **Marketplace**: `vsce publish` (maintainer step, needs a
-  marketplace token; see spec/packaging.md §5).
+The extension is a thin client over two native binaries: `active-lsp`
+(the language server) and `active` (the CLI used by the status bar and
+the tooling commands). **The vsix does not bundle them**, and installing
+the extension does not install them.
+
+1. Get the binaries: download the release archives from the
+   [GitHub releases](https://github.com/Active-Official/active/releases),
+   or build them with `cargo install active-cli active-lsp` (a Rust
+   toolchain is needed only for this step).
+2. Install the vsix: `code --install-extension active-lang-<version>.vsix`
+   (`cursor --install-extension …` / VSCodium equivalent).
+3. If the binaries are not on `PATH`, set `active.languageServer.path` and
+   `active.cli.path` to their absolute paths and reload the window.
+
+A missing binary produces a named error that states the setting and the
+install command; it never fails silently.
 
 ## Settings
 
-- `ACTIVE.languageServer.path` (default `"active-lsp"`): PATH lookup by
-  default; point at an absolute binary elsewhere
-  (e.g. next to a release archive). Changing it asks for
-  a window reload (the server restarts).
+- `active.languageServer.path` (default `"active-lsp"`): PATH lookup by
+  default; point at an absolute binary elsewhere (for example next to a
+  release archive). Changing it asks for a window reload (the server
+  restarts).
+- `active.cli.path` (default `"active"`): the CLI used by the status bar
+  and the tooling commands (check, inspect, graph, repair, capability).
 
 ## Requirements
 
-`active-lsp` on PATH (or configured above). No bundled server: the
-extension never downloads binaries, so the supply chain stays auditable.
+`active-lsp` and `active`, on `PATH` or configured above. No bundled
+server: the extension never downloads binaries, so the supply chain stays
+auditable.

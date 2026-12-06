@@ -36,6 +36,14 @@ function clientOptions() {
 	};
 }
 
+/// Actionable text for a binary the extension needs but cannot spawn.
+function missingBinary(command, setting, install) {
+	return (
+		`${command} was not found. Install it (${install}) or set ` +
+		`"${setting}" to the binary's full path, then reload the window.`
+	);
+}
+
 /// Run the Active CLI and resolve stdout (rejects with stderr).
 function run(args, cwd) {
 	return new Promise((resolve, reject) => {
@@ -45,6 +53,18 @@ function run(args, cwd) {
 			{ cwd, timeout: 30000, maxBuffer: 8 << 20 },
 			(err, stdout, stderr) => {
 				if (err) {
+					if (err.code === "ENOENT") {
+						reject(
+							new Error(
+								missingBinary(
+									cliPath(),
+									"active.cli.path",
+									"cargo install active-cli",
+								),
+							),
+						);
+						return;
+					}
 					reject(new Error(String(stderr || err.message).slice(0, 800)));
 					return;
 				}
@@ -258,7 +278,19 @@ function activate(context) {
 		serverOptions(context),
 		clientOptions(),
 	);
-	client.start();
+	const started = client.start();
+	if (started && typeof started.catch === "function") {
+		started.catch((error) => {
+			const detail = error && error.message ? ` (${error.message})` : "";
+			vscode.window.showErrorMessage(
+				missingBinary(
+					"active-lsp",
+					"active.languageServer.path",
+					"cargo install active-lsp",
+				) + detail,
+			);
+		});
+	}
 	registerTooling(context);
 	context.subscriptions.push(
 		vscode.workspace.onDidChangeConfiguration((event) => {

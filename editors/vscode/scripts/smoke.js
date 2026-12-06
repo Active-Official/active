@@ -9,6 +9,7 @@ const { execFileSync } = require("child_process");
 
 const registered = [];
 const commands = {};
+const config = {};
 let statusCreated = 0;
 let webviews = 0;
 
@@ -71,10 +72,14 @@ const vscodeStub = {
 			return undefined;
 		},
 		showInformationMessage() {},
+		showErrorMessage() {},
+		showWarningMessage() {},
 	},
 	workspace: {
 		getConfiguration() {
-			return { get: (_key, fallback) => fallback };
+			return {
+				get: (key, fallback) => (key in config ? config[key] : fallback),
+			};
 		},
 		getWorkspaceFolder() {
 			return undefined;
@@ -233,6 +238,17 @@ Module._load = originalLoad;
 	fakeExec.enabled = false;
 	fakeExec.deferred = false;
 	vscodeStub.window.activeTextEditor = { document: docB };
+
+	// SOLID-087: a missing CLI names the setting and the install command
+	// instead of failing with a bare ENOENT.
+	config["cli.path"] = path.join(os.tmpdir(), "active-definitely-missing");
+	await commands["active.refreshStatus"]();
+	assert.ok(
+		statusItem.tooltip.includes("active.cli.path") &&
+			statusItem.tooltip.includes("active-cli"),
+		`a missing CLI must name the setting and install: ${statusItem.tooltip}`,
+	);
+	delete config["cli.path"];
 
 	// Redaction at the editor boundary: the same CLI the extension calls
 	// must not print a raw secret for an inspect/graph request.

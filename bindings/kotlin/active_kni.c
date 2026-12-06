@@ -7,6 +7,7 @@
 #include <jni.h>
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -150,8 +151,36 @@ JNIEXPORT jstring JNICALL Java_active_KActiveKt_nativeEval(JNIEnv *env,
     return NULL;
   }
   char *json = active_value_to_json(v);
-  jstring out = new_java_string(env, json ? json : "");
+  if (json == NULL) {
+    /* SOLID-084: a null export is a failure (panic or null handle), not
+       an empty value. Throw with the ABI's error code. */
+    char message[96];
+    snprintf(message, sizeof(message),
+             "active_value_to_json failed (active_last_error=%d)",
+             active_last_error());
+    jclass cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if (cls != NULL) {
+      (*env)->ThrowNew(env, cls, message);
+    }
+    active_value_free(v);
+    return NULL;
+  }
+  jstring out = new_java_string(env, json);
   active_string_free(json);
   active_value_free(v);
   return out;
+}
+
+/* Test hook for the null-export error path (SOLID-084). */
+JNIEXPORT void JNICALL
+Java_active_KActiveKt_nativeJsonFailureForTest(JNIEnv *env, jclass ignored) {
+  (void)ignored;
+  char message[96];
+  snprintf(message, sizeof(message),
+           "active_value_to_json failed (active_last_error=%d)",
+           active_last_error());
+  jclass cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+  if (cls != NULL) {
+    (*env)->ThrowNew(env, cls, message);
+  }
 }

@@ -36,4 +36,17 @@ if (is.null(json) || is.na(json)) fail("eval returned null")
 if (!grepl("***SECRET***", json, fixed = TRUE) || grepl("hunter2", json, fixed = TRUE))
   fail(paste0("redaction broken: ", json))
 cat("secret redacted ok\n")
+
+# SOLID-084: a null active_value_to_json is a failure, not "".
+failure <- tryCatch(
+  {
+    .Call("r_test_json_failure")
+    NULL
+  },
+  error = function(e) conditionMessage(e)
+)
+if (is.null(failure) || !grepl("active_value_to_json failed", failure, fixed = TRUE))
+  fail(paste0("json failure must raise, got: ", failure))
+cat("json failure raises ok\n")
+
 cat("SMOKE-OK\n")

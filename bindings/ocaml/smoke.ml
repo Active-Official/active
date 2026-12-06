@@ -15,6 +15,7 @@ external diag_code : nativeint -> int -> string = "ml_code"
 external set_free : nativeint -> unit = "ml_set_free"
 external value_free : nativeint -> unit = "ml_val_free"
 external eval_json : nativeint -> string = "ml_eval_json"
+external json_failure : unit -> unit = "ml_json_failure_for_test"
 
 let check_ok cond msg =
   if not cond then (prerr_endline ("SMOKE-FAIL: " ^ msg); exit 1)
@@ -67,4 +68,13 @@ let () =
         (contains json "***SECRET***" && not (contains json "hunter2"))
         ("redaction broken: " ^ json));
   print_endline "secret redacted ok";
+  (* SOLID-084: a null active_value_to_json raises, never returns "". *)
+  (try
+     json_failure ();
+     check_ok false "a JSON-export failure must raise"
+   with Failure message ->
+     check_ok
+       (contains message "active_value_to_json failed")
+       ("unexpected message: " ^ message));
+  print_endline "json failure raises ok";
   print_endline "SMOKE-OK"

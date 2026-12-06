@@ -12,6 +12,7 @@ private external fun nativeParse(src: ByteArray): Long
 private external fun nativeFreeModule(h: Long)
 private external fun nativeCheck(h: Long): Array<String>?
 private external fun nativeEval(h: Long): String?
+private external fun nativeJsonFailureForTest()
 
 private class KModule(src: String) : java.io.Closeable {
     val handle: Long =
@@ -64,6 +65,19 @@ fun main() {
         check(json.contains("\uD83D\uDE00"), "supplementary character corrupted: $json")
     }
     println("utf-8 round-trip ok")
+
+    // SOLID-084: a null active_value_to_json is a failure, not an empty
+    // value; the shim throws with the ABI error code.
+    try {
+        nativeJsonFailureForTest()
+        check(false, "a JSON-export failure must throw")
+    } catch (e: IllegalStateException) {
+        check(
+            e.message?.contains("active_value_to_json failed") == true,
+            "unexpected message: ${e.message}"
+        )
+    }
+    println("json failure raises ok")
 
     KModule("token = secret(\"hunter2\")\n").use { m: KModule ->
         val json = nativeEval(m.handle)

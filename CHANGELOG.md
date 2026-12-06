@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: surface JSON-export failures in Kotlin, R, and OCaml (SOLID-084/085)
+
+A null `active_value_to_json` is a failure, not an empty value. Kotlin
+now throws `IllegalStateException` with the ABI error code, R raises an R
+error (the existing `R_UnwindProtect` cleanup still frees the value and
+module on the longjmp), and OCaml raises `Failure`. Each has a test hook
+that exercises the error path, and the smokes assert it.
+
+OCaml's owned JSON string is registered in a custom block whose finalizer
+frees it if `caml_copy_string` raises, so an unwind no longer leaks it.
+Elixir already failed a null export (`refused`) and already checks
+`enif_alloc_resource`; R already used `R_alloc` and `R_UnwindProtect`.
+The fixed Kotlin, R, and OCaml smokes pass in the Linux toolchain image.
+
 ### Fix: require the expected verdict in the WASM conformance runner (SOLID-083)
 
 The runner compared code sets but accepted a successful envelope for a

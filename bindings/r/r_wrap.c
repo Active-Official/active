@@ -85,9 +85,15 @@ static SEXP r_eval_fill(void *data) {
      return and on longjmp, so a later OOM in allocVector/mkChar leaks
      nothing. */
   char *json = active_value_to_json(c->val);
-  size_t len = strlen(json ? json : "");
+  if (!json) {
+    /* SOLID-084: a null export is a failure, not an empty value. The
+       longjmp runs r_eval_cleanup, so the value and module still free. */
+    Rf_error("active_value_to_json failed (active_last_error=%d)",
+             active_last_error());
+  }
+  size_t len = strlen(json);
   char *buf = (char *)R_alloc(len + 1, sizeof(char));
-  memcpy(buf, json ? json : "", len + 1);
+  memcpy(buf, json, len + 1);
   active_string_free(json);
   SEXP out = PROTECT(allocVector(STRSXP, 1));
   SET_STRING_ELT(out, 0, mkChar(buf));
@@ -118,4 +124,10 @@ SEXP r_eval_json(SEXP src_) {
   ctx.val = v;
   ctx.n = 0;
   return R_UnwindProtect(r_eval_fill, &ctx, r_eval_cleanup, &ctx, NULL);
+}
+
+/* Test hook for the null-export error path (SOLID-084). */
+SEXP r_test_json_failure(void) {
+  Rf_error("active_value_to_json failed (active_last_error=%d)",
+           active_last_error());
 }

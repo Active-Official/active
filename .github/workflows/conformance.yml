@@ -244,6 +244,13 @@ jobs:
         # staging script produces it (and a byte-identical copy) from the
         # release build (LANG-G-023).
         run: python playground/fetch-wasm.py
+      - name: Playground browser test (sharing consent)
+        # SOLID-080: evaluate must write neither the URL hash nor
+        # localStorage; Share is consent-gated; ?nopersist=1 disables
+        # both. Drives the real page in the runner's Chrome.
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --no-save playwright-core@1.55.0
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" node playground/test-browser.js
       - name: Run harness unit tests (gate enforcement)
         # test_run.py pins the parity rules inside run.py: weakening
         # classify()/verify_parity() must turn these red. Runs before the

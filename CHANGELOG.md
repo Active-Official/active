@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: make playground sharing explicit and add no-persistence mode (SOLID-080)
+
+Evaluation no longer writes the URL hash or localStorage. Sharing is the
+explicit Share action, gated by a consent notice and a checkbox; the
+button stays disabled until the notice is accepted. A No persistence
+toggle (also `?nopersist=1`) disables Share and the snippet-cache writes.
+A shared URL loads the source and is announced in the page.
+
+`playground/test-browser.js` drives the real page in headless Chrome:
+evaluation and secret evaluation write nothing, Share writes only after
+consent, no-persistence disables both, and a shared URL announces itself.
+Re-adding an automatic hash write fails the test; CI installs
+playwright-core and runs it.
+
 ### Fix: refuse oversized and null-allocated Python inputs before touching memory (SOLID-081)
 
 `_write` now checks the allocator's pointer and raises `ActiveError`

@@ -10,6 +10,7 @@
   #source { width: 100%; min-height: 14rem; font-family: monospace; }
   #value, #diags { white-space: pre-wrap; border: 1px solid #999; padding: 0.5rem; min-height: 4rem; }
   .err { color: #a00; } .ok { color: #070; }
+  .share-note { display: block; margin: 0.35rem 0; }
 </style>
 </head>
 <body>
@@ -19,11 +20,17 @@ Everything runs locally in WebAssembly; nothing leaves your browser.</p>
 <label for="examples">Example:</label>
 <select id="examples"></select>
 <button id="eval">Evaluate</button>
-<button id="share-hash">Share by hash</button>
+<button id="share-hash" disabled>Share by hash</button>
 <button id="clear-snippets">Clear cached snippets</button>
 <button id="download">Download .active</button>
 <label for="dropfile">Open file:</label>
 <input id="dropfile" type="file" accept=".active,.txt" />
+<label class="share-note"><input type="checkbox" id="share-consent" />
+  I understand sharing stores the source in the URL (browser history, Referer)
+  and in localStorage, and that it may contain secrets.</label>
+<label class="share-note"><input type="checkbox" id="nopersist" />
+  No persistence (disables sharing and snippet caching; also
+  <code>?nopersist=1</code>)</label>
 <div id="sharelink"></div>
 <h2>Source</h2>
 <textarea id="source" spellcheck="false"></textarea>

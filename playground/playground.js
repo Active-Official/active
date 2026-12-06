@@ -31,6 +31,16 @@
 	// thread. One request map keyed by id; a newer Evaluate supersedes an
 	// older render (the Worker still finishes the older call).
 	var evalButton = document.getElementById("eval");
+	var shareButton = document.getElementById("share-hash");
+	var consentBox = document.getElementById("share-consent");
+	var nopersistBox = document.getElementById("nopersist");
+	// SOLID-080: sharing is a user action. No evaluation may write the
+	// URL hash or localStorage; the Share button is enabled only after
+	// the explicit notice is accepted, and no-persistence mode disables
+	// both the link and the cache writes.
+	function persistenceAllowed() {
+		return !nopersistBox || !nopersistBox.checked;
+	}
 	var worker = null;
 	var pending = new Map();
 	var nextRequest = 1;
@@ -94,6 +104,25 @@
 		document.getElementById("dropfile").addEventListener("change", (e) => {
 			if (e.target.files.length > 0) dropFile(e.target.files[0]);
 		});
+		if (
+			nopersistBox &&
+			new URLSearchParams(location.search).get("nopersist") === "1"
+		) {
+			nopersistBox.checked = true;
+		}
+		var refreshShare = () => {
+			if (!shareButton) return;
+			shareButton.disabled =
+				!persistenceAllowed() || !(consentBox && consentBox.checked);
+		};
+		if (nopersistBox) {
+			nopersistBox.addEventListener("change", () => {
+				if (nopersistBox.checked && consentBox) consentBox.checked = false;
+				refreshShare();
+			});
+		}
+		if (consentBox) consentBox.addEventListener("change", refreshShare);
+		refreshShare();
 		window.addEventListener("active-engine-ready", () => {
 			// A fresh engine must not reuse results a previous one produced.
 			cachedApi = window.ActiveAPI;
@@ -170,6 +199,8 @@
 				return true;
 			}
 			source.value = text;
+			shareLink.textContent =
+				"Loaded from a shared URL. Review the source before evaluating.";
 			return true;
 		} catch (e) {
 			refuse("Share link refused: malformed encoding.");
@@ -232,18 +263,11 @@
 				at += chunk.length;
 			}
 			source.value = new TextDecoder("utf-8", { fatal: true }).decode(out);
+			shareLink.textContent =
+				"Loaded from a shared URL. Review the source before evaluating.";
 		} catch (e) {
 			refuse("Share link refused: malformed compressed data.");
 		}
-	}
-
-	function toB64url(bytes) {
-		let bin = "";
-		const CHUNK = 8192;
-		for (let i = 0; i < bytes.length; i += CHUNK) {
-			bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-		}
-		return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 	}
 
 	function fromB64url(s) {
@@ -264,41 +288,6 @@
 		} catch (e) {
 			return null;
 		}
-	}
-
-	async function shareSource(text) {
-		// Prefer compressed links; fall back to raw links where the
-		// platform lacks CompressionStream. Take whichever is shorter:
-		// compression overhead loses on tiny documents. Past ~8KB of
-		// hash, offer download plus file-drop instead of any link.
-		if (text.length > SOURCE_LIMIT) {
-			diagBox.textContent += "\n[Too large to link: use Download below.]";
-			return;
-		}
-		if (byteLength(text) > SOURCE_LIMIT) {
-			diagBox.textContent +=
-				"\n[Too large to link (over 8 KiB of UTF-8): use Download below.]";
-			return;
-		}
-		const raw = "#s=" + encodeURIComponent(text);
-		let best = raw;
-		if (typeof CompressionStream !== "undefined") {
-			try {
-				// Pipe the bytes through the compressor and read the
-				// result; a manual writer must not be closed before the
-				// readable is consumed (backpressure can stall it).
-				const stream = new Blob([text])
-					.stream()
-					.pipeThrough(new CompressionStream("deflate-raw"));
-				const buf = await new Response(stream).arrayBuffer();
-				const compressed = "#c=" + toB64url(new Uint8Array(buf));
-				if (compressed.length < best.length) best = compressed;
-			} catch (e) {
-				/* keep raw */
-			}
-		}
-		if (best.length < 8000) location.hash = best;
-		else diagBox.textContent += "\n[Too large to link: use Download below.]";
 	}
 
 	function downloadSource() {
@@ -446,11 +435,8 @@
 			// the second document's result, never the first's late reply.
 			if (seq === evalSeq) {
 				renderResult(res);
-				// Keep the legacy auto-share, but never replace a
-				// hash-addressed link with a legacy one.
-				if (res.ok && !location.hash.startsWith("#blake3:")) {
-					shareSource(text);
-				}
+				// SOLID-080: evaluation never writes location.hash or
+				// localStorage. Sharing is the explicit Share action.
 			}
 		} catch (e) {
 			if (seq === evalSeq) setStatus(e.message, "err");
@@ -494,8 +480,12 @@
 				);
 				return;
 			}
-			await snippets.cachePut(localStore(), parsed.hash, text, verified);
+			if (persistenceAllowed()) {
+				await snippets.cachePut(localStore(), parsed.hash, text, verified);
+			}
 			source.value = text;
+			shareLink.textContent =
+				"Loaded from a shared URL. Review the source before evaluating.";
 			evaluate();
 			return;
 		}
@@ -509,6 +499,8 @@
 			return;
 		}
 		source.value = cached;
+		shareLink.textContent =
+			"Loaded from a shared URL. Review the source before evaluating.";
 		evaluate();
 	}
 

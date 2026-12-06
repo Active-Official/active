@@ -64,7 +64,7 @@ fn v2_envelope() -> DocumentEnvelope {
                 total: 15,
                 limit: Some(100_000_000),
                 bill: DocumentGasBill::Known {
-                    nodes: 2,
+                    nodes: Value::Array(Vec::new()),
                     parse: 10,
                     resolve: 2,
                     dynamic: 0,

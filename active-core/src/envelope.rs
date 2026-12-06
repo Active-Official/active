@@ -2516,10 +2516,12 @@ impl FailureClass {
 }
 
 /// The gas bill. A failed budget run reports `"unknown"` (spec §1.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum DocumentGasBill {
     Known {
-        nodes: u64,
+        /// The bounded top-256 ranking (`viz::gas_json` bill rows), carried
+        /// as the redacted value the gas model produced.
+        nodes: Value,
         parse: u64,
         resolve: u64,
         dynamic: u64,
@@ -2530,8 +2532,47 @@ pub enum DocumentGasBill {
     Unknown,
 }
 
+impl PartialEq for DocumentGasBill {
+    /// The nodes ranking is a `Value`, which intentionally has no
+    /// `PartialEq`; compare its wire form (secrets redacted).
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DocumentGasBill::Unknown, DocumentGasBill::Unknown) => true,
+            (
+                DocumentGasBill::Known {
+                    nodes,
+                    parse,
+                    resolve,
+                    dynamic,
+                    other,
+                    total,
+                    truncated,
+                },
+                DocumentGasBill::Known {
+                    nodes: other_nodes,
+                    parse: other_parse,
+                    resolve: other_resolve,
+                    dynamic: other_dynamic,
+                    other: other_other,
+                    total: other_total,
+                    truncated: other_truncated,
+                },
+            ) => {
+                crate::convert::value_to_json(nodes) == crate::convert::value_to_json(other_nodes)
+                    && parse == other_parse
+                    && resolve == other_resolve
+                    && dynamic == other_dynamic
+                    && other == other_other
+                    && total == other_total
+                    && truncated == other_truncated
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The deterministic gas reading (L-P64, spec §1.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DocumentGas {
     pub parse: u64,
     pub resolve: u64,
@@ -3152,7 +3193,7 @@ fn gas_value(gas: &DocumentGas) -> Value {
             truncated,
         } => {
             let mut bill = indexmap::IndexMap::new();
-            bill.insert("nodes".into(), Value::Int(*nodes as i64));
+            bill.insert("nodes".into(), nodes.clone());
             bill.insert("parse".into(), Value::Int(*parse as i64));
             bill.insert("resolve".into(), Value::Int(*resolve as i64));
             bill.insert("dynamic".into(), Value::Int(*dynamic as i64));
@@ -3380,8 +3421,15 @@ fn gas_from_value(value: &Value) -> Result<DocumentGas, EvalError> {
                     ))
                 }
             };
+            let Some(nodes) = bill.get("nodes").cloned() else {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.receipt.gas.bill",
+                    "gas bill has no nodes ranking",
+                ));
+            };
             DocumentGasBill::Known {
-                nodes: number("nodes")?,
+                nodes: nodes.clone(),
                 parse: number("parse")?,
                 resolve: number("resolve")?,
                 dynamic: number("dynamic")?,

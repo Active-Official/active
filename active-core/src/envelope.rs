@@ -2452,6 +2452,1041 @@ fn summarise_majors(majors: &[u64]) -> String {
         .join(", ")
 }
 
+// ---------------------------------------------------------------------
+// The document envelope type (RELAY-7, spec/tool-result-envelope.md §1).
+//
+// This is the language-level result contract carried inside Active RPC
+// payloads (spec/rpc-interop.md §2). The transport-agnostic shape lives
+// here, next to the gate and the hash helpers that operate on it.
+//
+// It deliberately does NOT derive serde `Serialize`/`Deserialize`.
+// `Value` has no `Serialize` by design (the membrane doctest in
+// convert/membrane.rs); deriving serde on a struct that contains it would
+// reopen that generic door. The wire form is the canonical Infinity binary
+// the adapter builds from `to_value`; the JSON rendering is `to_json`,
+// which goes through the redacting profile-unaware exporter.
+// ---------------------------------------------------------------------
+
+/// Observed budget usage and headroom (a REPORT, never a ceiling).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentBudgetReport {
+    pub nodes: u64,
+    pub depth: u64,
+    pub keys: u64,
+    pub value_size: u64,
+    pub total_size: u64,
+    pub headroom: u64,
+}
+
+/// One receipt outcome (spec §1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptOutcome {
+    Clean,
+    Failed,
+}
+
+/// A failed receipt's failure class (spec §1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    Parse,
+    Budget,
+    Validation,
+    Other,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::Parse => "parse",
+            FailureClass::Budget => "budget",
+            FailureClass::Validation => "validation",
+            FailureClass::Other => "other",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "parse" => FailureClass::Parse,
+            "budget" => FailureClass::Budget,
+            "validation" => FailureClass::Validation,
+            "other" => FailureClass::Other,
+            _ => return None,
+        })
+    }
+}
+
+/// The gas bill. A failed budget run reports `"unknown"` (spec §1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentGasBill {
+    Known {
+        nodes: u64,
+        parse: u64,
+        resolve: u64,
+        dynamic: u64,
+        other: u64,
+        total: u64,
+        truncated: bool,
+    },
+    Unknown,
+}
+
+/// The deterministic gas reading (L-P64, spec §1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentGas {
+    pub parse: u64,
+    pub resolve: u64,
+    pub materialise: u64,
+    pub total: u64,
+    /// `None` when the ceiling is disabled.
+    pub limit: Option<u64>,
+    pub bill: DocumentGasBill,
+    pub overrun: bool,
+    pub limit_field: Option<String>,
+    pub materialise_static: bool,
+}
+
+/// The v2 receipt (spec §1.1). Complex sub-records the adapter does not
+/// construct are carried as typed values; the shape they must have is
+/// checked by the receiver gate (E042) and by `to_value`'s callers.
+#[derive(Debug, Clone)]
+pub struct DocumentReceipt {
+    pub outcome: ReceiptOutcome,
+    pub failure_class: Option<FailureClass>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub result: Option<String>,
+    pub schema_version: Option<String>,
+    pub profile: Option<String>,
+    pub mode: Option<Mode>,
+    pub budget: Option<crate::eval::Budget>,
+    pub gas: Option<DocumentGas>,
+    pub effects: Option<Value>,
+    pub include_resolutions: Option<Value>,
+    pub applied: Option<Value>,
+    pub document_clean: Option<bool>,
+    pub attenuation: Option<Value>,
+    pub closed_tables: Option<Value>,
+}
+
+/// Sender identity (spec §1.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentSender {
+    pub id: String,
+    pub key: Option<String>,
+    pub signature: Option<String>,
+}
+
+/// The document envelope (spec/tool-result-envelope.md §1). Majors 1 and 2
+/// are implemented; the receiver gate refuses any other major.
+#[derive(Debug, Clone)]
+pub struct DocumentEnvelope {
+    /// `major.minor.patch`.
+    pub version: String,
+    /// Budget profile (`strict`/`data`/`agent`/`trusted`). The legacy
+    /// `capability` alias is accepted by `from_value`; both must agree.
+    pub profile: String,
+    /// Content authorities. `None` is the v1/local bridge.
+    pub capabilities: Option<Vec<String>>,
+    /// The taint claim, verified by the receiver (E035).
+    pub tainted: bool,
+    /// The tool-call payload (source string for a request, evaluated
+    /// value for a result).
+    pub payload: Value,
+    /// Observed usage/headroom (a report).
+    pub budget: Option<DocumentBudgetReport>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub repair: Option<Value>,
+    pub receipt: Option<DocumentReceipt>,
+    pub sender: Option<DocumentSender>,
+    /// The bound content hash (v1 payload-only, v2 bound tuple).
+    pub result: Option<String>,
+}
+
+impl PartialEq for DocumentEnvelope {
+    /// Compares the envelope's wire form. Secret material is redacted by
+    /// `value_to_json`, so two different secrets compare equal here; the
+    /// taint claim remains a separate field.
+    fn eq(&self, other: &Self) -> bool {
+        crate::convert::value_to_json(&self.to_value())
+            == crate::convert::value_to_json(&other.to_value())
+    }
+}
+
+impl Eq for DocumentEnvelope {}
+
+impl DocumentEnvelope {
+    /// Sender-side validation (adapter §3.5 step 1). The first failure is
+    /// returned; the adapter maps it to `InvalidArgument`.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        let major = parse_major(&self.version).ok_or_else(|| {
+            validation_error(
+                "E033",
+                "envelope.version",
+                "envelope version is not major.minor.patch with numeric parts",
+            )
+        })?;
+        if !SUPPORTED_ENVELOPE_MAJORS.contains(&major) {
+            return Err(validation_error(
+                "E033",
+                "envelope.version",
+                "envelope major is not supported by this receiver",
+            ));
+        }
+        if major >= 2 && self.capabilities.is_none() {
+            return Err(validation_error(
+                "E042",
+                "envelope.capabilities",
+                "a v2 envelope must declare its capabilities",
+            ));
+        }
+        if let Some(sender) = &self.sender {
+            if sender.id.is_empty() || sender.id.chars().any(|c| c.is_control()) {
+                return Err(validation_error(
+                    "E043",
+                    "envelope.sender.id",
+                    "sender id must be non-empty and control-free",
+                ));
+            }
+            if sender.key.is_some() != sender.signature.is_some() {
+                return Err(validation_error(
+                    "E043",
+                    "envelope.sender",
+                    "sender key and signature are given together",
+                ));
+            }
+        }
+        if let Some(receipt) = &self.receipt {
+            if receipt.outcome == ReceiptOutcome::Failed && receipt.failure_class.is_none() {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.receipt.failure_class",
+                    "a failed receipt requires a failure_class",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The envelope as a `Value` table, in the spec's field order. Writes
+    /// the v2 `profile` spelling; the legacy `capability` alias is read
+    /// only.
+    pub fn to_value(&self) -> Value {
+        let mut table = indexmap::IndexMap::new();
+        table.insert("version".to_string(), Value::String(self.version.clone()));
+        table.insert("profile".to_string(), Value::String(self.profile.clone()));
+        if let Some(capabilities) = &self.capabilities {
+            table.insert(
+                "capabilities".to_string(),
+                Value::Array(
+                    capabilities
+                        .iter()
+                        .map(|name| Value::String(name.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        table.insert("tainted".to_string(), Value::Bool(self.tainted));
+        table.insert("payload".to_string(), self.payload.clone());
+        if let Some(budget) = &self.budget {
+            let mut report = indexmap::IndexMap::new();
+            report.insert("nodes".into(), Value::Int(budget.nodes as i64));
+            report.insert("depth".into(), Value::Int(budget.depth as i64));
+            report.insert("keys".into(), Value::Int(budget.keys as i64));
+            report.insert("value_size".into(), Value::Int(budget.value_size as i64));
+            report.insert("total_size".into(), Value::Int(budget.total_size as i64));
+            report.insert("headroom".into(), Value::Int(budget.headroom as i64));
+            table.insert("budget".to_string(), Value::Table(report));
+        }
+        table.insert(
+            "diagnostics".to_string(),
+            Value::Array(self.diagnostics.iter().map(diagnostic_value).collect()),
+        );
+        if let Some(repair) = &self.repair {
+            table.insert("repair".to_string(), repair.clone());
+        }
+        if let Some(receipt) = &self.receipt {
+            table.insert("receipt".to_string(), receipt_value(receipt));
+        }
+        if let Some(sender) = &self.sender {
+            let mut block = indexmap::IndexMap::new();
+            block.insert("id".into(), Value::String(sender.id.clone()));
+            if let Some(key) = &sender.key {
+                block.insert("key".into(), Value::String(key.clone()));
+            }
+            if let Some(signature) = &sender.signature {
+                block.insert("signature".into(), Value::String(signature.clone()));
+            }
+            table.insert("sender".to_string(), Value::Table(block));
+        }
+        if let Some(result) = &self.result {
+            table.insert("result".to_string(), Value::String(result.clone()));
+        }
+        Value::Table(table)
+    }
+
+    /// Parse an envelope table. Accepts the legacy `capability` alias for
+    /// `profile` on read; both present must agree (E033). Shape defects are
+    /// E033/E042/E043 as the spec assigns them.
+    pub fn from_value(value: &Value) -> Result<Self, EvalError> {
+        let Value::Table(table) = value else {
+            return Err(validation_error(
+                "E033",
+                "envelope",
+                "envelope must be a table",
+            ));
+        };
+        // Exact shape, fail closed (RELAY-7 review): the envelope has a
+        // closed field set. An unknown member is a shape defect, never
+        // silently ignored — an extra key must not ride along unvalidated.
+        for key in table.keys() {
+            if !matches!(
+                key.as_str(),
+                "version"
+                    | "profile"
+                    | "capability"
+                    | "capabilities"
+                    | "tainted"
+                    | "payload"
+                    | "budget"
+                    | "diagnostics"
+                    | "repair"
+                    | "receipt"
+                    | "sender"
+                    | "result"
+            ) {
+                return Err(validation_error(
+                    "E042",
+                    "envelope",
+                    "envelope carries an unknown member",
+                ));
+            }
+        }
+        let version = required_string(table, "version", "envelope.version", "E033")?;
+        let profile = match (table.get("profile"), table.get("capability")) {
+            (Some(Value::String(profile)), Some(Value::String(capability)))
+                if profile != capability =>
+            {
+                return Err(validation_error(
+                    "E033",
+                    "envelope",
+                    "envelope profile and legacy capability disagree",
+                ));
+            }
+            (Some(Value::String(profile)), _) => profile.clone(),
+            (None, Some(Value::String(capability))) => capability.clone(),
+            (None, None) => {
+                return Err(validation_error(
+                    "E033",
+                    "envelope.profile",
+                    "envelope has no profile",
+                ))
+            }
+            _ => {
+                return Err(validation_error(
+                    "E033",
+                    "envelope.profile",
+                    "envelope profile must be a string",
+                ))
+            }
+        };
+        let capabilities = match table.get("capabilities") {
+            None => None,
+            Some(Value::Array(items)) => {
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::String(name) = item else {
+                        return Err(validation_error(
+                            "E042",
+                            "envelope.capabilities",
+                            "capabilities must be an array of authority names",
+                        ));
+                    };
+                    names.push(name.clone());
+                }
+                Some(names)
+            }
+            Some(_) => {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.capabilities",
+                    "capabilities must be an array of authority names",
+                ))
+            }
+        };
+        let tainted = match table.get("tainted") {
+            Some(Value::Bool(claim)) => *claim,
+            _ => {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.tainted",
+                    "envelope.tainted must be a boolean",
+                ))
+            }
+        };
+        let Some(payload) = table.get("payload") else {
+            return Err(validation_error(
+                "E042",
+                "envelope.payload",
+                "envelope has no payload member",
+            ));
+        };
+        let budget = table
+            .get("budget")
+            .map(budget_report_from_value)
+            .transpose()?;
+        let diagnostics = match table.get("diagnostics") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(diagnostic_from_value)
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.diagnostics",
+                    "diagnostics must be an array",
+                ))
+            }
+        };
+        let repair = table.get("repair").cloned();
+        let receipt = table.get("receipt").map(receipt_from_value).transpose()?;
+        let sender = table.get("sender").map(sender_from_value).transpose()?;
+        let result = match table.get("result") {
+            None => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.result",
+                    "envelope.result must be a string",
+                ))
+            }
+        };
+        Ok(Self {
+            version,
+            profile,
+            capabilities,
+            tainted,
+            payload: payload.clone(),
+            budget,
+            diagnostics,
+            repair,
+            receipt,
+            sender,
+            result,
+        })
+    }
+
+    /// JSON rendering for a host that cannot speak Active (spec §3).
+    /// Secrets render as the marker, blobs with their identity shape, and
+    /// diagnostics as stable codes. The rendering is never the authority;
+    /// `result` is always computed over the canonical form.
+    pub fn to_json(&self) -> String {
+        crate::convert::value_to_pretty_json(&self.to_value())
+    }
+}
+
+fn required_string(
+    table: &indexmap::IndexMap<String, Value>,
+    key: &'static str,
+    path: &'static str,
+    code: &'static str,
+) -> Result<String, EvalError> {
+    match table.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        _ => Err(validation_error(
+            code,
+            path,
+            "a required string member is missing",
+        )),
+    }
+}
+
+fn budget_report_from_value(value: &Value) -> Result<DocumentBudgetReport, EvalError> {
+    let Value::Table(table) = value else {
+        return Err(validation_error(
+            "E042",
+            "envelope.budget",
+            "budget must be a table",
+        ));
+    };
+    let number = |key: &'static str, path: &'static str| -> Result<u64, EvalError> {
+        match table.get(key) {
+            Some(Value::Int(n)) if *n >= 0 => Ok(*n as u64),
+            _ => Err(validation_error(
+                "E042",
+                path,
+                "budget member must be a non-negative integer",
+            )),
+        }
+    };
+    Ok(DocumentBudgetReport {
+        nodes: number("nodes", "envelope.budget.nodes")?,
+        depth: number("depth", "envelope.budget.depth")?,
+        keys: number("keys", "envelope.budget.keys")?,
+        value_size: number("value_size", "envelope.budget.value_size")?,
+        total_size: number("total_size", "envelope.budget.total_size")?,
+        headroom: number("headroom", "envelope.budget.headroom")?,
+    })
+}
+
+fn diagnostic_value(diagnostic: &Diagnostic) -> Value {
+    let mut table = indexmap::IndexMap::new();
+    table.insert("code".into(), Value::String(diagnostic.code.clone()));
+    table.insert(
+        "severity".into(),
+        Value::String(
+            match diagnostic.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                Severity::Info => "info",
+                Severity::Hint => "hint",
+            }
+            .to_string(),
+        ),
+    );
+    if let Some(path) = &diagnostic.path {
+        table.insert("path".into(), Value::String(path.clone()));
+    }
+    if let Some(span) = &diagnostic.span {
+        let mut s = indexmap::IndexMap::new();
+        s.insert("line".into(), Value::Int(span.line as i64));
+        s.insert("column".into(), Value::Int(span.column as i64));
+        s.insert("end_line".into(), Value::Int(span.end_line as i64));
+        s.insert("end_column".into(), Value::Int(span.end_column as i64));
+        table.insert("span".into(), Value::Table(s));
+    }
+    Value::Table(table)
+}
+
+fn diagnostic_from_value(value: &Value) -> Result<Diagnostic, EvalError> {
+    let Value::Table(table) = value else {
+        return Err(validation_error(
+            "E042",
+            "envelope.diagnostics",
+            "a diagnostic must be a table",
+        ));
+    };
+    let code = required_string(table, "code", "envelope.diagnostics.code", "E042")?;
+    let severity = match table.get("severity") {
+        Some(Value::String(text)) => match text.as_str() {
+            "error" => Severity::Error,
+            "warning" => Severity::Warning,
+            "info" => Severity::Info,
+            "hint" => Severity::Hint,
+            _ => {
+                return Err(validation_error(
+                    "E042",
+                    "envelope.diagnostics.severity",
+                    "unknown diagnostic severity",
+                ))
+            }
+        },
+        _ => {
+            return Err(validation_error(
+                "E042",
+                "envelope.diagnostics.severity",
+                "diagnostic severity must be a string",
+            ))
+        }
+    };
+    let path = match table.get("path") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.diagnostics.path",
+                "diagnostic path must be a string",
+            ))
+        }
+        None => None,
+    };
+    let span = match table.get("span") {
+        None => None,
+        Some(Value::Table(span)) => {
+            let number = |key: &'static str| -> Result<u32, EvalError> {
+                match span.get(key) {
+                    Some(Value::Int(n)) if *n >= 0 && *n <= u32::MAX as i64 => Ok(*n as u32),
+                    _ => Err(validation_error(
+                        "E042",
+                        "envelope.diagnostics.span",
+                        "span members must be non-negative integers",
+                    )),
+                }
+            };
+            Some(crate::diag::Span {
+                line: number("line")?,
+                column: number("column")?,
+                end_line: number("end_line")?,
+                end_column: number("end_column")?,
+            })
+        }
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.diagnostics.span",
+                "diagnostic span must be a table",
+            ))
+        }
+    };
+    Ok(Diagnostic {
+        severity,
+        code,
+        message: String::new(),
+        path,
+        span,
+        repair: None,
+        confidence: 1.0,
+        file: None,
+    })
+}
+
+fn receipt_value(receipt: &DocumentReceipt) -> Value {
+    let mut table = indexmap::IndexMap::new();
+    table.insert(
+        "outcome".into(),
+        Value::String(
+            match receipt.outcome {
+                ReceiptOutcome::Clean => "clean",
+                ReceiptOutcome::Failed => "failed",
+            }
+            .to_string(),
+        ),
+    );
+    if let Some(class) = receipt.failure_class {
+        table.insert("failure_class".into(), Value::String(class.as_str().into()));
+    }
+    table.insert(
+        "diagnostics".into(),
+        Value::Array(receipt.diagnostics.iter().map(diagnostic_value).collect()),
+    );
+    if let Some(result) = &receipt.result {
+        table.insert("result".into(), Value::String(result.clone()));
+    }
+    if let Some(version) = &receipt.schema_version {
+        table.insert("schema_version".into(), Value::String(version.clone()));
+    }
+    if let Some(profile) = &receipt.profile {
+        table.insert("profile".into(), Value::String(profile.clone()));
+    }
+    if let Some(mode) = receipt.mode {
+        table.insert(
+            "mode".into(),
+            Value::String(
+                match mode {
+                    Mode::Config => "config",
+                    Mode::Data => "data",
+                }
+                .to_string(),
+            ),
+        );
+    }
+    if let Some(budget) = &receipt.budget {
+        let budget = budget.resolve();
+        let mut limits = indexmap::IndexMap::new();
+        limits.insert("nodes".into(), Value::Int(budget.max_nodes as i64));
+        limits.insert("depth".into(), Value::Int(budget.max_depth as i64));
+        limits.insert("array_len".into(), Value::Int(budget.max_array_len as i64));
+        limits.insert("keys".into(), Value::Int(budget.max_keys as i64));
+        limits.insert("wall_ms".into(), Value::Int(budget.max_wall_ms as i64));
+        limits.insert(
+            "value_size".into(),
+            Value::Int(budget.max_value_size as i64),
+        );
+        limits.insert(
+            "total_size".into(),
+            Value::Int(budget.max_total_value_size as i64),
+        );
+        table.insert("budget".into(), Value::Table(limits));
+    }
+    if let Some(gas) = &receipt.gas {
+        table.insert("gas".into(), gas_value(gas));
+    }
+    if let Some(effects) = &receipt.effects {
+        table.insert("effects".into(), effects.clone());
+    }
+    if let Some(resolutions) = &receipt.include_resolutions {
+        table.insert("include_resolutions".into(), resolutions.clone());
+    }
+    if let Some(applied) = &receipt.applied {
+        table.insert("applied".into(), applied.clone());
+    }
+    if let Some(clean) = receipt.document_clean {
+        table.insert("document_clean".into(), Value::Bool(clean));
+    }
+    if let Some(attenuation) = &receipt.attenuation {
+        table.insert("attenuation".into(), attenuation.clone());
+    }
+    if let Some(closed) = &receipt.closed_tables {
+        table.insert("closed_tables".into(), closed.clone());
+    }
+    Value::Table(table)
+}
+
+fn gas_value(gas: &DocumentGas) -> Value {
+    let mut table = indexmap::IndexMap::new();
+    table.insert("unit".into(), Value::String("dp-unit".into()));
+    let mut price = indexmap::IndexMap::new();
+    price.insert("parse".into(), Value::String("per_byte".into()));
+    price.insert("resolve".into(), Value::String("per_edge".into()));
+    price.insert("materialise".into(), Value::String("per_value".into()));
+    table.insert("table".into(), Value::Table(price));
+    table.insert("parse".into(), Value::Int(gas.parse as i64));
+    table.insert("resolve".into(), Value::Int(gas.resolve as i64));
+    table.insert("materialise".into(), Value::Int(gas.materialise as i64));
+    table.insert("total".into(), Value::Int(gas.total as i64));
+    table.insert(
+        "limit".into(),
+        gas.limit.map_or(Value::Null, |n| Value::Int(n as i64)),
+    );
+    match &gas.bill {
+        DocumentGasBill::Unknown => {
+            table.insert("bill".into(), Value::String("unknown".into()));
+        }
+        DocumentGasBill::Known {
+            nodes,
+            parse,
+            resolve,
+            dynamic,
+            other,
+            total,
+            truncated,
+        } => {
+            let mut bill = indexmap::IndexMap::new();
+            bill.insert("nodes".into(), Value::Int(*nodes as i64));
+            bill.insert("parse".into(), Value::Int(*parse as i64));
+            bill.insert("resolve".into(), Value::Int(*resolve as i64));
+            bill.insert("dynamic".into(), Value::Int(*dynamic as i64));
+            bill.insert("other".into(), Value::Int(*other as i64));
+            bill.insert("total".into(), Value::Int(*total as i64));
+            bill.insert("truncated".into(), Value::Bool(*truncated));
+            table.insert("bill".into(), Value::Table(bill));
+        }
+    }
+    if gas.overrun {
+        table.insert("overrun".into(), Value::Bool(true));
+    }
+    if let Some(field) = &gas.limit_field {
+        table.insert("limit_field".into(), Value::String(field.clone()));
+    }
+    if gas.materialise_static {
+        table.insert("materialise_static".into(), Value::Bool(true));
+    }
+    Value::Table(table)
+}
+
+fn receipt_from_value(value: &Value) -> Result<DocumentReceipt, EvalError> {
+    let Value::Table(table) = value else {
+        return Err(validation_error(
+            "E042",
+            "envelope.receipt",
+            "receipt must be a table",
+        ));
+    };
+    let outcome = match table.get("outcome") {
+        Some(Value::String(text)) if text == "clean" => ReceiptOutcome::Clean,
+        Some(Value::String(text)) if text == "failed" => ReceiptOutcome::Failed,
+        _ => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.outcome",
+                "receipt outcome must be \"clean\" or \"failed\"",
+            ))
+        }
+    };
+    let failure_class = match table.get("failure_class") {
+        None => None,
+        Some(Value::String(text)) => Some(FailureClass::parse(text).ok_or_else(|| {
+            validation_error(
+                "E042",
+                "envelope.receipt.failure_class",
+                "receipt failure_class must be one of \"parse\", \"budget\", \"validation\", \"other\"",
+            )
+        })?),
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.failure_class",
+                "receipt failure_class must be a string",
+            ))
+        }
+    };
+    let diagnostics = match table.get("diagnostics") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(diagnostic_from_value)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.diagnostics",
+                "receipt diagnostics must be an array",
+            ))
+        }
+    };
+    let string = |key: &'static str| -> Result<Option<String>, EvalError> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(validation_error(
+                "E042",
+                "envelope.receipt",
+                "receipt member must be a string",
+            )),
+        }
+    };
+    let result = string("result")?;
+    if let Some(result) = &result {
+        if !result.starts_with("sha256:") || result.len() != 7 + 64 {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.result",
+                "receipt result must be `sha256:<64 hex>`",
+            ));
+        }
+    }
+    let schema_version = string("schema_version")?;
+    let profile = string("profile")?;
+    let mode = match string("mode")?.as_deref() {
+        None => None,
+        Some("config") => Some(Mode::Config),
+        Some("data") => Some(Mode::Data),
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.mode",
+                "receipt mode must be \"config\" or \"data\"",
+            ))
+        }
+    };
+    let budget = match table.get("budget") {
+        None => None,
+        Some(value) => Some(budget_limits_from_value(value)?),
+    };
+    let gas = table.get("gas").map(gas_from_value).transpose()?;
+    let effects = table.get("effects").cloned();
+    let include_resolutions = table.get("include_resolutions").cloned();
+    let applied = table.get("applied").cloned();
+    let document_clean = match table.get("document_clean") {
+        None => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.document_clean",
+                "receipt document_clean must be a boolean",
+            ))
+        }
+    };
+    let attenuation = table.get("attenuation").cloned();
+    let closed_tables = table.get("closed_tables").cloned();
+    Ok(DocumentReceipt {
+        outcome,
+        failure_class,
+        diagnostics,
+        result,
+        schema_version,
+        profile,
+        mode,
+        budget,
+        gas,
+        effects,
+        include_resolutions,
+        applied,
+        document_clean,
+        attenuation,
+        closed_tables,
+    })
+}
+
+fn budget_limits_from_value(value: &Value) -> Result<crate::eval::Budget, EvalError> {
+    let Value::Table(table) = value else {
+        return Err(validation_error(
+            "E042",
+            "envelope.receipt.budget",
+            "receipt budget must be a table",
+        ));
+    };
+    let number = |key: &'static str, path: &'static str| -> Result<u64, EvalError> {
+        match table.get(key) {
+            Some(Value::Int(n)) if *n > 0 => Ok(*n as u64),
+            _ => Err(validation_error(
+                "E042",
+                path,
+                "resolved budget member must be a positive integer",
+            )),
+        }
+    };
+    Ok(crate::eval::Budget {
+        max_nodes: number("nodes", "envelope.receipt.budget.nodes")?,
+        max_depth: number("depth", "envelope.receipt.budget.depth")?,
+        max_array_len: number("array_len", "envelope.receipt.budget.array_len")?,
+        max_keys: number("keys", "envelope.receipt.budget.keys")?,
+        max_wall_ms: number("wall_ms", "envelope.receipt.budget.wall_ms")?,
+        max_value_size: number("value_size", "envelope.receipt.budget.value_size")?,
+        max_total_value_size: number("total_size", "envelope.receipt.budget.total_size")?,
+    })
+}
+
+fn gas_from_value(value: &Value) -> Result<DocumentGas, EvalError> {
+    let Value::Table(table) = value else {
+        return Err(validation_error(
+            "E042",
+            "envelope.receipt.gas",
+            "gas must be a table",
+        ));
+    };
+    let number = |key: &'static str, path: &'static str| -> Result<u64, EvalError> {
+        match table.get(key) {
+            Some(Value::Int(n)) if *n >= 0 => Ok(*n as u64),
+            _ => Err(validation_error(
+                "E042",
+                path,
+                "gas member must be a non-negative integer",
+            )),
+        }
+    };
+    let limit = match table.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.gas.limit",
+                "gas limit must be a non-negative integer or null",
+            ))
+        }
+    };
+    let bill = match table.get("bill") {
+        Some(Value::String(text)) if text == "unknown" => DocumentGasBill::Unknown,
+        Some(Value::Table(bill)) => {
+            let number = |key: &'static str| -> Result<u64, EvalError> {
+                match bill.get(key) {
+                    Some(Value::Int(n)) if *n >= 0 => Ok(*n as u64),
+                    _ => Err(validation_error(
+                        "E042",
+                        "envelope.receipt.gas.bill",
+                        "gas bill member must be a non-negative integer",
+                    )),
+                }
+            };
+            let truncated = match bill.get("truncated") {
+                Some(Value::Bool(flag)) => *flag,
+                _ => {
+                    return Err(validation_error(
+                        "E042",
+                        "envelope.receipt.gas.bill",
+                        "gas bill truncated must be a boolean",
+                    ))
+                }
+            };
+            DocumentGasBill::Known {
+                nodes: number("nodes")?,
+                parse: number("parse")?,
+                resolve: number("resolve")?,
+                dynamic: number("dynamic")?,
+                other: number("other")?,
+                total: number("total")?,
+                truncated,
+            }
+        }
+        _ => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.gas.bill",
+                "gas bill must be a table or \"unknown\"",
+            ))
+        }
+    };
+    let overrun = match table.get("overrun") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.gas.overrun",
+                "gas overrun must be a boolean",
+            ))
+        }
+    };
+    let limit_field = match table.get("limit_field") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.gas.limit_field",
+                "gas limit_field must be a string",
+            ))
+        }
+    };
+    let materialise_static = match table.get("materialise_static") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(validation_error(
+                "E042",
+                "envelope.receipt.gas.materialise_static",
+                "gas materialise_static must be a boolean",
+            ))
+        }
+    };
+    Ok(DocumentGas {
+        parse: number("parse", "envelope.receipt.gas.parse")?,
+        resolve: number("resolve", "envelope.receipt.gas.resolve")?,
+        materialise: number("materialise", "envelope.receipt.gas.materialise")?,
+        total: number("total", "envelope.receipt.gas.total")?,
+        limit,
+        bill,
+        overrun,
+        limit_field,
+        materialise_static,
+    })
+}
+
+fn sender_from_value(value: &Value) -> Result<DocumentSender, EvalError> {
+    let Value::Table(table) = value else {
+        return Err(validation_error(
+            "E043",
+            "envelope.sender",
+            "sender must be a table",
+        ));
+    };
+    let id = match table.get("id") {
+        Some(Value::String(text)) if !text.is_empty() && !text.chars().any(|c| c.is_control()) => {
+            text.clone()
+        }
+        _ => {
+            return Err(validation_error(
+                "E043",
+                "envelope.sender.id",
+                "sender id must be non-empty and control-free",
+            ))
+        }
+    };
+    let field = |key: &'static str| -> Result<Option<String>, EvalError> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(validation_error(
+                "E043",
+                "envelope.sender",
+                "sender member must be a string",
+            )),
+        }
+    };
+    let key = field("key")?;
+    let signature = field("signature")?;
+    if key.is_some() != signature.is_some() {
+        return Err(validation_error(
+            "E043",
+            "envelope.sender",
+            "sender key and signature are given together",
+        ));
+    }
+    Ok(DocumentSender { id, key, signature })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

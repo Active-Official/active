@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Feature: the document envelope type (RELAY-7)
+
+`active_core::envelope::DocumentEnvelope` (with `DocumentReceipt`,
+`DocumentGas`, `DocumentSender`, and the budget report) mirrors
+`spec/tool-result-envelope.md` §1: it accepts the legacy `capability` alias
+on read with agreement (E033), rejects unknown top-level members (E042),
+validates v2 capabilities (E042), checks the sender shape (E043), and
+round-trips through its `Value` form. It carries no serde derives by
+design: `Value` has no `Serialize` (the membrane), and the wire form is
+the canonical Infinity binary the RPC adapter builds. Tests cover v1/v2
+round-trips, the alias, shape/authority defects, a failed receipt with an
+unknown bill, redacted JSON, and the closed-shape rule; each negative
+control fails.
+
 ### Docs: annotate cross-object requires in generated TypeScript (SOLID-094)
 
 A `requires` target outside the table's own object cannot be enforced by

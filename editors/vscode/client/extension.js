@@ -71,21 +71,40 @@ function json(text) {
 
 /// Refresh the status bar: mode + budget headroom + taint presence.
 /// Runs on activation, save, and editor switch; debounced.
+///
+/// A refresh spans three CLI calls. The document can be edited, or the
+/// editor can switch, while they run; a stale result must never paint
+/// the bar. The generation token plus the (uri, version) check after the
+/// await does that: a newer refresh owns the bar, and an older one that
+/// completes late is discarded.
+let refreshGeneration = 0;
+
 async function refreshStatus() {
 	if (!status) return;
+	const generation = ++refreshGeneration;
 	const document = activeFile();
 	if (!document) {
 		status.hide();
 		return;
 	}
+	const uri = document.uri.toString();
+	const version = document.version;
 	const file = document.uri.fsPath;
 	const cwd = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
+	const isCurrent = () => {
+		if (generation !== refreshGeneration) return false;
+		const current = activeFile();
+		return (
+			!!current && current.uri.toString() === uri && current.version === version
+		);
+	};
 	try {
 		const [modeText, budgetText, taintText] = await Promise.all([
 			run(["mode", "--from", file, "--format", "json"], cwd),
 			run(["viz", "budget", "--from", file], cwd),
 			run(["viz", "taint", "--from", file], cwd),
 		]);
+		if (!isCurrent()) return;
 		const mode = json(modeText);
 		const budget = json(budgetText);
 		const taint = json(taintText);
@@ -101,6 +120,7 @@ async function refreshStatus() {
 		}\nnodes: ${nodes}/${limit}\nsecret sources: ${secrets}`;
 		status.show();
 	} catch (e) {
+		if (!isCurrent()) return;
 		status.text = "$(warning) Active CLI unavailable";
 		status.tooltip = String(e.message);
 		status.show();

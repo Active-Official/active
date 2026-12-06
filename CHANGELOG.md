@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: discard a stale VS Code status refresh (SOLID-130)
+
+`refreshStatus` awaited three CLI calls and then painted the bar with no
+staleness check, so an edit or an editor switch during the calls could
+show another document's (or an older version's) state. A generation
+token plus a post-await `(uri, version)` check now discards any result
+that a newer refresh or a changed document has superseded, on the
+success and error paths. The editor smoke drives two deterministic
+interleavings (switch during refresh, edit during refresh) and fails
+without the guard; the earlier result repaints a stale `11/100` then.
+
 ### Fix: free every smoke allocation on the successful paths (SOLID-129)
 
 The Rust native smoke called `active_value_to_json` twice and freed only

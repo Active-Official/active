@@ -8,8 +8,37 @@ const Module = require("module");
 const { execFileSync } = require("child_process");
 
 const registered = [];
+const commands = {};
 let statusCreated = 0;
 let webviews = 0;
+
+const realChildProcess = require("child_process");
+
+// Controllable CLI for the staleness tests. While disabled it delegates to
+// the real execFile, so activation still drives the shipped CLI path.
+const fakeExec = {
+	enabled: false,
+	deferred: false,
+	held: [],
+	version: 1,
+	execFile(cmd, args, opts, cb) {
+		if (!fakeExec.enabled) {
+			return realChildProcess.execFile(cmd, args, opts, cb);
+		}
+		const from = args[args.indexOf("--from") + 1] || "";
+		const kind = args[0] === "viz" ? args[1] : "mode";
+		const nodes = (from.includes("doc-b") ? 20 : 10) + fakeExec.version;
+		const payload =
+			kind === "mode"
+				? { mode: "config", capabilities: [] }
+				: kind === "budget"
+					? { usage: { nodes }, limits: { nodes: 100 } }
+					: { sources: [] };
+		const deliver = () => cb(null, JSON.stringify(payload), "");
+		if (fakeExec.deferred) fakeExec.held.push(deliver);
+		else setImmediate(deliver);
+	},
+};
 
 const statusItem = {
 	text: "",
@@ -58,8 +87,9 @@ const vscodeStub = {
 		},
 	},
 	commands: {
-		registerCommand(name) {
+		registerCommand(name, callback) {
 			registered.push(name);
+			commands[name] = callback;
 			return { dispose() {} };
 		},
 	},
@@ -76,6 +106,9 @@ class LanguageClientStub {
 const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
 	if (request === "vscode") return vscodeStub;
+	if (request === "child_process") {
+		return { ...realChildProcess, execFile: fakeExec.execFile };
+	}
 	if (request === "vscode-languageclient/node") {
 		return { LanguageClient: LanguageClientStub, TransportKind: { stdio: 1 } };
 	}
@@ -99,7 +132,14 @@ Module._load = originalLoad;
 	vscodeStub.window.activeTextEditor = {
 		document: {
 			languageId: "active",
-			uri: { scheme: "file", fsPath: fixture },
+			version: 1,
+			uri: {
+				scheme: "file",
+				fsPath: fixture,
+				toString() {
+					return `file://${fixture}`;
+				},
+			},
 		},
 	};
 
@@ -131,6 +171,68 @@ Module._load = originalLoad;
 			statusItem.text.includes("Active data"),
 		`status refresh must drive the real CLI path, got: ${statusItem.text}`,
 	);
+
+	// Staleness: the document can change while the three CLI calls run.
+	// A refresh that completes after a newer one (or after a switch) must
+	// not paint the bar.
+	fakeExec.enabled = true;
+	fakeExec.deferred = true;
+	fakeExec.version = 1;
+	const makeDoc = (name) => ({
+		languageId: "active",
+		version: 1,
+		uri: {
+			scheme: "file",
+			fsPath: path.join(os.tmpdir(), name),
+			toString() {
+				return `file:///${name}`;
+			},
+		},
+	});
+	const docA = makeDoc("active-doc-a.active");
+	const docB = makeDoc("active-doc-b.active");
+
+	vscodeStub.window.activeTextEditor = { document: docA };
+	const switchOld = commands["active.refreshStatus"]();
+	vscodeStub.window.activeTextEditor = { document: docB };
+	const switchNew = commands["active.refreshStatus"]();
+	assert.strictEqual(fakeExec.held.length, 6, "three CLI calls per refresh");
+	for (const deliver of fakeExec.held.splice(3, 3)) deliver();
+	await new Promise((resolve) => setImmediate(resolve));
+	for (const deliver of fakeExec.held.splice(0, 3)) deliver();
+	await Promise.all([switchOld, switchNew]);
+	assert.ok(
+		statusItem.tooltip.includes("21/100"),
+		`the switched-to document must own the bar: ${statusItem.tooltip}`,
+	);
+	assert.ok(
+		!statusItem.tooltip.includes("11/100"),
+		`the stale document's result must be discarded: ${statusItem.tooltip}`,
+	);
+
+	// Same document, edited during the refresh: the newer version wins.
+	vscodeStub.window.activeTextEditor = { document: docA };
+	docA.version = 2;
+	fakeExec.version = 2;
+	const editOld = commands["active.refreshStatus"]();
+	docA.version = 3;
+	fakeExec.version = 3;
+	const editNew = commands["active.refreshStatus"]();
+	for (const deliver of fakeExec.held.splice(3, 3)) deliver();
+	await new Promise((resolve) => setImmediate(resolve));
+	for (const deliver of fakeExec.held.splice(0, 3)) deliver();
+	await Promise.all([editOld, editNew]);
+	assert.ok(
+		statusItem.tooltip.includes("13/100"),
+		`the edited document's newer version must own the bar: ${statusItem.tooltip}`,
+	);
+	assert.ok(
+		!statusItem.tooltip.includes("12/100"),
+		`the pre-edit result must be discarded: ${statusItem.tooltip}`,
+	);
+	fakeExec.enabled = false;
+	fakeExec.deferred = false;
+	vscodeStub.window.activeTextEditor = { document: docB };
 
 	// Redaction at the editor boundary: the same CLI the extension calls
 	// must not print a raw secret for an inspect/graph request.

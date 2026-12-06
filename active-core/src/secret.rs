@@ -3419,4 +3419,25 @@ mod spanning_cache_tests {
             assert_eq!(values[1], "a.b");
         }
     }
+
+    #[test]
+    fn a_large_plain_profile_keeps_the_spanning_index_empty() {
+        let mut redactor = SecretRedactor::new();
+        for index in 0..2_000 {
+            redactor.insert(format!("plain-value-{index}"));
+        }
+        // No value contains `.`, `/`, or `#`: identity redaction must not
+        // walk or clone a 2,000-entry candidate list on every call.
+        assert_eq!(
+            redactor
+                .spanning_index()
+                .as_deref()
+                .map(|values| values.len()),
+            Some(0)
+        );
+        assert_eq!(
+            redact_identity_with(&redactor, "root.other-field"),
+            "root.other-field"
+        );
+    }
 }

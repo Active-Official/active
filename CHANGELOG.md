@@ -38,6 +38,10 @@ encoding and decoding carry a 256-level depth bound, and an over-wide
 length refuses the form instead of writing an undecodable one. Tests pin
 determinism, secret removal, the documented secret-default equality,
 hostile-form refusal, depth and length bounds, and schema-less documents.
+Root-schema cross-field `check` rules are retained as redacted
+`(name, source)` pairs (form version 2), so a check add/remove/reword
+still yields C045 after a restart; the encoder and decoder share the
+entry ceiling, and the decoder refuses a form past the size ceiling.
 Compatibility gains `C048` (a schema block
 appeared; informational) and `C049` (a schema block was removed;
 breaking) for the schema-less transitions `compare` cannot express.

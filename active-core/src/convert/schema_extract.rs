@@ -16,8 +16,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    BinOp, InterpPart, Module, Node, NodeId, PatchOp, SchemaField, SchemaMeta, SemanticTag, UnOp,
-    Value,
+    BinOp, CheckRule, InterpPart, Module, Node, NodeId, PatchOp, SchemaField, SchemaMeta,
+    SemanticTag, UnOp, Value,
 };
 use crate::secret::{SecretProfile, MARKER};
 use crate::types::{ActiveType, Constraint, Unit};
@@ -34,8 +34,9 @@ const MAX_SCHEMA_FORM_DEPTH: usize = 256;
 
 /// The header every schema form starts with.
 const FORM_MAGIC: &[u8] = b"active-live-schema\0";
-/// The format version. A bump is a format change.
-const FORM_VERSION: u32 = 1;
+/// The format version. A bump is a format change. Version 2 adds the
+/// root-schema `check` rules; version 1 forms decode with no checks.
+const FORM_VERSION: u32 = 2;
 /// A hostile count cannot force an allocation past this many entries.
 const MAX_FORM_ENTRIES: usize = 1_000_000;
 
@@ -109,7 +110,10 @@ pub fn extract_schema_form(
     let mut writer = Writer::new();
     writer.raw(FORM_MAGIC);
     writer.u32(FORM_VERSION);
-    writer.u32(u32::try_from(order.len()).map_err(|_| "schema form is too large")?);
+    {
+        let count = writer.checked_count(order.len());
+        writer.u32(count);
+    }
     for id in &order {
         encode_node(&mut writer, module, *id, &indices, profile)?;
     }
@@ -122,10 +126,29 @@ pub fn extract_schema_form(
     }
     let mut named: Vec<(&String, &NodeId)> = module.schemas.iter().collect();
     named.sort_by(|a, b| a.0.cmp(b.0));
-    writer.u32(u32::try_from(named.len()).map_err(|_| "schema form is too large")?);
+    {
+        let count = writer.checked_count(named.len());
+        writer.u32(count);
+    }
     for (name, id) in named {
         writer.text(name);
         writer.u32(*indices.get(id).ok_or("named schema is unreachable")?);
+    }
+    // Cross-field check rules are not node-closure content, but C045 compares
+    // them. Retain the effective root's redacted (name, source) pairs so a
+    // check add/remove/reword can never disappear from compatibility.
+    let checks: &[CheckRule] = module
+        .schema
+        .and_then(|root| module.schema_checks.get(&root))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    {
+        let count = writer.checked_count(checks.len());
+        writer.u32(count);
+    }
+    for rule in checks {
+        writer.text(&sweep(profile, &rule.name));
+        writer.text(&sweep(profile, &rule.source));
     }
     Ok(Some(writer.finish()?))
 }
@@ -148,11 +171,15 @@ pub fn schema_form_hash(bytes: &[u8]) -> String {
 /// no bindings, no source text, no spans. Every reference is bounds-checked
 /// and trailing bytes are refused.
 pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
+    if bytes.len() > MAX_SCHEMA_FORM_BYTES {
+        return Err("schema form exceeds its size ceiling");
+    }
     let mut reader = Reader::new(bytes);
     if reader.bytes(FORM_MAGIC.len())? != FORM_MAGIC {
         return Err("schema form header is invalid");
     }
-    if reader.u32()? != FORM_VERSION {
+    let version = reader.u32()?;
+    if version == 0 || version > FORM_VERSION {
         return Err("schema form version is unsupported");
     }
     let count = reader.u32()? as usize;
@@ -176,6 +203,25 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
         let id = NodeId(reader.index(count)?);
         schemas.insert(name, id);
     }
+    let mut checks = Vec::new();
+    if version >= 2 {
+        let check_count = reader.count()?;
+        for _ in 0..check_count {
+            let name = reader.text()?;
+            let source = reader.text()?;
+            checks.push(CheckRule {
+                name,
+                source,
+                expr: NodeId(0),
+                span: crate::diag::Span {
+                    line: 0,
+                    column: 0,
+                    end_line: 0,
+                    end_column: 0,
+                },
+            });
+        }
+    }
     if !reader.is_empty() {
         return Err("schema form has trailing bytes");
     }
@@ -183,6 +229,10 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
     module.arena = arena;
     module.schema = root;
     module.schemas = schemas;
+    if !checks.is_empty() {
+        let root = root.ok_or("schema form has checks but no root")?;
+        module.schema_checks.insert(root, checks);
+    }
     Ok(module)
 }
 
@@ -368,7 +418,10 @@ fn encode_node(
         }
         Node::Interpolate { parts } => {
             writer.u8(T_INTERPOLATE);
-            writer.u32(u32::try_from(parts.len()).map_err(|_| "interpolation is too large")?);
+            {
+                let count = writer.checked_count(parts.len());
+                writer.u32(count);
+            }
             for part in parts {
                 match part {
                     InterpPart::Literal(text) => {
@@ -398,7 +451,10 @@ fn encode_node(
         }
         Node::Array { elements } => {
             writer.u8(T_ARRAY);
-            writer.u32(u32::try_from(elements.len()).map_err(|_| "array is too large")?);
+            {
+                let count = writer.checked_count(elements.len());
+                writer.u32(count);
+            }
             for element in elements {
                 writer.u32(index_of(*element, indices)?);
             }
@@ -415,7 +471,10 @@ fn encode_node(
         }
         Node::Table { fields } => {
             writer.u8(T_TABLE);
-            writer.u32(u32::try_from(fields.len()).map_err(|_| "table is too large")?);
+            {
+                let count = writer.checked_count(fields.len());
+                writer.u32(count);
+            }
             for (name, value) in fields {
                 writer.text(&sweep(profile, name));
                 writer.u32(index_of(*value, indices)?);
@@ -458,7 +517,10 @@ fn encode_node(
             }
             writer.optional_text(field.removed_in.as_deref().map(|text| sweep(profile, text)));
             writer.optional_text(field.deprecated.as_deref().map(|text| sweep(profile, text)));
-            writer.u32(u32::try_from(field.one_of.len()).map_err(|_| "disjunction is too large")?);
+            {
+                let count = writer.checked_count(field.one_of.len());
+                writer.u32(count);
+            }
             for branch in &field.one_of {
                 writer.u32(index_of(*branch, indices)?);
             }
@@ -469,7 +531,10 @@ fn encode_node(
             meta,
         } => {
             writer.u8(T_SCHEMA_TABLE);
-            writer.u32(u32::try_from(fields.len()).map_err(|_| "schema table is too large")?);
+            {
+                let count = writer.checked_count(fields.len());
+                writer.u32(count);
+            }
             for (name, child) in fields {
                 writer.text(&sweep(profile, name));
                 writer.u32(index_of(*child, indices)?);
@@ -650,14 +715,20 @@ fn encode_value(
         }
         Value::Array(items) => {
             writer.u8(V_ARRAY);
-            writer.u32(u32::try_from(items.len()).map_err(|_| "array literal is too large")?);
+            {
+                let count = writer.checked_count(items.len());
+                writer.u32(count);
+            }
             for item in items {
                 encode_value(writer, item, profile, depth + 1)?;
             }
         }
         Value::Table(entries) => {
             writer.u8(V_TABLE);
-            writer.u32(u32::try_from(entries.len()).map_err(|_| "table literal is too large")?);
+            {
+                let count = writer.checked_count(entries.len());
+                writer.u32(count);
+            }
             for (name, item) in entries {
                 writer.text(&sweep(profile, name));
                 encode_value(writer, item, profile, depth + 1)?;
@@ -1013,6 +1084,15 @@ impl Writer {
         }
     }
 
+    /// A counted element list must fit both the u32 field and the decoder's
+    /// entry ceiling; otherwise the form would decode as corrupt.
+    fn checked_count(&mut self, count: usize) -> u32 {
+        if count > MAX_FORM_ENTRIES {
+            self.invalid = true;
+        }
+        self.checked_len(count)
+    }
+
     fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
@@ -1274,6 +1354,45 @@ mod tests {
     }
 
     #[test]
+    fn check_rules_survive_the_form_and_drive_c045() {
+        let with_check = "schema {\n  port = Int\n  check {\n    ok = port > 0\n  }\n}\nport = 1\n";
+        let (original, bytes) = form(with_check);
+        let rebuilt = module_from_schema_form(&bytes).expect("rebuild");
+        let same = crate::convert::compat::compare(&original, &rebuilt).expect("compare");
+        assert!(same.is_empty(), "{same:?}");
+
+        let without_check = "schema {\n  port = Int\n}\nport = 1\n";
+        let changed = parser::parse(without_check, "changed").expect("parse");
+        let findings =
+            crate::convert::compat::compare(&rebuilt, &changed).expect("compare removed");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.code == "C045" && finding.is_breaking()),
+            "{findings:?}"
+        );
+
+        let reworded = "schema {\n  port = Int\n  check {\n    ok = port > 1\n  }\n}\nport = 1\n";
+        let changed = parser::parse(reworded, "changed").expect("parse");
+        let findings =
+            crate::convert::compat::compare(&rebuilt, &changed).expect("compare reworded");
+        assert!(
+            findings.iter().any(|finding| finding.code == "C045"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn a_check_source_never_retains_secret_material() {
+        let source = "schema {\n  port = Int\n  check {\n    ok = secret(\"canary\") == \"canary\"\n  }\n}\nport = 1\n";
+        let (_, bytes) = form(source);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("canary"), "{text}");
+        let rebuilt = module_from_schema_form(&bytes).expect("rebuild");
+        assert!(!format!("{rebuilt:?}").contains("canary"));
+    }
+
+    #[test]
     fn embedded_short_secrets_are_swept_from_schema_text() {
         let source = "let s = secret(\"ab\")\nschema = { v = String(pattern = \"prefix-ab-suffix\") }\nv = \"x\"\n";
         let (_, bytes) = form(source);
@@ -1306,6 +1425,17 @@ mod tests {
         bytes.push(1);
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert!(module_from_schema_form(&bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod form_bound_tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_form_is_refused_before_parsing() {
+        let bytes = vec![0u8; MAX_SCHEMA_FORM_BYTES + 1];
         assert!(module_from_schema_form(&bytes).is_err());
     }
 }

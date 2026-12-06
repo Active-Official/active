@@ -29,17 +29,17 @@ class Diagnostic:
         self,
         code: str,
         message: str,
-        line: int | None = ...,
-        column: int | None = ...,
-        end_line: int | None = ...,
-        end_column: int | None = ...,
-        severity: str | None = ...,
+        line: int | None = None,
+        column: int | None = None,
+        end_line: int | None = None,
+        end_column: int | None = None,
+        severity: str | None = None,
     ) -> None: ...
     def span(self) -> tuple[int, int, int, int] | None: ...
 
 
 class Module:
-    def __init__(self, wasm_path: Path | str | None = ...) -> None: ...
+    def __init__(self, wasm_path: Path | str | None = None) -> None: ...
     def __enter__(self) -> Module: ...
     def __exit__(self, *exc: object) -> None: ...
     def close(self) -> None: ...

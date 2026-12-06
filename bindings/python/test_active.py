@@ -6,6 +6,8 @@ Run from the repo root: ``python bindings/python/test_active.py``.
 Prints unittest's ``OK`` on success (the harness tally).
 """
 
+import ast
+import inspect
 import json
 import os
 import sys
@@ -15,6 +17,160 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from active import ActiveError, Module
+
+
+def _norm(text: str) -> str:
+    return "".join(text.split())
+
+
+def _ann(node: ast.expr | None) -> str | None:
+    return None if node is None else _norm(ast.unparse(node))
+
+
+def _default(node: ast.expr | None) -> str | None:
+    return None if node is None else _norm(ast.unparse(node))
+
+
+def _stub_params(fn: ast.FunctionDef) -> list[tuple]:
+    args = fn.args
+    pos = list(getattr(args, "posonlyargs", [])) + list(args.args)
+    defaults: list[ast.expr | None] = [None] * (len(pos) - len(args.defaults)) + list(
+        args.defaults
+    )
+    if pos and pos[0].arg in ("self", "cls"):
+        pos = pos[1:]
+        defaults = defaults[1:]
+    out: list[tuple] = []
+    for arg, default in zip(pos, defaults):
+        out.append((arg.arg, "pos", _ann(arg.annotation), _default(default)))
+    if args.vararg is not None:
+        out.append((args.vararg.arg, "vararg", _ann(args.vararg.annotation), None))
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+        out.append((arg.arg, "kwonly", _ann(arg.annotation), _default(default)))
+    if args.kwarg is not None:
+        out.append((args.kwarg.arg, "kwarg", _ann(args.kwarg.annotation), None))
+    return out
+
+
+_KIND = {
+    inspect.Parameter.POSITIONAL_ONLY: "pos",
+    inspect.Parameter.POSITIONAL_OR_KEYWORD: "pos",
+    inspect.Parameter.VAR_POSITIONAL: "vararg",
+    inspect.Parameter.KEYWORD_ONLY: "kwonly",
+    inspect.Parameter.VAR_KEYWORD: "kwarg",
+}
+
+
+def _runtime_params(fn: object) -> list[tuple]:
+    out: list[tuple] = []
+    for param in inspect.signature(fn).parameters.values():
+        if param.name in ("self", "cls"):
+            continue
+        ann = param.annotation
+        if ann is inspect.Parameter.empty:
+            normalized_ann = None
+        elif isinstance(ann, str):
+            normalized_ann = _norm(ann)
+        else:
+            normalized_ann = _norm(str(ann))
+        if param.default is inspect.Parameter.empty:
+            normalized_default = None
+        else:
+            normalized_default = _norm(repr(param.default))
+        out.append((param.name, _KIND[param.kind], normalized_ann, normalized_default))
+    return out
+
+
+def _runtime_return(fn: object) -> str | None:
+    ann = inspect.signature(fn).return_annotation
+    if ann is inspect.Signature.empty:
+        return None
+    return _norm(ann if isinstance(ann, str) else str(ann))
+
+
+def _stub_mismatches(stub_text: str, runtime: object) -> list[str]:
+    """Every way the stub disagrees with the shipped runtime API.
+
+    Names, parameter names, parameter kinds, annotations, defaults, and
+    return annotations all count. An empty list means the stub mirrors
+    the runtime.
+    """
+    tree = ast.parse(stub_text)
+    stub_funcs: dict[str, ast.FunctionDef] = {}
+    stub_classes: dict[str, dict[str, ast.FunctionDef]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            stub_funcs[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            stub_classes[node.name] = {
+                sub.name: sub for sub in node.body if isinstance(sub, ast.FunctionDef)
+            }
+
+    runtime_funcs = {
+        name: obj
+        for name, obj in vars(runtime).items()
+        if inspect.isfunction(obj) and not name.startswith("_")
+    }
+    problems: list[str] = []
+    if set(stub_funcs) != set(runtime_funcs):
+        problems.append(
+            f"module-level drift: stub {sorted(stub_funcs)} != runtime {sorted(runtime_funcs)}"
+        )
+    for name in sorted(set(stub_funcs) & set(runtime_funcs)):
+        fn = runtime_funcs[name]
+        if _stub_params(stub_funcs[name]) != _runtime_params(fn):
+            problems.append(
+                f"{name}: stub params {_stub_params(stub_funcs[name])} != "
+                f"runtime {_runtime_params(fn)}"
+            )
+        if _ann(stub_funcs[name].returns) != _runtime_return(fn):
+            problems.append(
+                f"{name}: stub return {_ann(stub_funcs[name].returns)} != "
+                f"runtime {_runtime_return(fn)}"
+            )
+
+    for cls_name, methods in stub_classes.items():
+        runtime_cls = getattr(runtime, cls_name, None)
+        if runtime_cls is None:
+            problems.append(f"{cls_name}: declared in the stub, missing at runtime")
+            continue
+        if not methods:
+            # Marker classes (e.g. ActiveError) declare no surface of
+            # their own; inherited BaseException descriptors are not API.
+            continue
+        runtime_methods = {
+            name
+            for name, obj in inspect.getmembers(
+                runtime_cls,
+                predicate=lambda m: (
+                    inspect.isfunction(m) or inspect.ismethoddescriptor(m)
+                ),
+            )
+        }
+        plain = {name for name in runtime_methods if not name.startswith("_")}
+        extra = plain - set(methods)
+        if extra:
+            problems.append(
+                f"{cls_name}: runtime methods absent from the stub: {sorted(extra)}"
+            )
+        for name, node in methods.items():
+            target = getattr(runtime_cls, name, None)
+            if target is None:
+                problems.append(
+                    f"{cls_name}.{name}: declared in the stub, missing at runtime"
+                )
+                continue
+            if _stub_params(node) != _runtime_params(target):
+                problems.append(
+                    f"{cls_name}.{name}: stub params {_stub_params(node)} != "
+                    f"runtime {_runtime_params(target)}"
+                )
+            if _ann(node.returns) != _runtime_return(target):
+                problems.append(
+                    f"{cls_name}.{name}: stub return {_ann(node.returns)} != "
+                    f"runtime {_runtime_return(target)}"
+                )
+    return problems
 
 
 class BindingTest(unittest.TestCase):
@@ -126,58 +282,38 @@ class BindingTest(unittest.TestCase):
 
     def test_stub_matches_runtime(self) -> None:
         # The .pyi stub must mirror the shipped API exactly: same public
-        # functions, same classes, same method names AND signatures. A
-        # stale stub fails here. Catches renames (names), dropped members
-        # (sets), and arity drift (counts); annotations are pinned by
-        # runtime smoke across the suite.
-        import ast
-        import inspect
-
+        # functions, same classes, same method names, and the same
+        # parameter names, kinds, annotations, defaults, and return
+        # annotations. A stale stub, a dropped default, or a signature
+        # change fails here.
         import active as runtime
 
         stub_path = Path(__file__).resolve().parent / "active.pyi"
         self.assertTrue(stub_path.is_file(), "active.pyi missing")
-        tree = ast.parse(stub_path.read_text(encoding="utf-8"))
-        stub_funcs: dict[str, object] = {}
-        stub_classes: dict[str, list[str]] = {}
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef):
-                stub_funcs[node.name] = node.args
-            elif isinstance(node, ast.ClassDef):
-                stub_classes[node.name] = [
-                    sub.name for sub in node.body if isinstance(sub, ast.FunctionDef)
-                ]
-        runtime_funcs = {
-            name
-            for name, obj in vars(runtime).items()
-            if inspect.isfunction(obj) and not name.startswith("_")
-        }
-        self.assertEqual(
-            set(stub_funcs), runtime_funcs, "module-level stub/runtime drift"
+        problems = _stub_mismatches(stub_path.read_text(encoding="utf-8"), runtime)
+        self.assertEqual(problems, [], "\n".join(problems))
+        self.assertIn("default_wasm_path", stub_path.read_text(encoding="utf-8"))
+        self.assertIn("span", dir(runtime.Diagnostic))
+
+    def test_stub_drift_is_caught(self) -> None:
+        # Negative control for the gate: a single changed default in an
+        # otherwise exact stub must be reported. Without this, the gate's
+        # sensitivity itself would be unproven.
+        import active as runtime
+
+        stub_path = Path(__file__).resolve().parent / "active.pyi"
+        stub_text = stub_path.read_text(encoding="utf-8")
+        drifted = stub_text.replace(
+            "wasm_path: Path | str | None = None",
+            'wasm_path: Path | str | None = "drift"',
+            1,
         )
-        self.assertIn("default_wasm_path", stub_funcs)
-        for cls_name in ("Module", "Diagnostic"):
-            runtime_methods = {
-                name
-                for name, obj in inspect.getmembers(
-                    getattr(runtime, cls_name),
-                    predicate=lambda m: (
-                        inspect.isfunction(m) or inspect.ismethoddescriptor(m)
-                    ),
-                )
-            }
-            # __init__ and span are dunder-or-descriptor on both sides;
-            # compare the plain public methods exactly.
-            plain = lambda names: {
-                n for n in names if not n.startswith("_") and n != "span"
-            }
-            self.assertEqual(
-                plain(stub_classes[cls_name]),
-                plain(runtime_methods),
-                f"{cls_name} stub/runtime member drift",
-            )
-            self.assertIn("span", stub_classes["Diagnostic"])
-            self.assertIn("span", dir(runtime.Diagnostic))
+        self.assertNotEqual(drifted, stub_text, "the drift fixture did not apply")
+        problems = _stub_mismatches(drifted, runtime)
+        self.assertTrue(
+            any("wasm_path" in problem for problem in problems),
+            f"a changed default escaped the gate: {problems}",
+        )
 
     def test_wasm_resolution_prefers_env_then_bundled(self) -> None:
         import active as runtime

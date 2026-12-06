@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Test: make the binding stub and type gates check what they claim (SOLID-128)
+
+The JS type test bound only `evaluate`; it now binds
+`evaluateResilient`'s report (verdict, best-effort value, diagnostics)
+and includes a `@ts-expect-error` arity/shape sensitivity check. The
+Python stub test compared name sets only; it now compares parameter
+names, kinds, annotations, defaults, and return annotations for every
+module function and declared method, with the stub's `...` defaults
+made concrete (`= None`). A deliberate default drift test proves the
+gate catches a changed default. The typed-array sub-claim was checked:
+`active-shim.js` does accept an `ArrayBuffer` or view in its loader
+(typed in `active-shim.d.ts`), so the audit's inability to confirm it
+was mistaken; the public `active.d.ts` loader takes a path string, and
+no gate change was needed there.
+
 ### Test: call every export in the FFI gate (SOLID-127)
 
 `call_every_export.c` omitted `active_set_pure`,

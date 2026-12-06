@@ -21,6 +21,22 @@ async function drive(mod: Module, source: string): Promise<unknown> {
 		void [code, message, line, column, endLine, endColumn, severity];
 	}
 	const value: unknown = mod.evaluate(source);
+	const resilient: {
+		ok: boolean;
+		value: unknown | null;
+		diagnostics: Diagnostic[];
+	} = mod.evaluateResilient(source);
+	const verdict: boolean = resilient.ok;
+	const bestEffort: unknown | null = resilient.value;
+	for (const d of resilient.diagnostics) {
+		const code: string = d.code;
+		const severity: "error" | "warning" | "info" | "hint" | null = d.severity;
+		void [code, severity];
+	}
+	void [resilient, verdict, bestEffort];
+	// @ts-expect-error evaluateResilient returns its report object, not a string.
+	const wrongShape: string = mod.evaluateResilient(source);
+	void wrongShape;
 	mod.close();
 	return value;
 }

@@ -433,11 +433,16 @@ fn trigger_condition(module: &Module, id: NodeId) -> TriggerCondition {
                     {
                         "type": "object",
                         "required": ["$active.quantity"],
+                        "additionalProperties": false,
                         "properties": {
                             "$active.quantity": {
                                 "type": "object",
-                                "required": ["value"],
-                                "properties": { "value": { "const": 0 } },
+                                "required": ["unit", "value"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "unit": { "type": "string" },
+                                    "value": { "const": 0 },
+                                },
                             },
                         },
                     },
@@ -665,6 +670,19 @@ fn static_bound_depth(module: &Module, slot: Option<NodeId>, depth: usize) -> Op
                 StaticBound::Incomparable
             }
         }
+        // A negative bound is a unary node. Codegen must see the sign the
+        // runtime sees: `-5` is an incomparable Duration minimum (T003),
+        // and `-5s` is a T001 schema error; neither has a value contract.
+        Node::Unary { op, expr } => {
+            if !matches!(op, crate::ir::UnOp::Neg) {
+                return None;
+            }
+            match static_bound_depth(module, Some(*expr), depth + 1)? {
+                StaticBound::Int(n) => StaticBound::Int(n.checked_neg().unwrap_or(i64::MIN)),
+                StaticBound::Float(f) => StaticBound::Float(-f),
+                _ => StaticBound::Incomparable,
+            }
+        }
         Node::Literal(_) => StaticBound::Incomparable,
         _ => return None,
     })
@@ -704,8 +722,12 @@ fn comparable_bound(
         (BoundClass::Float, StaticBound::Float(f)) => Ok(Some(JsonValue::from(f))),
         (BoundClass::Bytes, StaticBound::Int(n)) => Ok(Some(JsonValue::from(n))),
         (BoundClass::Duration, StaticBound::DurationMs(ms)) => Ok(Some(JsonValue::from(ms))),
-        // A plain non-negative integer reads as milliseconds.
-        (BoundClass::Duration, StaticBound::Int(n)) => Ok(Some(JsonValue::from(n.max(0) as u64))),
+        // A plain non-negative integer reads as milliseconds. A negative
+        // one is not a duration the engine can compare (SOLID-093): fall
+        // through to the incomparable refusal instead of clamping it to 0.
+        (BoundClass::Duration, StaticBound::Int(n)) if n >= 0 => {
+            Ok(Some(JsonValue::from(n as u64)))
+        }
         (BoundClass::Length, StaticBound::Int(n)) => Ok(Some(JsonValue::from(n.max(0) as u64))),
         (BoundClass::Size, StaticBound::Int(n)) if n >= 0 => Ok(Some(JsonValue::from(n))),
         _ => Err(()),

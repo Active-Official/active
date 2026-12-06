@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: tighten the zero-quantity condition and refuse negative duration minima (SOLID-092/093)
+
+The `Any`/`OneOf` disabled-trigger branch now requires the quantity
+wrapper's `unit` and forbids extra keys at both levels, so only an exact
+zero quantity matches the disabled set. A negative plain-integer Duration
+minimum is no longer clamped to 0: the static-bound reader understands
+unary minus, so a negative integer or negative duration literal falls
+through to the incomparable refusal (the binding targets refuse; JSON
+Schema renders `not: {}`). Tests cover a zero quantity with and without a
+unit, extra keys, negative and non-negative bounds.
+
 ### Fix: closed-root generated contracts carry all metadata exemptions (SOLID-091)
 
 The validator exempts `active_mode`, `active_capabilities`, and

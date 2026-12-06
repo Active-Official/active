@@ -268,6 +268,65 @@ fn codegen_carries_new_schema_metadata() {
 }
 
 #[test]
+fn a_zero_quantity_condition_requires_the_wire_unit_and_no_extra_keys() {
+    // SOLID-092: the Any/OneOf disabled-trigger branch must match exactly
+    // a zero quantity wrapper. Without `unit` and with extra keys allowed,
+    // an enabled table could be classified as disabled.
+    let module = parse(
+        "schema = { anything = Any, cert = String(requires = \"anything\") }\nanything = 1\ncert = \"c\"\n",
+        "zero-quantity",
+    )
+    .expect("parse");
+    let schema = schema_to_json_schema(&module).expect("jsonschema");
+    let branch = &schema["allOf"][0]["if"]["properties"]["anything"]["not"]["anyOf"][1];
+    assert_eq!(branch["additionalProperties"], false, "{schema}");
+    let wrapper = &branch["properties"]["$active.quantity"];
+    assert_eq!(wrapper["additionalProperties"], false, "{schema}");
+    let required: Vec<&str> = wrapper["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(required.contains(&"unit"), "{schema}");
+    assert!(required.contains(&"value"), "{schema}");
+    assert_eq!(wrapper["properties"]["unit"]["type"], "string", "{schema}");
+    assert_eq!(wrapper["properties"]["value"]["const"], 0, "{schema}");
+}
+
+#[test]
+fn a_negative_duration_minimum_is_refused_not_clamped() {
+    // SOLID-093: the runtime cannot compare a negative plain-integer
+    // Duration minimum, so a binding target must refuse the schema
+    // instead of emitting a satisfiable min=0.
+    for bound in ["-5", "-1", "-5s"] {
+        let module = parse(
+            &format!("schema = {{ d = Duration(min = {bound}) }}\nd = 0ms\n"),
+            "negative-duration",
+        )
+        .expect("parse");
+        let error = schema_to_typescript(&module, "Config")
+            .expect_err("a negative plain-integer duration min is refused");
+        assert!(error.contains("incomparable min bound"), "{bound}: {error}");
+        let schema = schema_to_json_schema(&module).expect("jsonschema");
+        assert_eq!(
+            schema["properties"]["d"]["not"],
+            serde_json::json!({}),
+            "{bound}: {schema}"
+        );
+    }
+    for bound in ["0", "5"] {
+        let module = parse(
+            &format!("schema = {{ d = Duration(min = {bound}) }}\nd = 5ms\n"),
+            "duration-bound",
+        )
+        .expect("parse");
+        let ts = schema_to_typescript(&module, "Config").expect("accepted");
+        assert!(ts.contains(&format!(".min({bound})")), "{bound}: {ts}");
+    }
+}
+
+#[test]
 fn python_target_escapes_and_dedupes() {
     let module = parse(
         "schema = { class = String(description = \"a\\nb\") }\n",

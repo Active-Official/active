@@ -1072,7 +1072,28 @@ impl SchemaConverter {
             let has_default = subschema
                 .as_object()
                 .is_some_and(|o| o.contains_key("default"));
-            if !is_required && !has_default {
+            // Only scalar defaults have an Active schema-argument slot;
+            // Table/Array (and enum/Any) type nodes carry none.
+            let emitted_default = subschema
+                .as_object()
+                .and_then(|o| self.default_arg(o))
+                .is_some();
+            if has_default && !emitted_default {
+                let kind = subschema
+                    .as_object()
+                    .and_then(|o| o.get("default"))
+                    .map(kind_word)
+                    .unwrap_or("value");
+                let tail = if is_required {
+                    ""
+                } else {
+                    "; the optional property tightens to required"
+                };
+                self.note(format!(
+                    "property '{child}' default ({kind}) cannot be represented in Active; \
+                     the default was dropped{tail}"
+                ));
+            } else if !is_required && !has_default {
                 self.note(format!(
                     "optional property '{child}' without default tightens to required (Active has no optional-without-default)"
                 ));

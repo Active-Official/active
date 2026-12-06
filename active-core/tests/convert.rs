@@ -552,6 +552,40 @@ fn jsonschema_type_arrays_become_unions() {
 }
 
 #[test]
+fn jsonschema_composite_defaults_warn_they_were_dropped() {
+    // SOLID-090: Table and Array type nodes have no default argument in
+    // Active, so a composite default cannot be carried. It must be
+    // reported, not silently dropped while the optional-property warning
+    // is suppressed because a default "existed".
+    let src = r#"{"type":"object","properties":{
+        "o":{"type":"object","properties":{"x":{"type":"string"}},"default":{"x":"y"}},
+        "a":{"type":"array","items":{"type":"string"},"default":["x"]},
+        "s":{"type":"string","default":"ok"}
+    }}"#;
+    let (out, diags) = jsonschema_to_active(src).expect("imports");
+    assert!(out.contains("s = String(default = \"ok\")"), "{out}");
+    for child in ["o", "a"] {
+        assert!(
+            diags.iter().any(|d| d.code == "W012"
+                && d.message.contains(&format!("'{child}'"))
+                && d.message.contains("default was dropped")),
+            "missing dropped-default note for {child}: {diags:?}\n{out}"
+        );
+        assert!(
+            out.contains(&format!("{child} = ")),
+            "missing {child}: {out}"
+        );
+    }
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.message.contains("'s'") && d.message.contains("dropped")),
+        "a scalar default is emitted, not dropped: {diags:?}"
+    );
+    parse(&out, "defaults").expect("generated source parses");
+}
+
+#[test]
 fn jsonschema_single_member_type_array_is_the_member() {
     let src = r#"{"type":"object","properties":{"v":{"type":["string"]}}}"#;
     let (out, _) = jsonschema_to_active(src).expect("single member imports");

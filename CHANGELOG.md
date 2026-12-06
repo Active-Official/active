@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: report JSON Schema composite defaults that Active cannot carry (SOLID-090)
+
+JSON Schema object/array defaults were silently dropped while the
+optional-property note was suppressed merely because a default existed.
+Active's `Table` and `Array` schema nodes carry no default argument, so
+the default cannot be represented; the importer now emits a W012 note
+naming the property and saying the default was dropped (and that an
+optional property tightens to required). Scalar defaults are still
+emitted with no note. The test covers object, array, and scalar
+defaults; treating a composite default as emitted fails it.
+
 ### Fix: generated Duration contracts use the wire wrapper (SOLID-089)
 
 The TypeScript/zod generators (shared by Pulumi and CDK) emitted a

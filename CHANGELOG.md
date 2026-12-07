@@ -42,7 +42,8 @@ Root-schema cross-field `check` rules are retained as redacted
 `(name, source)` pairs (form version 2), so a check add/remove/reword
 still yields C045 after a restart; the encoder and decoder share the
 entry ceiling, the schema-closure walk and value codecs carry the same
-depth bound, and the decoder refuses a form past the size ceiling.
+depth bound, the decoder's arena count is bounded by the remaining bytes
+before allocation, and the decoder refuses a form past the size ceiling.
 Compatibility gains `C048` (a schema block
 appeared; informational) and `C049` (a schema block was removed;
 breaking) for the schema-less transitions `compare` cannot express.

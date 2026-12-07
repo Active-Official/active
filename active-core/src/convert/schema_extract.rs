@@ -182,8 +182,8 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
     if version == 0 || version > FORM_VERSION {
         return Err("schema form version is unsupported");
     }
-    let count = reader.u32()? as usize;
-    if count == 0 || count > MAX_FORM_ENTRIES {
+    let count = reader.count()?;
+    if count == 0 {
         return Err("schema form has no nodes");
     }
     let mut arena: Vec<Node> = Vec::with_capacity(count);
@@ -196,7 +196,7 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
         1 => Some(NodeId(reader.index(count)?)),
         _ => return Err("schema form root flag is invalid"),
     };
-    let named_count = reader.u32()? as usize;
+    let named_count = reader.count()?;
     let mut schemas = HashMap::new();
     for _ in 0..named_count {
         let name = reader.text()?;
@@ -1441,6 +1441,15 @@ mod form_bound_tests {
     #[test]
     fn an_oversized_form_is_refused_before_parsing() {
         let bytes = vec![0u8; MAX_SCHEMA_FORM_BYTES + 1];
+        assert!(module_from_schema_form(&bytes).is_err());
+    }
+
+    #[test]
+    fn an_inflated_node_count_is_refused_without_allocating_an_arena() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(FORM_MAGIC);
+        bytes.extend_from_slice(&FORM_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&1_000_000u32.to_le_bytes());
         assert!(module_from_schema_form(&bytes).is_err());
     }
 }

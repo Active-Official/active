@@ -23,6 +23,13 @@ secrets.md` now states the shipped boundary-aligned run rule and marker
 opacity; a docs-contract test pins the wording and the two examples stay
 pinned by the secrets suite (a cache unit test covers invalidation).
 
+The follow-up verification round found the complement regression: material
+that itself embeds the marker was split before matching. `redact_identity_with`
+now runs the unsplit marker pre-pass first, and the insert-path cache
+invalidation zeroizes the cached plaintext before dropping it. Tests cover
+the exact, embedded, and surrounding-text forms; the pre-pass has a negative
+control.
+
 ### Feature: redacted schema-only extraction (RELAY-8, L-P59)
 
 `active_core::convert::schema_extract` builds a deterministic,

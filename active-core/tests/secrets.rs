@@ -3250,6 +3250,37 @@ fn identity_redaction_keeps_long_substring_matching() {
 }
 
 #[test]
+fn a_material_value_that_contains_the_marker_is_still_redacted() {
+    use active_core::secret::{SecretProfile, MARKER};
+
+    // The complement of a_secret_inside_the_marker_never_corrupts_it: the
+    // material value itself embeds the marker. The unsplit pre-pass must
+    // match it before any marker-aware split, or the value leaks verbatim.
+    let module = parse(
+        "a = secret(\"p***SECRET***q\")\nb = secret(\"ab***SECRET***cd\")\n",
+        "identity",
+    )
+    .expect("parse");
+    let profile = SecretProfile::analyze(&module);
+    assert_eq!(profile.redact_identity("p***SECRET***q"), MARKER);
+    assert_eq!(
+        profile.redact_identity("cfg/p***SECRET***q/z"),
+        format!("cfg/{MARKER}/z")
+    );
+    assert_eq!(
+        profile.redact_identity("cfg/ab***SECRET***cd/x"),
+        format!("cfg/{MARKER}/x")
+    );
+    assert_eq!(
+        profile.redact_identity("prep***SECRET***qpost"),
+        format!("pre{MARKER}post")
+    );
+    // The marker itself stays opaque: exactly one marker, never nested.
+    let rendered = profile.redact_identity("cfg/p***SECRET***q/z");
+    assert_eq!(rendered.matches(MARKER).count(), 1, "{rendered}");
+}
+
+#[test]
 fn a_secret_inside_the_marker_never_corrupts_it() {
     use active_core::secret::{SecretProfile, MARKER};
 

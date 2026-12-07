@@ -371,9 +371,20 @@ impl SecretRedactor {
             return;
         }
         // A substring cache built before this value existed would miss
-        // it; drop it so the next probe sees the whole set.
+        // it; drop it so the next probe sees the whole set. The spanning
+        // cache holds plaintext, so wipe it before taking it (the Drop path
+        // already does the same for the final copy).
         self.long_filtered.borrow_mut().take();
-        self.spanning.borrow_mut().take();
+        {
+            use zeroize::Zeroize;
+            let mut spanning = self.spanning.borrow_mut();
+            if let Some(values) = spanning.as_mut() {
+                for value in values {
+                    value.zeroize();
+                }
+            }
+            spanning.take();
+        }
         self.min_len.set(self.min_len.get().min(text.len()));
         if text.contains(MARKER) {
             // Segment scanning cannot see a pattern that spans the
@@ -3271,10 +3282,16 @@ pub fn redact_identity_with(redactor: &SecretRedactor, identity: &str) -> String
     if redactor.is_empty() || identity.is_empty() {
         return identity.to_string();
     }
+    // Material that itself contains MARKER must be matched against the
+    // unsplit identity before any marker-aware split: the split would cut
+    // the value apart, so no chunk could match it. This is the same
+    // pre-pass `redact_text` runs (L-P51 final re-review, marker regression).
+    let mut working = redactor
+        .expand_marker_patterns(identity)
+        .unwrap_or_else(|| identity.to_string());
     // Separator-spanning material. The index is cached on the redactor
     // (invalidated on insert), so this pass borrows instead of cloning and
     // sorting the whole material set on every diagnostic and trace path.
-    let mut working = identity.to_string();
     {
         let spanning = redactor.spanning_index();
         if let Some(values) = spanning.as_deref() {

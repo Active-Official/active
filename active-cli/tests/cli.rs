@@ -11970,6 +11970,116 @@ fn effects_why_keeps_a_displaced_include_loser() {
 }
 
 #[test]
+fn effects_why_attributes_a_nested_include_shadow_to_its_full_path() {
+    // M-1: the loser for a shadow inside a body is keyed by the document
+    // path, not the bare key; a same-named root key has no loser.
+    let dir = trace_dir("why-nested-shadow");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "host = secret(\"nested-shadow-secret\")\n").expect("lib");
+    std::fs::write(
+        &main,
+        "t {\n  include \"lib.active\"\n  host = \"local\"\n}\nhost = \"root\"\n",
+    )
+    .expect("main");
+    let out = active()
+        .args(["why", "t.host"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let losers = report["losers"].as_array().expect("losers array");
+    assert_eq!(losers.len(), 1, "{report}");
+    assert_eq!(losers[0]["kind"], "include", "{report}");
+    assert_eq!(losers[0]["effects"], "unknown", "{report}");
+    assert!(
+        losers[0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lib.active"),
+        "{report}"
+    );
+
+    let out = active()
+        .args(["why", "host"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    assert_eq!(
+        root["losers"].as_array().expect("losers array").len(),
+        0,
+        "the root key has no include loser: {root}"
+    );
+    assert!(
+        !root["effects"]["set"]
+            .as_array()
+            .expect("winner set")
+            .iter()
+            .any(|name| name == "came-from-include"),
+        "the root winner is not include-attributed: {root}"
+    );
+}
+
+#[test]
+fn effects_why_alias_to_an_include_value_keeps_include_attribution() {
+    // M-2: an alias to an include-provided value carries the target's
+    // include bit and label; the env/secret closure stays the alias's own.
+    let dir = trace_dir("why-alias-include");
+    let lib = dir.join("lib2.active");
+    let main = dir.join("main2.active");
+    std::fs::write(&lib, "t = { b = env.T }\n").expect("lib");
+    std::fs::write(&main, "include \"lib2.active\"\na = t.b\n").expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["why", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "the alias keeps the target's include attribution: {report}"
+    );
+    assert!(
+        report["effects"]["came-from-include"]
+            .as_array()
+            .expect("include labels")
+            .iter()
+            .any(|label| label.as_str().unwrap_or("").contains("lib2.active")),
+        "{report}"
+    );
+    assert!(
+        report["effects"]["reads-env"]
+            .as_array()
+            .expect("env names")
+            .iter()
+            .any(|name| name == "T"),
+        "{report}"
+    );
+}
+
+#[test]
 fn effects_why_shows_a_base_loser_env_effects() {
     let dir = trace_dir("why-base");
     let main = dir.join("main.active");

@@ -1776,6 +1776,17 @@ impl Parser {
         self.module.include_sources = sources;
     }
 
+    /// The full document path for a path relative to the scope currently
+    /// being spliced. `merge_local_fields` already composes its paths;
+    /// the table merges receive a scope-relative key (M-1).
+    fn document_path(&self, path: &str) -> String {
+        if self.current_path.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}.{}", self.path_str(), path)
+        }
+    }
+
     /// Remember an include value a local body displaced. The include's
     /// graph is not retained, but its attribution is, so L-P45 can report
     /// the include loser as `unknown` with its source (M3). Several
@@ -3942,13 +3953,15 @@ impl Parser {
                     } else {
                         // The include's scalar lost to local table
                         // content; retain its attribution (M3).
-                        self.record_replaced_include(key, inc_id);
+                        let full = self.document_path(key);
+                        self.record_replaced_include(&full, inc_id);
                     }
                 }
             } else {
                 // The include's value lost to a local value; retain its
                 // attribution for the effect loser (M3).
-                self.record_replaced_include(key, inc_id);
+                let full = self.document_path(key);
+                self.record_replaced_include(&full, inc_id);
             }
             return;
         };
@@ -3973,7 +3986,8 @@ impl Parser {
             } else {
                 // The included table lost to a local scalar; retain its
                 // attribution for the effect loser (M3).
-                self.record_replaced_include(key, inc_id);
+                let full = self.document_path(key);
+                self.record_replaced_include(&full, inc_id);
             }
             return;
         };
@@ -4027,7 +4041,8 @@ impl Parser {
                         } else {
                             // The include's leaf lost to local content;
                             // retain its attribution (M3).
-                            self.record_replaced_include(&child, *v);
+                            let full = self.document_path(&child);
+                            self.record_replaced_include(&full, *v);
                         }
                         continue;
                     }
@@ -4114,7 +4129,8 @@ impl Parser {
                         } else {
                             // The include's leaf lost to local content;
                             // retain its attribution (M3).
-                            self.record_replaced_include(&child, *v);
+                            let full = self.document_path(&child);
+                            self.record_replaced_include(&full, *v);
                         }
                         continue;
                     }

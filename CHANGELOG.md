@@ -21,7 +21,10 @@ across stored records, memo entries, and loser lists, stops walking when
 the cap trips, and fails closed (`"unknown"` for every path) instead of
 retaining unbounded clones. A local value that displaces an include leaf
 now yields the include loser with `"unknown"` effects and its redacted
-source attribution, without tainting the winner.
+source attribution, without tainting the winner. That attribution uses
+the full document path for a shadow inside a table body, and an alias to
+an include-provided value carries the target's `came-from-include` bit
+and label.
 `SecretProfile::is_redacted` treats an already-redacted text as such, so
 `inspect` no longer refuses a secret whose material value is exactly the
 marker. `spec/effects.md` and `docs/diagnostics.md` state that an unknown

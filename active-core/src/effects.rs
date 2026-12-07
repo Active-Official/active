@@ -247,6 +247,11 @@ pub struct EffectMap {
     /// this set and `records` is unknown, never a positive empty claim
     /// (alias/computed paths are the common case).
     covered: BTreeSet<String>,
+    /// Paths whose record was inserted by a winner (merge, include,
+    /// profile, or patch). An alias may copy target attribution only for
+    /// a non-authoritative base record; an authoritative winner is never
+    /// overwritten (H1/M-2).
+    authoritative: BTreeSet<String>,
     losers_truncated: bool,
     truncated: bool,
     /// Retained path/detail bytes, bounded like L-P21 (C-001).
@@ -261,6 +266,7 @@ impl Default for EffectMap {
             losers: BTreeMap::new(),
             unknown: BTreeSet::new(),
             covered: BTreeSet::new(),
+            authoritative: BTreeSet::new(),
             losers_truncated: false,
             truncated: false,
             bytes: 0,
@@ -421,6 +427,7 @@ impl EffectMap {
         self.records.retain(|candidate, _| !under(candidate));
         self.covered.retain(|candidate| !under(candidate));
         self.unknown.retain(|candidate| !under(candidate));
+        self.authoritative.retain(|candidate| !under(candidate));
         self.losers.retain(|candidate, _| !under(candidate));
     }
 
@@ -430,6 +437,62 @@ impl EffectMap {
             return;
         }
         self.covered.insert(bounded(path));
+    }
+
+    /// Mark a path whose record is a winner (merge/include/profile/patch).
+    /// Only these paths refuse an alias's target attribution; a plain base
+    /// record at an alias root still unions it (M-2).
+    fn mark_authoritative(&mut self, path: &str) {
+        if self.authoritative.len() >= MAX_EFFECT_PATHS && !self.authoritative.contains(path) {
+            self.truncated = true;
+            return;
+        }
+        self.authoritative.insert(bounded(path));
+    }
+
+    fn is_authoritative(&self, path: &str) -> bool {
+        self.authoritative.contains(path)
+    }
+
+    /// Union a resolved target's include attribution into an existing
+    /// non-authoritative base record. The base record already carries the
+    /// target's env/secret closure through `node_effects` on the reference;
+    /// only the target path's include bit and labels are missing (M-2).
+    fn union_include_attribution(&mut self, store_path: &str, target: &EffectRecord) -> bool {
+        if !target.set.contains(EffectSet::CAME_FROM_INCLUDE) {
+            return true;
+        }
+        let Some(existing) = self.records.get(store_path) else {
+            return true;
+        };
+        let mut labels = Vec::new();
+        let mut overflow = false;
+        let mut added = 0usize;
+        for label in &target.includes {
+            if existing.includes.contains(label) {
+                continue;
+            }
+            if existing.includes.len() + labels.len() >= 64 {
+                overflow = true;
+                continue;
+            }
+            added = added.saturating_add(label.len());
+            labels.push(label.clone());
+        }
+        if added > 0 && !self.charge_bytes(added) {
+            return false;
+        }
+        let Some(existing) = self.records.get_mut(store_path) else {
+            return true;
+        };
+        existing.set.insert(EffectSet::CAME_FROM_INCLUDE);
+        for label in labels {
+            existing.includes.insert(label);
+        }
+        if overflow {
+            existing.details_truncated = true;
+        }
+        true
     }
 
     fn record_bytes(record: &EffectRecord) -> usize {
@@ -493,7 +556,8 @@ impl EffectMap {
         if !self.try_charge(&key, &record) {
             return;
         }
-        self.records.insert(key, record);
+        self.records.insert(key.clone(), record);
+        self.mark_authoritative(&key);
     }
 }
 
@@ -761,17 +825,19 @@ fn cover_value(
                 map.insert(store_path, record);
             }
         }
-    } else if !map.records.contains_key(store_path) {
-        // An alias path reads the target's winner-aware record. The
-        // target path already carries profile/base/secret attribution;
-        // walking the alias's base node would report the loser. Never
-        // overwrite a record that is already authoritative for this
-        // path (a profile winner can itself be a Ref), and defer an
-        // unresolved target until every winner exists so walk order
-        // cannot leave a stale unknown (H1).
+    } else if !map.is_authoritative(store_path) {
+        // An alias path reads the target's winner-aware record. Never
+        // overwrite a record inserted by a winner (merge/include/profile/
+        // patch). A non-authoritative base record already carries the
+        // target's env/secret closure through the reference, so union the
+        // target path's include attribution instead of replacing it
+        // (H1/M-2). Defer an unresolved target so walk order cannot leave
+        // a stale unknown.
         match map.view(source_path) {
             EffectsView::Known(record) => {
-                if !record.is_empty() {
+                if map.records.contains_key(store_path) {
+                    map.union_include_attribution(store_path, &record);
+                } else if !record.is_empty() {
                     map.insert(store_path, record);
                 }
             }
@@ -1098,6 +1164,15 @@ fn effect_map_inner(
             record.set.insert(EffectSet::CONTAINS_SECRET);
         }
         map.insert(path, record);
+        let winner_owned = merges.is_some_and(|merges| {
+            !merges.truncated()
+                && deepest_merge(merges, path)
+                    .is_some_and(|(record_path, _)| !merges.is_patched(record_path))
+        }) || module.include_sources.contains_key(path)
+            || layers.contains_key(path);
+        if winner_owned {
+            map.mark_authoritative(path);
+        }
         winner_nodes.insert(path.clone(), winner_node);
         if let Some(node) = profile_cover {
             profile_covers.push((node, path.clone()));
@@ -1480,12 +1555,14 @@ fn resolve_deferred_aliases(map: &mut EffectMap, mut pending: BTreeSet<(String, 
         let mut progressed = false;
         let mut still = BTreeSet::new();
         for (store, source) in pending {
-            if map.records.contains_key(&store) || map.unknown.contains(&store) {
+            if map.unknown.contains(&store) || map.is_authoritative(&store) {
                 continue;
             }
             match map.view(&source) {
                 EffectsView::Known(record) => {
-                    if !record.is_empty() {
+                    if map.records.contains_key(&store) {
+                        map.union_include_attribution(&store, &record);
+                    } else if !record.is_empty() {
                         map.insert(&store, record);
                     }
                     progressed = true;

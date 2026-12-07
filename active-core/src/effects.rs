@@ -1688,4 +1688,32 @@ mod tests {
         assert!(check_secret_boundary(&view, true).is_ok());
         assert!(check_secret_boundary(&EffectsView::Unknown, true).is_err());
     }
+
+    #[test]
+    fn the_e053_boundary_covers_secret_env_both_clean_and_unknown() {
+        let mut secret = EffectRecord::empty();
+        secret.set.insert(EffectSet::CONTAINS_SECRET);
+        let mut env = EffectRecord::empty();
+        env.set.insert(EffectSet::READS_ENV);
+        env.env.insert("PORT".to_string());
+        let mut both = EffectRecord::empty();
+        both.set.insert(EffectSet::CONTAINS_SECRET);
+        both.set.insert(EffectSet::READS_ENV);
+        both.env.insert("PORT".to_string());
+        let clean = EffectRecord::empty();
+
+        // A secret (alone or with env) refuses raw and passes redacted.
+        assert!(check_secret_boundary(&EffectsView::Known(secret.clone()), false).is_err());
+        assert!(check_secret_boundary(&EffectsView::Known(secret), true).is_ok());
+        assert!(check_secret_boundary(&EffectsView::Known(both.clone()), false).is_err());
+        assert!(check_secret_boundary(&EffectsView::Known(both), true).is_ok());
+        // Env alone and a clean value pass the boundary at any rendering.
+        assert!(check_secret_boundary(&EffectsView::Known(env.clone()), false).is_ok());
+        assert!(check_secret_boundary(&EffectsView::Known(env), true).is_ok());
+        assert!(check_secret_boundary(&EffectsView::Known(clean.clone()), false).is_ok());
+        assert!(check_secret_boundary(&EffectsView::Known(clean), true).is_ok());
+        // Unknown refuses both ways: the boundary cannot represent it.
+        assert!(check_secret_boundary(&EffectsView::Unknown, false).is_err());
+        assert!(check_secret_boundary(&EffectsView::Unknown, true).is_err());
+    }
 }

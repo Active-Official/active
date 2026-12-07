@@ -96,7 +96,7 @@ pub fn extract_schema_form(
     let mut order = Vec::new();
     let mut seen = HashSet::new();
     for root in roots {
-        collect(module, root, profile, &mut seen, &mut order);
+        collect(module, root, profile, &mut seen, &mut order, 0)?;
     }
     if order.is_empty() {
         return Err("schema root is missing");
@@ -294,16 +294,20 @@ fn collect(
     profile: &SecretProfile,
     seen: &mut HashSet<NodeId>,
     order: &mut Vec<NodeId>,
-) {
+    depth: usize,
+) -> Result<(), ExtractError> {
+    if depth > MAX_SCHEMA_FORM_DEPTH {
+        return Err("schema is nested too deeply");
+    }
     if !seen.insert(id) {
-        return;
+        return Ok(());
     }
     let Some(node) = module.get(id) else {
-        return;
+        return Ok(());
     };
     order.push(id);
     if !is_schema_node(node) && profile.node_is_secret(id) {
-        return;
+        return Ok(());
     }
     let mut children: Vec<NodeId> = Vec::new();
     match node {
@@ -357,8 +361,9 @@ fn collect(
         Node::Literal(_) | Node::Ident(_) => {}
     }
     for child in children {
-        collect(module, child, profile, seen, order);
+        collect(module, child, profile, seen, order, depth + 1)?;
     }
+    Ok(())
 }
 
 fn field_slots(field: &SchemaField) -> [Option<NodeId>; 12] {
@@ -574,7 +579,7 @@ fn encode_type(writer: &mut Writer, typ: &ActiveType, profile: &SecretProfile) {
         }
         ActiveType::Enum(members) => {
             writer.u8(8);
-            let count = writer.checked_len(members.len());
+            let count = writer.checked_count(members.len());
             writer.u32(count);
             for member in members {
                 writer.text(&sweep(profile, member));
@@ -638,7 +643,7 @@ fn encode_constraint(writer: &mut Writer, constraint: &Constraint, profile: &Sec
         }
         Constraint::Enum(members) => {
             writer.u8(1);
-            let count = writer.checked_len(members.len());
+            let count = writer.checked_count(members.len());
             writer.u32(count);
             for member in members {
                 writer.text(&sweep(profile, member));

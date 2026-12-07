@@ -12080,6 +12080,186 @@ fn effects_why_alias_to_an_include_value_keeps_include_attribution() {
 }
 
 #[test]
+fn effects_why_alias_uses_the_base_env_not_a_profile_secret() {
+    // Direction A: the alias reads the base env value; the profile winner
+    // at the target never flows through it. The include provenance is the
+    // base target's.
+    let dir = trace_dir("why-alias-base-a");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = { b = env.T }\n").expect("lib");
+    std::fs::write(
+        &main,
+        "include \"lib.active\"\nactive_profile = \"prod\"\na = t.b\nprofile \"prod\" { t { b = secret(\"s3cr3t\") } }\n",
+    )
+    .expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["why", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "the base include identity survives the profile override: {report}"
+    );
+    assert!(
+        !set.iter()
+            .any(|name| name == "contains-secret" || name == "came-from-profile"),
+        "the profile winner does not flow through the alias: {report}"
+    );
+    // The include-sourced base loser at the overridden path also carries
+    // its include identity.
+    let out = active()
+        .env("T", "envvalue")
+        .args(["why", "t.b"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let winner: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let losers = winner["losers"].as_array().expect("losers");
+    assert!(!losers.is_empty(), "the base loser is retained: {winner}");
+    let loser_set = losers[0]["effects"]["set"].as_array().expect("loser set");
+    assert!(loser_set.iter().any(|name| name == "reads-env"), "{winner}");
+    assert!(
+        loser_set.iter().any(|name| name == "came-from-include"),
+        "the base include loser carries its identity: {winner}"
+    );
+    let out = active()
+        .env("T", "envvalue")
+        .args(["eval", "--path", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("eval json");
+    assert_eq!(value, serde_json::json!("envvalue"), "{value}");
+}
+
+#[test]
+fn effects_why_alias_with_a_plain_base_stays_empty() {
+    // Direction B: a plain base value stays a positive empty claim; the
+    // profile winner's secret does not appear.
+    let dir = trace_dir("why-alias-base-b");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = { b = \"plain\" }\n").expect("lib");
+    std::fs::write(
+        &main,
+        "include \"lib.active\"\nactive_profile = \"prod\"\na = t.b\nprofile \"prod\" { t { b = secret(\"s3cr3t\") } }\n",
+    )
+    .expect("main");
+    let out = active()
+        .args(["why", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(
+        set.is_empty(),
+        "the base plain value has no effects: {report}"
+    );
+    let out = active()
+        .args(["eval", "--path", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("eval json");
+    assert_eq!(value, serde_json::json!("plain"), "{value}");
+}
+
+#[test]
+fn effects_why_alias_keeps_include_provenance_without_a_profile() {
+    // Control for direction A with the profile unselected.
+    let dir = trace_dir("why-alias-base-a-noprofile");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = { b = env.T }\n").expect("lib");
+    std::fs::write(&main, "include \"lib.active\"\na = t.b\n").expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["why", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_why_alias_plain_base_stays_empty_without_a_profile() {
+    // Control for direction B with the profile unselected.
+    let dir = trace_dir("why-alias-base-b-noprofile");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = { b = \"plain\" }\n").expect("lib");
+    std::fs::write(&main, "include \"lib.active\"\na = t.b\n").expect("main");
+    let out = active()
+        .args(["why", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    assert!(
+        report["effects"]["set"]
+            .as_array()
+            .expect("winner set")
+            .is_empty(),
+        "{report}"
+    );
+}
+
+#[test]
 fn effects_why_shows_a_base_loser_env_effects() {
     let dir = trace_dir("why-base");
     let main = dir.join("main.active");

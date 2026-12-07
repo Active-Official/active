@@ -454,30 +454,34 @@ impl EffectMap {
         self.authoritative.contains(path)
     }
 
-    /// Union a resolved target's include attribution into an existing
-    /// non-authoritative base record. The base record already carries the
-    /// target's env/secret closure through `node_effects` on the reference;
-    /// only the target path's include bit and labels are missing (M-2).
-    fn union_include_attribution(&mut self, store_path: &str, target: &EffectRecord) -> bool {
-        if !target.set.contains(EffectSet::CAME_FROM_INCLUDE) {
-            return true;
-        }
+    /// Attach an include's provenance to an existing non-empty alias
+    /// record. An alias's effects are its base target's effects: the
+    /// include identity comes from the base path (`module.include_sources`),
+    /// never from the target's winner-aware record. An empty base record
+    /// stays empty, a positive "no effects" claim (Bud round 3, A/B).
+    fn union_include_source(
+        &mut self,
+        store_path: &str,
+        profile: Option<&SecretProfile>,
+        source: &MergeSource,
+    ) -> bool {
         let Some(existing) = self.records.get(store_path) else {
             return true;
         };
+        if existing.is_empty() {
+            return true;
+        }
+        let label = bounded(&redact_label(profile, include_label(&source.label)));
         let mut labels = Vec::new();
         let mut overflow = false;
         let mut added = 0usize;
-        for label in &target.includes {
-            if existing.includes.contains(label) {
-                continue;
-            }
-            if existing.includes.len() + labels.len() >= 64 {
+        if !existing.includes.contains(&label) {
+            if existing.includes.len() >= 64 {
                 overflow = true;
-                continue;
+            } else {
+                added = label.len();
+                labels.push(label);
             }
-            added = added.saturating_add(label.len());
-            labels.push(label.clone());
         }
         if added > 0 && !self.charge_bytes(added) {
             return false;
@@ -766,7 +770,17 @@ fn loser_effects(
             let Some(node) = resolve_at(module, root, path) else {
                 return EffectsView::Unknown;
             };
-            EffectsView::Known(node_effects(module, node, memo, visiting, profile, map))
+            let mut record = node_effects(module, node, memo, visiting, profile, map);
+            // A base loser that came from an include carries the include
+            // identity of that base path (Bud round 3).
+            if let Some(source) = module.include_sources.get(path) {
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                record.includes.insert(bounded(&redact_label(
+                    profile,
+                    include_label(&source.label),
+                )));
+            }
+            EffectsView::Known(record)
         }
     }
 }
@@ -826,24 +840,32 @@ fn cover_value(
             }
         }
     } else if !map.is_authoritative(store_path) {
-        // An alias path reads the target's winner-aware record. Never
-        // overwrite a record inserted by a winner (merge/include/profile/
-        // patch). A non-authoritative base record already carries the
-        // target's env/secret closure through the reference, so union the
-        // target path's include attribution instead of replacing it
-        // (H1/M-2). Defer an unresolved target so walk order cannot leave
-        // a stale unknown.
-        match map.view(source_path) {
-            EffectsView::Known(record) => {
-                if map.records.contains_key(store_path) {
-                    map.union_include_attribution(store_path, &record);
-                } else if !record.is_empty() {
-                    map.insert(store_path, record);
-                }
+        // An alias's effects are its base target's effects. Never copy
+        // the target's winner-aware record: a profile winner at the
+        // target is post-evaluation and does not re-resolve the alias.
+        // The base record is reused when present, otherwise derived from
+        // the base node. Include provenance comes from the base identity
+        // only, and an empty base stays empty (Bud round 3, A/B).
+        let mut record = match map.records.get(store_path) {
+            Some(existing) => existing.clone(),
+            None => node_effects(module, id, memo, visiting, profile, map),
+        };
+        if !record.is_empty() {
+            if let Some(source) = module.include_sources.get(source_path) {
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                record.includes.insert(bounded(&redact_label(
+                    profile,
+                    include_label(&source.label),
+                )));
             }
-            EffectsView::Unknown => {
-                deferred.insert((store_path.to_string(), source_path.to_string()));
-            }
+            map.insert(store_path, record);
+        } else if !map.records.contains_key(store_path)
+            && module.include_sources.contains_key(source_path)
+        {
+            // The base is empty now; a later phase could still insert a
+            // record at this path. Defer only the include union, never a
+            // winner copy.
+            deferred.insert((store_path.to_string(), source_path.to_string()));
         }
     }
     match module.get(id) {
@@ -852,9 +874,17 @@ fn cover_value(
                 .get(target)
                 .map(String::as_str)
                 .unwrap_or(source_path);
-            // Walk the effective winner at the target path (a profile
-            // table can carry children the base does not).
-            let next_id = winner_nodes.get(next_source).copied().unwrap_or(*target);
+            // An alias-descendant walk follows the BASE subtree only; a
+            // winner-descendant walk follows the effective winner (a
+            // profile table can carry children the base does not). The
+            // destination path is what decides: a Ref whose target path
+            // differs from the store path is an alias.
+            let alias_walk = next_source != store_path;
+            let next_id = if alias_walk {
+                *target
+            } else {
+                winner_nodes.get(next_source).copied().unwrap_or(*target)
+            };
             cover_value(
                 module,
                 next_id,
@@ -1415,7 +1445,7 @@ fn effect_map_inner(
     // Resolve deferred aliases once every target is known. A target that
     // is itself deferred resolves on a later round, so a chain always
     // ends at a known record or a final unknown, deterministically.
-    resolve_deferred_aliases(&mut map, deferred);
+    resolve_deferred_aliases(&mut map, module, profile, deferred);
 
     // Losing sides: profile and base losers are walked post-hoc from
     // the module graph; include losers are `Unknown` with their source
@@ -1542,11 +1572,17 @@ fn loser_cost(path: &str, losers: &[LoserEffects]) -> usize {
     cost
 }
 
-/// Resolve alias edges that pointed at a path whose winner was not yet
-/// inserted. Each round resolves at least one edge that now has a known
-/// target; a cycle or a permanently unknown target stays unknown. The
-/// pending set is a BTreeSet, so the result is independent of walk order.
-fn resolve_deferred_aliases(map: &mut EffectMap, mut pending: BTreeSet<(String, String)>) {
+/// Resolve alias edges whose base record may appear after the walk. The
+/// base model never copies the target's winner-aware record: a resolved
+/// non-empty base record only gains the include identity from its base
+/// path, and an empty base stays a covered empty claim. The pending set
+/// is a BTreeSet, so the result is independent of walk order.
+fn resolve_deferred_aliases(
+    map: &mut EffectMap,
+    module: &Module,
+    profile: Option<&SecretProfile>,
+    mut pending: BTreeSet<(String, String)>,
+) {
     let rounds = pending.len().saturating_add(1);
     for _ in 0..rounds {
         if pending.is_empty() || map.truncated {
@@ -1558,30 +1594,25 @@ fn resolve_deferred_aliases(map: &mut EffectMap, mut pending: BTreeSet<(String, 
             if map.unknown.contains(&store) || map.is_authoritative(&store) {
                 continue;
             }
-            match map.view(&source) {
-                EffectsView::Known(record) => {
-                    if map.records.contains_key(&store) {
-                        map.union_include_attribution(&store, &record);
-                    } else if !record.is_empty() {
-                        map.insert(&store, record);
+            if let Some(record) = map.records.get(&store) {
+                if !record.is_empty() {
+                    if let Some(include) = module.include_sources.get(&source) {
+                        map.union_include_source(&store, profile, include);
                     }
-                    progressed = true;
                 }
-                EffectsView::Unknown => {
-                    still.insert((store, source));
-                }
+                progressed = true;
+                continue;
             }
+            still.insert((store, source));
         }
         pending = still;
         if !progressed {
             break;
         }
     }
-    for (store, _) in pending {
-        if !map.truncated && !map.records.contains_key(&store) && !map.unknown.contains(&store) {
-            map.unknown.insert(store);
-        }
-    }
+    // No record at a deferred store means the base has no effects: that
+    // is a covered empty claim, never a copied winner and never a stale
+    // unknown. A store the walk did not cover already reads Unknown.
 }
 
 /// Attach the effect record to an inspect-style report. A missing
@@ -1839,9 +1870,11 @@ mod tests {
     }
 
     #[test]
-    fn alias_descendants_use_the_targets_winner_record() {
-        // A profile overrides `t`: an alias to `t` must read the
-        // profile's clean/secret effects, not the base env loser.
+    fn alias_descendants_use_the_base_subtree() {
+        // A profile overrides `t`: an alias to `t` still reads the BASE
+        // subtree (profile application is post-evaluation and never
+        // re-resolves aliases). The profile's clean/secret children do
+        // not flow through the alias.
         let map = map_with_env(
             "t = { x = env.H }\nalias = t\nactive_profile = \"prod\"\nprofile \"prod\" { t = { x = \"clean\", y = secret(\"alias-secret\") } }\n",
             "H",
@@ -1850,18 +1883,16 @@ mod tests {
         match map.view("alias.x") {
             EffectsView::Known(record) => {
                 assert!(
-                    !record.set.contains(EffectSet::READS_ENV),
-                    "the alias must not report the profile-overridden base env"
+                    record.set.contains(EffectSet::READS_ENV),
+                    "the alias reads the base env, not the profile winner"
                 );
             }
-            EffectsView::Unknown => panic!("alias.x is covered"),
+            EffectsView::Unknown => panic!("alias.x is covered by the base table"),
         }
-        match map.view("alias.y") {
-            EffectsView::Known(record) => {
-                assert!(record.set.contains(EffectSet::CONTAINS_SECRET));
-            }
-            EffectsView::Unknown => panic!("alias.y is covered"),
-        }
+        assert!(
+            matches!(map.view("alias.y"), EffectsView::Unknown),
+            "a profile-only child does not exist in the base subtree"
+        );
     }
 
     #[test]

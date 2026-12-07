@@ -32,6 +32,10 @@ array construction, and every other read of an input. A value derived
 from an env-reading value carries `reads-env`; a value derived from a
 secret carries `contains-secret`. Details union and deduplicate.
 
+An alias's effects are its base target's effects; a profile winner at the
+target never flows through an alias, because profile application is
+post-evaluation and never re-resolves aliases.
+
 ### 2.2 Merges: the winner decides, the losers are retained
 
 For a merged value, L-P21's rule is the only rule:

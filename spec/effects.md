@@ -88,7 +88,8 @@ the record.
   a second door.
 - **No silent drop:** a surface that carries effects states so; a path
   the recorder did not cover is `"unknown"`, never an empty claim. A
-  serialiser asked for effects it cannot represent refuses.
+  surface that cannot represent an unknown record must not present it as
+  an empty claim.
 
 ## 4. Surfaces
 
@@ -113,8 +114,7 @@ claim). A path the recorder did not cover carries the string
 `"unknown"`. The report's `value` is redacted; if the record says
 `contains-secret` and the value is not redacted, the command refuses
 with **E053** and exits nonzero. The message names the path. A surface
-that can represent `"unknown"` (inspect, `why`) reports it; a boundary
-that cannot represent it refuses.
+that can represent `"unknown"` (inspect, `why`, the receipt) reports it.
 
 ### 4.2 `why`
 
@@ -151,9 +151,10 @@ set presented as complete.
 ## 6. Diagnostic
 
 **E053** is the effect-boundary refusal: a value carrying
-`contains-secret` was about to cross a boundary unredacted, or a
-required effect record was unknown at a boundary that cannot represent
-it. Messages name the path and the rule, never a value. A trace receipt
+`contains-secret` was about to cross a boundary unredacted. An unknown
+effect record is reported as `"unknown"` by inspect, `why`, and the
+receipt; no shipped surface refuses solely because a record is unknown.
+Messages name the path and the rule, never a value. A trace receipt
 carries no evaluated-result effects: its payload is a recorded debug
 walk, not a document result (`spec/tool-result-envelope.md` §1.1). `--resilient`
 never relaxes an effect refusal. The code is allocated at

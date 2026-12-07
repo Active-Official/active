@@ -274,6 +274,15 @@ impl EffectMap {
         Self::default()
     }
 
+    /// A map with an explicit retained-byte ceiling, for the truncation
+    /// tests; the shipped entry point always uses the provenance bound.
+    fn with_limit(byte_limit: usize) -> Self {
+        Self {
+            byte_limit,
+            ..Self::default()
+        }
+    }
+
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
@@ -429,14 +438,30 @@ impl EffectMap {
             + record.profiles.iter().map(String::len).sum::<usize>()
     }
 
-    fn try_charge(&mut self, path: &str, record: &EffectRecord) -> bool {
-        let bytes = path.len() + Self::record_bytes(record);
+    /// Charge retained bytes against the one derivation budget shared by
+    /// stored records, memo entries, and loser records. Tripping the cap
+    /// marks the map truncated (every path unknown) and reports failure.
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        if self.truncated {
+            return false;
+        }
         if self.bytes.saturating_add(bytes) > self.byte_limit {
             self.truncated = true;
             return false;
         }
         self.bytes += bytes;
         true
+    }
+
+    fn try_charge(&mut self, path: &str, record: &EffectRecord) -> bool {
+        self.charge_bytes(path.len() + Self::record_bytes(record))
+    }
+
+    /// Charge one memo entry: a fixed header term plus the borrowed label
+    /// bytes, so the memo cannot outgrow the same ceiling as the map.
+    fn charge_memo(&mut self, record: &EffectRecord) -> bool {
+        const MEMO_ENTRY_OVERHEAD: usize = 64;
+        self.charge_bytes(MEMO_ENTRY_OVERHEAD.saturating_add(Self::record_bytes(record)))
     }
 
     fn insert(&mut self, path: &str, record: EffectRecord) {
@@ -478,7 +503,11 @@ fn node_effects(
     memo: &mut HashMap<NodeId, EffectRecord>,
     visiting: &mut HashSet<NodeId>,
     profile: Option<&SecretProfile>,
+    map: &mut EffectMap,
 ) -> EffectRecord {
+    if map.truncated {
+        return EffectRecord::empty();
+    }
     if let Some(found) = memo.get(&id) {
         return found.clone();
     }
@@ -498,13 +527,13 @@ fn node_effects(
                     &crate::eval::canonical_env_name(name),
                 )));
                 if let Some(default) = default {
-                    let child = node_effects(module, *default, memo, visiting, profile);
+                    let child = node_effects(module, *default, memo, visiting, profile, map);
                     record.union(&child);
                 }
             }
             Node::Secret { locator } => {
                 record.set.insert(EffectSet::CONTAINS_SECRET);
-                let child = node_effects(module, *locator, memo, visiting, profile);
+                let child = node_effects(module, *locator, memo, visiting, profile, map);
                 record.union(&child);
             }
             Node::Literal(crate::ir::Value::String(text)) => {
@@ -526,20 +555,28 @@ fn node_effects(
                 // The media type and data are value-producing children;
                 // `blob(t, env.DATA)` reads env.
                 for child in [*data, *media_type] {
-                    let child_record = node_effects(module, child, memo, visiting, profile);
+                    let child_record = node_effects(module, child, memo, visiting, profile, map);
                     record.union(&child_record);
+                    if map.truncated {
+                        break;
+                    }
                 }
             }
             _ => {
                 for child in crate::secret::node_children(node) {
-                    let child_record = node_effects(module, child, memo, visiting, profile);
+                    let child_record = node_effects(module, child, memo, visiting, profile, map);
                     record.union(&child_record);
+                    if map.truncated {
+                        break;
+                    }
                 }
             }
         }
     }
     visiting.remove(&id);
-    memo.insert(id, record.clone());
+    if map.charge_memo(&record) {
+        memo.insert(id, record.clone());
+    }
     record
 }
 
@@ -565,6 +602,7 @@ fn inherited_table_effects(
     memo: &mut HashMap<NodeId, EffectRecord>,
     visiting: &mut HashSet<NodeId>,
     profile: Option<&SecretProfile>,
+    map: &mut EffectMap,
 ) -> EffectRecord {
     let mut inherited = EffectRecord::empty();
     let (Some(base_fields), Some(winner_fields)) =
@@ -576,8 +614,11 @@ fn inherited_table_effects(
         if winner_fields.contains_key(key) {
             continue;
         }
-        let record = node_effects(module, *child, memo, visiting, profile);
+        let record = node_effects(module, *child, memo, visiting, profile, map);
         inherited.union(&record);
+        if map.truncated {
+            break;
+        }
     }
     inherited
 }
@@ -617,6 +658,7 @@ fn resolve_at(module: &Module, root: NodeId, path: &str) -> Option<NodeId> {
 /// loser is resolvable post-hoc; an include loser is not, because the
 /// included module's graph is not retained. Include attribution still
 /// travels in `LoserEffects.source`.
+#[allow(clippy::too_many_arguments)]
 fn loser_effects(
     module: &Module,
     path: &str,
@@ -625,6 +667,7 @@ fn loser_effects(
     memo: &mut HashMap<NodeId, EffectRecord>,
     visiting: &mut HashSet<NodeId>,
     profile: Option<&SecretProfile>,
+    map: &mut EffectMap,
 ) -> EffectsView {
     match source.priority {
         MergePriority::Include => EffectsView::Unknown,
@@ -636,7 +679,7 @@ fn loser_effects(
             let Some(node) = resolve_at(module, *root, path) else {
                 return EffectsView::Unknown;
             };
-            let mut record = node_effects(module, node, memo, visiting, profile);
+            let mut record = node_effects(module, node, memo, visiting, profile, map);
             record.set.insert(EffectSet::CAME_FROM_PROFILE);
             record
                 .profiles
@@ -659,7 +702,7 @@ fn loser_effects(
             let Some(node) = resolve_at(module, root, path) else {
                 return EffectsView::Unknown;
             };
-            EffectsView::Known(node_effects(module, node, memo, visiting, profile))
+            EffectsView::Known(node_effects(module, node, memo, visiting, profile, map))
         }
     }
 }
@@ -684,8 +727,12 @@ fn cover_value(
     node_paths: &HashMap<NodeId, String>,
     winner_nodes: &HashMap<String, NodeId>,
     seen: &mut HashSet<(NodeId, String)>,
+    deferred: &mut BTreeSet<(String, String)>,
     depth: usize,
 ) {
+    if map.truncated {
+        return;
+    }
     if depth > 256 || !seen.insert((id, store_path.to_string())) {
         return;
     }
@@ -696,7 +743,7 @@ fn cover_value(
         // record by definition; do not recompute it from the base node
         // (that would resurrect a profile-overridden env/secret).
         if !map.records.contains_key(store_path) && (authoritative || !was_covered) {
-            let mut record = node_effects(module, id, memo, visiting, profile);
+            let mut record = node_effects(module, id, memo, visiting, profile, map);
             if profile_source {
                 record.set.insert(EffectSet::CAME_FROM_PROFILE);
             }
@@ -714,10 +761,14 @@ fn cover_value(
                 map.insert(store_path, record);
             }
         }
-    } else {
+    } else if !map.records.contains_key(store_path) {
         // An alias path reads the target's winner-aware record. The
         // target path already carries profile/base/secret attribution;
-        // walking the alias's base node would report the loser.
+        // walking the alias's base node would report the loser. Never
+        // overwrite a record that is already authoritative for this
+        // path (a profile winner can itself be a Ref), and defer an
+        // unresolved target until every winner exists so walk order
+        // cannot leave a stale unknown (H1).
         match map.view(source_path) {
             EffectsView::Known(record) => {
                 if !record.is_empty() {
@@ -725,7 +776,7 @@ fn cover_value(
                 }
             }
             EffectsView::Unknown => {
-                map.unknown.insert(store_path.to_string());
+                deferred.insert((store_path.to_string(), source_path.to_string()));
             }
         }
     }
@@ -752,6 +803,7 @@ fn cover_value(
                 node_paths,
                 winner_nodes,
                 seen,
+                deferred,
                 depth + 1,
             );
         }
@@ -781,6 +833,7 @@ fn cover_value(
                     node_paths,
                     winner_nodes,
                     seen,
+                    deferred,
                     depth + 1,
                 );
             }
@@ -803,6 +856,7 @@ fn cover_value(
                     node_paths,
                     winner_nodes,
                     seen,
+                    deferred,
                     depth + 1,
                 );
             }
@@ -833,10 +887,36 @@ pub fn effect_map(
     merges: Option<&MergeProvenance>,
     profile: Option<&SecretProfile>,
 ) -> EffectMap {
-    let mut map = EffectMap::new();
-    let paths = module.value_paths();
+    effect_map_inner(
+        module,
+        layers,
+        merges,
+        profile,
+        crate::unify::MAX_PROVENANCE_BYTES,
+    )
+}
+
+fn effect_map_inner(
+    module: &Module,
+    layers: &BTreeMap<String, String>,
+    merges: Option<&MergeProvenance>,
+    profile: Option<&SecretProfile>,
+    byte_limit: usize,
+) -> EffectMap {
+    let mut map = EffectMap::with_limit(byte_limit);
+    // One deterministic path order for every phase. A HashMap walk made
+    // alias resolution depend on insertion order: an early alias could
+    // see a missing target and leave a stale unknown, or a late alias
+    // could overwrite a profile winner (H1).
+    let path_map = module.value_paths();
+    let mut path_entries: Vec<(NodeId, String)> = path_map
+        .iter()
+        .map(|(id, path)| (*id, path.clone()))
+        .collect();
+    path_entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
     let mut memo: HashMap<NodeId, EffectRecord> = HashMap::new();
     let mut visiting: HashSet<NodeId> = HashSet::new();
+    let mut deferred: BTreeSet<(String, String)> = BTreeSet::new();
     // Patch directives own the written paths: a Set's value closure is
     // the record; Remove/Rename writes are unknown. The tree node at a
     // patched path may still be the pre-patch value.
@@ -861,12 +941,22 @@ pub fn effect_map(
     }
     let mut seen: HashSet<(NodeId, String)> = HashSet::new();
     let mut winner_nodes: HashMap<String, NodeId> = HashMap::new();
-    for (id, path) in &paths {
-        let mut record = node_effects(module, *id, &mut memo, &mut visiting, profile);
+
+    // Phase 1: every winner record. No alias is resolved here, so the
+    // result cannot depend on which path happened to be walked first.
+    let mut profile_covers: Vec<(NodeId, String)> = Vec::new();
+    for (id, path) in &path_entries {
+        if map.truncated {
+            break;
+        }
+        let mut record = node_effects(module, *id, &mut memo, &mut visiting, profile, &mut map);
         let base_record = record.clone();
         let mut profile_cover: Option<NodeId> = None;
         let mut winner_node = *id;
         map.mark_covered(path);
+        if map.truncated {
+            break;
+        }
         // The winner's effects are the value's effects. For a merged
         // path the composed base node may be a loser; resolve the
         // winning profile/base node at this path instead. A profile
@@ -890,6 +980,7 @@ pub fn effect_map(
                                             &mut memo,
                                             &mut visiting,
                                             profile,
+                                            &mut map,
                                         );
                                         // A table winner inherits only
                                         // base keys it does not override;
@@ -901,6 +992,7 @@ pub fn effect_map(
                                             &mut memo,
                                             &mut visiting,
                                             profile,
+                                            &mut map,
                                         );
                                         record.union(&inherited);
                                         record.set.insert(EffectSet::CAME_FROM_PROFILE);
@@ -932,6 +1024,7 @@ pub fn effect_map(
                                         &mut memo,
                                         &mut visiting,
                                         profile,
+                                        &mut map,
                                     );
                                     winner_node = node;
                                 }
@@ -1007,28 +1100,43 @@ pub fn effect_map(
         map.insert(path, record);
         winner_nodes.insert(path.clone(), winner_node);
         if let Some(node) = profile_cover {
-            cover_value(
-                module,
-                node,
-                path,
-                path,
-                true,
-                true,
-                &mut map,
-                &mut memo,
-                &mut visiting,
-                profile,
-                &paths,
-                &winner_nodes,
-                &mut seen,
-                0,
-            );
+            profile_covers.push((node, path.clone()));
         }
     }
+
+    // Phase 1b: profile-only descendants, now that every winner exists.
+    profile_covers.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+    for (node, path) in &profile_covers {
+        if map.truncated {
+            break;
+        }
+        cover_value(
+            module,
+            *node,
+            path,
+            path,
+            true,
+            true,
+            &mut map,
+            &mut memo,
+            &mut visiting,
+            profile,
+            &path_map,
+            &winner_nodes,
+            &mut seen,
+            &mut deferred,
+            0,
+        );
+    }
+
     // A profile can introduce a path the base tree does not contain, so
-    // it is absent from `value_paths`. The layer map names it; resolve
+    // it is absent from the value paths. The layer map names it; resolve
     // the profile node and record it (an empty set is a positive claim).
+    let mut layer_covers: Vec<(NodeId, String)> = Vec::new();
     for (path, layer) in layers {
+        if map.truncated {
+            break;
+        }
         let Some(name) = layer.strip_prefix("profile:") else {
             continue;
         };
@@ -1042,7 +1150,8 @@ pub fn effect_map(
                 // still cover its profile-only descendants. Do not
                 // overwrite the winner record with a second copy.
                 if !map.records.contains_key(path) {
-                    let mut record = node_effects(module, node, &mut memo, &mut visiting, profile);
+                    let mut record =
+                        node_effects(module, node, &mut memo, &mut visiting, profile, &mut map);
                     record.set.insert(EffectSet::CAME_FROM_PROFILE);
                     record
                         .profiles
@@ -1053,22 +1162,7 @@ pub fn effect_map(
                     map.insert_force(path, record);
                 }
                 winner_nodes.insert(path.clone(), node);
-                cover_value(
-                    module,
-                    node,
-                    path,
-                    path,
-                    true,
-                    true,
-                    &mut map,
-                    &mut memo,
-                    &mut visiting,
-                    profile,
-                    &paths,
-                    &winner_nodes,
-                    &mut seen,
-                    0,
-                );
+                layer_covers.push((node, path.clone()));
             }
             None => {
                 if !map.records.contains_key(path) {
@@ -1077,67 +1171,117 @@ pub fn effect_map(
             }
         }
     }
+    layer_covers.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+    for (node, path) in &layer_covers {
+        if map.truncated {
+            break;
+        }
+        cover_value(
+            module,
+            *node,
+            path,
+            path,
+            true,
+            true,
+            &mut map,
+            &mut memo,
+            &mut visiting,
+            profile,
+            &path_map,
+            &winner_nodes,
+            &mut seen,
+            &mut deferred,
+            0,
+        );
+    }
+
     // A profile body can introduce a table the base tree lacks, and the
     // merge/layer map may name only its children. Walk an active
     // profile's top-level fields when a merge under that field has this
     // profile as winner, so profile-only descendants are covered.
-    if let Some(merges) = merges {
-        if !merges.truncated() {
-            for (name, root) in &module.profiles {
-                let Some(fields) = table_fields(module, *root) else {
-                    continue;
-                };
-                for (key, child) in fields {
-                    let path = key.clone();
-                    let prefix = format!("{path}.");
-                    let active = layers
-                        .get(&path)
-                        .is_some_and(|layer| layer == &format!("profile:{name}"))
-                        || merges.iter().any(|(record_path, record)| {
-                            let record_path: &str = record_path;
-                            record.winner.priority == MergePriority::Profile
-                                && profile_name(&record.winner.label) == name.as_str()
-                                && (record_path == path.as_str()
-                                    || record_path.starts_with(prefix.as_str()))
-                        });
-                    if active {
-                        cover_value(
-                            module,
-                            *child,
-                            &path,
-                            &path,
-                            true,
-                            true,
-                            &mut map,
-                            &mut memo,
-                            &mut visiting,
-                            profile,
-                            &paths,
-                            &winner_nodes,
-                            &mut seen,
-                            0,
-                        );
-                    }
-                }
+    // Profile names are sorted so two profiles introducing overlapping
+    // paths cannot race.
+    let mut profile_names: Vec<(&String, &NodeId)> = module.profiles.iter().collect();
+    profile_names.sort_by(|a, b| a.0.cmp(b.0));
+    let mut field_covers: Vec<(NodeId, String)> = Vec::new();
+    for (name, root) in profile_names {
+        if map.truncated {
+            break;
+        }
+        let Some(fields) = table_fields(module, *root) else {
+            continue;
+        };
+        for (key, child) in fields {
+            let path = key.clone();
+            let prefix = format!("{path}.");
+            let active = layers
+                .get(&path)
+                .is_some_and(|layer| layer == &format!("profile:{name}"))
+                || merges.is_some_and(|merges| {
+                    merges.iter().any(|(record_path, record)| {
+                        let record_path: &str = record_path;
+                        record.winner.priority == MergePriority::Profile
+                            && profile_name(&record.winner.label) == name.as_str()
+                            && (record_path == path.as_str()
+                                || record_path.starts_with(prefix.as_str()))
+                    })
+                });
+            if active {
+                field_covers.push((*child, path));
             }
         }
     }
+    field_covers.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+    for (child, path) in &field_covers {
+        if map.truncated {
+            break;
+        }
+        cover_value(
+            module,
+            *child,
+            path,
+            path,
+            true,
+            true,
+            &mut map,
+            &mut memo,
+            &mut visiting,
+            profile,
+            &path_map,
+            &winner_nodes,
+            &mut seen,
+            &mut deferred,
+            0,
+        );
+    }
+
     // Patch-owned paths override the composed tree node, including an
     // empty record (a positive claim). Only an applied directive (the
     // recorder marks it) prunes the subtree; a skipped W004 directive
     // leaves the base record alone. A successful Remove/Rename has no
     // value to record: pruning leaves the path uncovered (unknown),
     // never a poisoned union.
+    let mut patch_covers: Vec<(NodeId, String)> = Vec::new();
     for (path, value) in &patch_sets {
+        if map.truncated {
+            break;
+        }
         if !merges.is_none_or(|merges| merges.is_patched(path)) {
             continue;
         }
         map.prune_subtree(path);
-        let mut record = node_effects(module, *value, &mut memo, &mut visiting, profile);
+        let mut record = node_effects(module, *value, &mut memo, &mut visiting, profile, &mut map);
         if profile.is_some_and(|profile| profile.path_is_secret(path)) {
             record.set.insert(EffectSet::CONTAINS_SECRET);
         }
         map.insert_force(path, record);
+        patch_covers.push((*value, path.clone()));
+    }
+    patch_covers.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+    for (value, path) in &patch_covers {
+        if map.truncated {
+            break;
+        }
         cover_value(
             module,
             *value,
@@ -1149,9 +1293,10 @@ pub fn effect_map(
             &mut memo,
             &mut visiting,
             profile,
-            &paths,
+            &path_map,
             &winner_nodes,
             &mut seen,
+            &mut deferred,
             0,
         );
     }
@@ -1163,12 +1308,16 @@ pub fn effect_map(
             map.prune_subtree(path);
         }
     }
+
     // Fill coverage below every base root last: aliases (`alias.x`) and
-    // containers that `value_paths` itself does not descend. By now the
-    // winner-aware records (including profile-only paths and patches)
+    // containers that the value paths themselves do not descend. By now
+    // the winner-aware records (including profile-only paths and patches)
     // exist, so an alias copies the target's record instead of walking
     // its base node.
-    for (id, path) in &paths {
+    for (id, path) in &path_entries {
+        if map.truncated {
+            break;
+        }
         cover_value(
             module,
             *id,
@@ -1180,12 +1329,19 @@ pub fn effect_map(
             &mut memo,
             &mut visiting,
             profile,
-            &paths,
+            &path_map,
             &winner_nodes,
             &mut seen,
+            &mut deferred,
             0,
         );
     }
+
+    // Resolve deferred aliases once every target is known. A target that
+    // is itself deferred resolves on a later round, so a chain always
+    // ends at a known record or a final unknown, deterministically.
+    resolve_deferred_aliases(&mut map, deferred);
+
     // Losing sides: profile and base losers are walked post-hoc from
     // the module graph; include losers are `Unknown` with their source
     // attribution. A patched path's merge record is stale, so its
@@ -1196,6 +1352,9 @@ pub fn effect_map(
             map.losers_truncated = true;
         } else {
             for (path, record) in merges.iter() {
+                if map.truncated {
+                    break;
+                }
                 if record.losers_truncated {
                     map.losers_truncated = true;
                 }
@@ -1204,6 +1363,7 @@ pub fn effect_map(
                 }
                 if map.losers.len() >= MAX_EFFECT_PATHS {
                     map.losers_truncated = true;
+                    map.truncated = true;
                     break;
                 }
                 let mut losers = Vec::with_capacity(record.losers.len());
@@ -1219,12 +1379,26 @@ pub fn effect_map(
                             &mut memo,
                             &mut visiting,
                             profile,
+                            &mut map,
                         )
                     };
+                    if map.truncated {
+                        break;
+                    }
                     losers.push(LoserEffects {
                         source: redact_source(profile, source),
                         effects,
                     });
+                }
+                if map.truncated {
+                    map.losers_truncated = true;
+                    break;
+                }
+                // Charge the retained loser list against the same byte
+                // ceiling as the winner records (H2).
+                if !map.charge_bytes(loser_cost(path, &losers)) {
+                    map.losers_truncated = true;
+                    break;
                 }
                 map.losers.insert(bounded(path), losers);
             }
@@ -1235,7 +1409,102 @@ pub fn effect_map(
     if merges.is_some_and(|merges| merges.truncated()) {
         map.truncated = true;
     }
+    // A local body that displaced an include leaf stored the include's
+    // attribution but not its graph. Report it as an include loser with
+    // unknown effects; never drop the attribution and never guess (M3).
+    if !map.truncated && !map.losers_truncated {
+        'sources: for (path, sources) in &module.replaced_sources {
+            for source in sources {
+                if map.truncated {
+                    break 'sources;
+                }
+                let source = redact_source(profile, source);
+                let present = map
+                    .losers
+                    .get(path)
+                    .is_some_and(|losers| losers.iter().any(|loser| loser.source == source));
+                if present {
+                    continue;
+                }
+                if !map.losers.contains_key(path) && map.losers.len() >= MAX_EFFECT_PATHS {
+                    map.losers_truncated = true;
+                    map.truncated = true;
+                    break 'sources;
+                }
+                let mut cost = path.len().saturating_add(source.label.len());
+                cost = cost.saturating_add(source.file.as_deref().map_or(0, str::len));
+                if !map.charge_bytes(cost) {
+                    map.losers_truncated = true;
+                    break 'sources;
+                }
+                let loser = LoserEffects {
+                    source,
+                    effects: EffectsView::Unknown,
+                };
+                match map.losers.get_mut(path) {
+                    Some(losers) => losers.push(loser),
+                    None => {
+                        map.losers.insert(bounded(path), vec![loser]);
+                    }
+                }
+            }
+        }
+    }
     map
+}
+
+/// Retained bytes of one loser list: the path plus every source label and
+/// resolvable effect detail, charged against the derivation ceiling.
+fn loser_cost(path: &str, losers: &[LoserEffects]) -> usize {
+    let mut cost = path.len();
+    for loser in losers {
+        cost = cost.saturating_add(loser.source.label.len());
+        cost = cost.saturating_add(loser.source.file.as_deref().map_or(0, str::len));
+        if let EffectsView::Known(record) = &loser.effects {
+            cost = cost.saturating_add(EffectMap::record_bytes(record));
+        }
+    }
+    cost
+}
+
+/// Resolve alias edges that pointed at a path whose winner was not yet
+/// inserted. Each round resolves at least one edge that now has a known
+/// target; a cycle or a permanently unknown target stays unknown. The
+/// pending set is a BTreeSet, so the result is independent of walk order.
+fn resolve_deferred_aliases(map: &mut EffectMap, mut pending: BTreeSet<(String, String)>) {
+    let rounds = pending.len().saturating_add(1);
+    for _ in 0..rounds {
+        if pending.is_empty() || map.truncated {
+            break;
+        }
+        let mut progressed = false;
+        let mut still = BTreeSet::new();
+        for (store, source) in pending {
+            if map.records.contains_key(&store) || map.unknown.contains(&store) {
+                continue;
+            }
+            match map.view(&source) {
+                EffectsView::Known(record) => {
+                    if !record.is_empty() {
+                        map.insert(&store, record);
+                    }
+                    progressed = true;
+                }
+                EffectsView::Unknown => {
+                    still.insert((store, source));
+                }
+            }
+        }
+        pending = still;
+        if !progressed {
+            break;
+        }
+    }
+    for (store, _) in pending {
+        if !map.truncated && !map.records.contains_key(&store) && !map.unknown.contains(&store) {
+            map.unknown.insert(store);
+        }
+    }
 }
 
 /// Attach the effect record to an inspect-style report. A missing
@@ -1248,8 +1517,10 @@ pub fn attach(report: &mut serde_json::Value, map: Option<&EffectMap>, path: &st
 }
 
 /// The boundary check (design D4): a value carrying `contains-secret`
-/// crosses a serialisation boundary only as a redacted value. A missing
-/// record is an unknown effect, which also refuses.
+/// crosses a serialisation boundary only as a redacted value. The
+/// shipped surfaces report an unknown record as `"unknown"` (inspect,
+/// `why`, and the receipt); the `Unknown` arm remains for a caller that
+/// cannot represent it, but no shipped surface refuses on it alone.
 pub fn check_secret_boundary(view: &EffectsView, redacted: bool) -> Result<(), String> {
     match view {
         EffectsView::Unknown => Err(
@@ -1514,6 +1785,75 @@ mod tests {
             }
             EffectsView::Unknown => panic!("alias.y is covered"),
         }
+    }
+
+    #[test]
+    fn a_profile_alias_winner_is_deterministic_and_keeps_profile() {
+        // The profile's `t.a` is a Ref to an env alias. The winner record
+        // must keep reads-env + came-from-profile on every run, no matter
+        // which path a HashMap walk visited first (H1).
+        let module = parse(
+            "target = env.T\n\
+             t = { a = 1 }\n\
+             active_profile = \"p\"\n\
+             profile \"p\" { t = { a = target } }\n",
+        );
+        let engine = crate::eval::Engine::hermetic()
+            .with_env(HashMap::from([("T".to_string(), "v".to_string())]));
+        let (_value, _diags, layers, merges, seeds) = engine
+            .evaluate_with_layers_merges_and_seeds(&module)
+            .expect("evaluate");
+        let profile = SecretProfile::for_engine(&module, &engine, &seeds);
+        let mut answers = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            let map = effect_map(&module, &layers, Some(&merges), Some(&profile));
+            answers.insert(serde_json::to_string(&map.json_for("t.a")).expect("json"));
+        }
+        assert_eq!(
+            answers.len(),
+            1,
+            "the same document must produce one effect answer: {answers:?}"
+        );
+        let answer = answers.into_iter().next().expect("one answer");
+        let json: serde_json::Value = serde_json::from_str(&answer).expect("json");
+        let set = json["set"].as_array().expect("set");
+        assert!(
+            set.iter().any(|name| name == "reads-env"),
+            "the winner reads the env: {answer}"
+        );
+        assert!(
+            set.iter().any(|name| name == "came-from-profile"),
+            "the profile attribution survives the alias walk: {answer}"
+        );
+        assert_eq!(
+            json["came-from-profile"],
+            serde_json::json!(["p"]),
+            "the profile name is retained: {answer}"
+        );
+        assert!(
+            !answer.contains("\"unknown\""),
+            "the winner is not unknown: {answer}"
+        );
+    }
+
+    #[test]
+    fn the_derivation_stops_at_the_retained_byte_cap() {
+        // A memo entry (fixed header + one env name) is charged against
+        // the same ceiling as stored records; a tiny ceiling trips it and
+        // every path becomes unknown (H2).
+        let module = parse("a = env.PORT\n");
+        let engine = crate::eval::Engine::hermetic()
+            .with_env(HashMap::from([("PORT".to_string(), "1".to_string())]));
+        let (_value, _diags, layers, merges, _seeds) = engine
+            .evaluate_with_layers_merges_and_seeds(&module)
+            .expect("evaluate");
+        let map = effect_map_inner(&module, &layers, Some(&merges), None, 32);
+        assert!(map.is_truncated(), "a 32-byte ceiling must trip");
+        assert!(matches!(map.view("a"), EffectsView::Unknown));
+        assert_eq!(
+            map.union_json(),
+            serde_json::Value::String("unknown".to_string())
+        );
     }
 
     #[test]

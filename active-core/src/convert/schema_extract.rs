@@ -269,6 +269,7 @@ fn empty_module() -> Module {
         repeated_tables: HashMap::new(),
         body_fields: HashMap::new(),
         replaced_paths: HashSet::new(),
+        replaced_sources: Default::default(),
         depends_on: HashMap::new(),
         mode: crate::ir::Mode::Config,
         mode_marker: false,

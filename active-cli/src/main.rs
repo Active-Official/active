@@ -2043,7 +2043,7 @@ fn run_inspect(
                     .contains(active_core::effects::EffectSet::CONTAINS_SECRET)
                 {
                     let rendered = serde_json::to_string(&report["value"]).unwrap_or_default();
-                    let redacted = material.redact_text(&rendered).is_none();
+                    let redacted = material.is_redacted(&rendered);
                     active_core::effects::check_secret_boundary(
                         &active_core::effects::EffectsView::Known(record),
                         redacted,

@@ -3219,6 +3219,22 @@ impl SecretProfile {
         self.literals.redact_text(text)
     }
 
+    /// True when `text` carries every known material value only as the
+    /// opaque [`MARKER`]: an already-redacted text is not material.
+    ///
+    /// A material value that *is* the marker (a secret whose text is
+    /// `***SECRET***`) expands to itself, so the redaction source and the
+    /// input agree and the text is redacted. Raw material always changes
+    /// the text (a longer value shrinks to the marker, or a marker-free
+    /// value is replaced), so equality is an exact test rather than a
+    /// second matcher.
+    pub fn is_redacted(&self, text: &str) -> bool {
+        match self.redact_text(text) {
+            None => true,
+            Some(redacted) => redacted == text,
+        }
+    }
+
     /// Redact a dotted/indexed value path segment by segment. Each key
     /// segment is a whole authored value, so a short material key is
     /// matched exactly even though the same text embedded in a longer

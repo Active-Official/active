@@ -11902,6 +11902,74 @@ fn effects_why_shows_include_loser_effects_as_unknown() {
 }
 
 #[test]
+fn effects_marker_only_secret_passes_the_inspect_boundary() {
+    // M1: a material value that is exactly the marker is already
+    // redacted; inspect must emit it instead of a false E053 refusal.
+    let dir = trace_dir("marker-only-boundary");
+    let main = dir.join("main.active");
+    std::fs::write(&main, "a = secret(\"***SECRET***\")\n").expect("main");
+    let out = active()
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "a", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    assert_eq!(report["value"], "***SECRET***", "{report}");
+    let set = report["effects"]["set"].as_array().expect("effects set");
+    assert!(
+        set.iter().any(|name| name == "contains-secret"),
+        "the marker-only value is still material: {report}"
+    );
+}
+
+#[test]
+fn effects_why_keeps_a_displaced_include_loser() {
+    // M3: a local value that displaced an include leaf must still show
+    // the include loser with unknown effects and its attribution, while
+    // the local winner stays untainted.
+    let dir = trace_dir("why-local-shadow");
+    let lib = dir.join("lib5.active");
+    let main = dir.join("main5.active");
+    std::fs::write(&lib, "z = secret(\"z5secret\")\n").expect("lib");
+    std::fs::write(&main, "include \"lib5.active\"\nz = \"localz\"\n").expect("main");
+    let out = active()
+        .args(["why", "z"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let losers = report["losers"].as_array().expect("losers array");
+    assert_eq!(losers.len(), 1, "{report}");
+    assert_eq!(losers[0]["kind"], "include", "{report}");
+    assert_eq!(losers[0]["effects"], "unknown", "{report}");
+    assert!(
+        losers[0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lib5.active"),
+        "{report}"
+    );
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(
+        !set.iter()
+            .any(|name| name == "contains-secret" || name == "came-from-include"),
+        "the local winner must not inherit the displaced include: {report}"
+    );
+}
+
+#[test]
 fn effects_why_shows_a_base_loser_env_effects() {
     let dir = trace_dir("why-base");
     let main = dir.join("main.active");

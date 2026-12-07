@@ -10,6 +10,26 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Fix: deterministic, bounded, attribution-complete effects (L-P45 close-out)
+
+The effect derivation now walks one sorted path order and inserts every
+winner before resolving any alias, so a profile winner whose child is a
+reference keeps its `came-from-profile` attribution on every run;
+unresolved aliases are resolved in a deterministic fixed point and never
+leave a stale `unknown`. The derivation shares one retained-byte budget
+across stored records, memo entries, and loser lists, stops walking when
+the cap trips, and fails closed (`"unknown"` for every path) instead of
+retaining unbounded clones. A local value that displaces an include leaf
+now yields the include loser with `"unknown"` effects and its redacted
+source attribution, without tainting the winner.
+`SecretProfile::is_redacted` treats an already-redacted text as such, so
+`inspect` no longer refuses a secret whose material value is exactly the
+marker. `spec/effects.md` and `docs/diagnostics.md` state that an unknown
+record is reported by inspect, `why`, and the receipt; the E053 refusal
+covers only a known `contains-secret` record. Each fix carries a named
+test and a negative control; the four LOW findings remain filed as
+follow-ups.
+
 ### Fix: secret identity redaction cost and spec (L-P51 round-4 re-review)
 
 `SecretRedactor` caches its separator-spanning index (two or more bytes

@@ -104,6 +104,11 @@ pub struct Module {
     /// value (L-P09 phase 3). Deferred include merges below these paths are
     /// masked: the local value wins and the include pair is not compared.
     pub replaced_paths: std::collections::HashSet<String>,
+    /// The include sources a local body displaced at a replaced path. The
+    /// includes' graphs are not retained, but their attribution is, so
+    /// L-P45 can report each include loser as `unknown` with its source
+    /// (M3).
+    pub replaced_sources: std::collections::BTreeMap<String, Vec<crate::unify::MergeSource>>,
     /// Dependency declarations by scope table (spec/linter.md §2,
     /// C-042): `depends_on` keys holding string arrays are extracted
     /// from value fields at parse (never exported) and recorded here
@@ -320,6 +325,13 @@ impl std::fmt::Debug for Module {
                 "replaced_paths",
                 &RedactedDebug {
                     value: &self.replaced_paths,
+                    redactor: &redactor,
+                },
+            )
+            .field(
+                "replaced_sources",
+                &RedactedDebug {
+                    value: &self.replaced_sources,
                     redactor: &redactor,
                 },
             )
@@ -1048,6 +1060,7 @@ impl Module {
             repeated_tables: HashMap::new(),
             body_fields: HashMap::new(),
             replaced_paths: std::collections::HashSet::new(),
+            replaced_sources: std::collections::BTreeMap::new(),
             depends_on: HashMap::new(),
             mode: Mode::default(),
             mode_marker: false,

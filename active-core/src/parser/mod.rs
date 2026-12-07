@@ -1719,23 +1719,27 @@ impl Parser {
                         let new_file = self.module.node_files.get(&inc_node).cloned();
                         let old_local = old_file.is_none() || old_file.as_ref() == current.as_ref();
                         let new_local = new_file.is_none() || new_file.as_ref() == current.as_ref();
+                        let full = if self.current_path.is_empty() {
+                            child_path.clone()
+                        } else {
+                            format!("{}.{}", self.path_str(), child_path)
+                        };
                         if !old_local && new_local {
                             // Local beats Include: replace the included
                             // leaf; its pending (if any) is skipped because
-                            // the tree no longer holds its candidate.
+                            // the tree no longer holds its candidate. Keep
+                            // the displaced include's attribution for the
+                            // effect loser (L-P45 M3).
                             if let Some(Node::Table { fields }) = self.module.get_mut(existing) {
                                 fields.insert(key, inc_node);
                             }
                             self.module.add_edge(inc_node, existing);
-                            let full = if self.current_path.is_empty() {
-                                child_path.clone()
-                            } else {
-                                format!("{}.{}", self.path_str(), child_path)
-                            };
-                            self.module.replaced_paths.insert(full);
+                            self.record_replaced_include(&full, old);
                         } else if old_local && !new_local {
                             // Include never overrides local: keep the
-                            // earlier local value.
+                            // earlier local value, and retain the displaced
+                            // include source for the effect loser (M3).
+                            self.record_replaced_include(&full, inc_node);
                         } else {
                             self.record_local_pending(old, inc_node, &child_path);
                         }
@@ -1770,6 +1774,23 @@ impl Parser {
             }
         }
         self.module.include_sources = sources;
+    }
+
+    /// Remember an include value a local body displaced. The include's
+    /// graph is not retained, but its attribution is, so L-P45 can report
+    /// the include loser as `unknown` with its source (M3). Several
+    /// includes can lose at one path; each source is kept once.
+    fn record_replaced_include(&mut self, path: &str, include: NodeId) {
+        let source = self.merge_source(include);
+        self.module.replaced_paths.insert(path.to_string());
+        let sources = self
+            .module
+            .replaced_sources
+            .entry(path.to_string())
+            .or_default();
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
     }
 
     /// Source identity for an included value. The document spelling from
@@ -3918,8 +3939,16 @@ impl Parser {
                             // evaluator compares them and reports E046.
                             self.record_merge(local_id, inc_id, key);
                         }
+                    } else {
+                        // The include's scalar lost to local table
+                        // content; retain its attribution (M3).
+                        self.record_replaced_include(key, inc_id);
                     }
                 }
+            } else {
+                // The include's value lost to a local value; retain its
+                // attribution for the effect loser (M3).
+                self.record_replaced_include(key, inc_id);
             }
             return;
         };
@@ -3941,6 +3970,10 @@ impl Parser {
                 } else {
                     self.record_merge(local_id, inc_id, key);
                 }
+            } else {
+                // The included table lost to a local scalar; retain its
+                // attribution for the effect loser (M3).
+                self.record_replaced_include(key, inc_id);
             }
             return;
         };
@@ -3991,6 +4024,10 @@ impl Parser {
                             } else {
                                 self.record_merge(sub_local, *v, &child);
                             }
+                        } else {
+                            // The include's leaf lost to local content;
+                            // retain its attribution (M3).
+                            self.record_replaced_include(&child, *v);
                         }
                         continue;
                     }
@@ -4074,6 +4111,10 @@ impl Parser {
                             } else {
                                 self.record_merge(sub_local, *v, &child);
                             }
+                        } else {
+                            // The include's leaf lost to local content;
+                            // retain its attribution (M3).
+                            self.record_replaced_include(&child, *v);
                         }
                         continue;
                     }

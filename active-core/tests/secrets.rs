@@ -175,6 +175,36 @@ fn redaction_markers_are_opaque_and_stable() {
 }
 
 #[test]
+fn a_material_value_that_is_the_marker_is_already_redacted() {
+    // M1: a secret whose text is exactly the marker must pass a boundary
+    // that already renders the marker, while raw material still refuses.
+    let module = parse(
+        "a = secret(\"***SECRET***\")\nb = secret(\"hunter2-material\")\n",
+        "marker-only",
+    )
+    .expect("must parse");
+    let engine = Engine::new();
+    let (_, _diags, seeds) = engine.evaluate_with_seeds(&module).expect("must evaluate");
+    let profile = active_core::secret::SecretProfile::for_engine(&module, &engine, &seeds);
+    assert!(
+        profile.is_redacted("***SECRET***"),
+        "the marker itself is not raw material"
+    );
+    assert!(
+        profile.is_redacted("prefix ***SECRET*** suffix"),
+        "markers stay opaque"
+    );
+    assert!(
+        !profile.is_redacted("hunter2-material"),
+        "raw material must not pass"
+    );
+    assert!(
+        !profile.is_redacted("prefix hunter2-material suffix"),
+        "embedded raw material must not pass"
+    );
+}
+
+#[test]
 fn blob_media_diagnostics_and_inspection_redact_material() {
     use std::collections::HashMap;
     let src = "schema = { f = Blob(media_type = \"image/png\") }\nm = env.BLOB_MEDIA\nk = secret(m)\nf = blob(m, \"data\")\n";

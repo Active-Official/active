@@ -468,11 +468,11 @@ impl EffectMap {
         self.authoritative.contains(path)
     }
 
-    /// Attach an include's provenance to an existing non-empty alias
-    /// record. An alias's effects are its base target's effects: the
-    /// include identity comes from the base path (`module.include_sources`),
-    /// never from the target's winner-aware record. An empty base record
-    /// stays empty, a positive "no effects" claim (Bud round 3, A/B).
+    /// Attach an include's provenance to an alias record. An alias's
+    /// effects are its base target's effects: the include identity comes
+    /// from the base path (`module.include_sources`), never from the
+    /// target's winner-aware record. An empty base with a covering include
+    /// source gains an include-only record (Bud round 4, option a).
     fn union_include_source(
         &mut self,
         store_path: &str,
@@ -836,8 +836,20 @@ fn cover_value(
             if profile_source {
                 record.set.insert(EffectSet::CAME_FROM_PROFILE);
             }
-            if include_source_at(module, source_path).is_some() {
-                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+            // A profile winner at this path owns the record; an include
+            // there is a loser and must not taint the winner (L-P45-F1).
+            // The patch-descendant case is a filed residual.
+            // A profile winner at this path owns the record; an include
+            // there is a loser and must not taint the winner (L-P45-F1).
+            // The patch-descendant case is a filed residual.
+            if !profile_source {
+                if let Some(source) = include_source_at(module, source_path) {
+                    record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                    record.includes.insert(bounded(&redact_label(
+                        profile,
+                        include_label(&source.label),
+                    )));
+                }
             }
             if profile.is_some_and(|profile| profile.path_is_secret(source_path)) {
                 record.set.insert(EffectSet::CONTAINS_SECRET);
@@ -1585,9 +1597,11 @@ fn loser_cost(path: &str, losers: &[LoserEffects]) -> usize {
 
 /// Resolve alias edges whose base record may appear after the walk. The
 /// base model never copies the target's winner-aware record: a resolved
-/// non-empty base record only gains the include identity from its base
-/// path, and an empty base stays a covered empty claim. The pending set
-/// is a BTreeSet, so the result is independent of walk order.
+/// record only gains the include identity from its base path, a deferred
+/// empty base with a covering include source gains an include-only record
+/// (option a), and an empty base without one stays a covered empty claim.
+/// The pending set is a BTreeSet, so the result is independent of walk
+/// order.
 fn resolve_deferred_aliases(
     map: &mut EffectMap,
     module: &Module,

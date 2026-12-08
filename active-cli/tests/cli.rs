@@ -12364,6 +12364,14 @@ fn effects_inspect_direct_include_array_element_carries_include() {
         set.iter().any(|name| name == "came-from-include"),
         "the direct element path keeps its container's include identity: {report}"
     );
+    assert!(
+        report["effects"]["came-from-include"]
+            .as_array()
+            .expect("include labels")
+            .iter()
+            .any(|label| label.as_str().unwrap_or("").contains("lib.active")),
+        "the direct element carries the include label: {report}"
+    );
 }
 
 #[test]
@@ -12417,6 +12425,141 @@ fn effects_why_alias_keeps_include_provenance_under_a_patch() {
             .expect("winner set")
             .is_empty(),
         "the patched literal has no effects: {patched}"
+    );
+}
+
+#[test]
+fn effects_inspect_profile_array_does_not_inherit_include() {
+    // L-P45-F1: a profile winner owns the element; the include is a
+    // loser and must not taint it.
+    let dir = trace_dir("profile-array-no-include");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = [env.T]\n").expect("lib");
+    std::fs::write(
+        &main,
+        "include \"lib.active\"\nactive_profile = \"prod\"\nprofile \"prod\" { t = [\"p\"] }\n",
+    )
+    .expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "t[0]", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    assert_eq!(
+        report["effects"]["set"].as_array().expect("effects set"),
+        &vec![serde_json::json!("came-from-profile")],
+        "the profile winner does not inherit the include loser: {report}"
+    );
+}
+
+#[test]
+fn effects_inspect_profile_array_of_tables_does_not_inherit_include() {
+    let dir = trace_dir("profile-array-table-no-include");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = [{ b = env.T }]\n").expect("lib");
+    std::fs::write(
+        &main,
+        "include \"lib.active\"\nactive_profile = \"prod\"\nprofile \"prod\" { t = [{ b = \"p\" }] }\n",
+    )
+    .expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "t[0].b", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    assert_eq!(
+        report["effects"]["set"].as_array().expect("effects set"),
+        &vec![serde_json::json!("came-from-profile")],
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_inspect_profile_nested_array_does_not_inherit_include() {
+    let dir = trace_dir("profile-nested-array-no-include");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = { arr = [env.T] }\n").expect("lib");
+    std::fs::write(
+        &main,
+        "include \"lib.active\"\nactive_profile = \"prod\"\nprofile \"prod\" { t = { arr = [\"p\"] } }\n",
+    )
+    .expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "t.arr[0]", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    assert_eq!(
+        report["effects"]["set"].as_array().expect("effects set"),
+        &vec![serde_json::json!("came-from-profile")],
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_envelope_receipt_excludes_a_profile_won_include_array() {
+    // L-P45-F1: the false include bit must not reach the v2 receipt union.
+    let dir = trace_dir("receipt-profile-array");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    let envelope = dir.join("envelope.json");
+    std::fs::write(&lib, "t = [env.T]\n").expect("lib");
+    std::fs::write(
+        &main,
+        "active_mode = \"data\"\ninclude \"lib.active\"\nactive_profile = \"prod\"\nprofile \"prod\" { t = [\"p\"] }\n",
+    )
+    .expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["eval", "--envelope"])
+        .arg(&envelope)
+        .arg(&main)
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(&envelope).expect("envelope");
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes).expect("envelope json");
+    let set = receipt["receipt"]["effects"]["set"]
+        .as_array()
+        .expect("receipt effects");
+    assert!(
+        !set.iter().any(|name| name == "came-from-include"),
+        "the include loser must not reach the receipt: {receipt}"
+    );
+    assert!(
+        set.iter().any(|name| name == "came-from-profile"),
+        "{receipt}"
     );
 }
 

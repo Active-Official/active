@@ -178,6 +178,20 @@ fn include_label(label: &str) -> &str {
         .unwrap_or(label)
 }
 
+/// The include source covering `path`: the longest key in
+/// `module.include_sources` that `contracts::path_matches` accepts.
+/// `include_sources` is built from value paths, which do not descend
+/// arrays; a container key covers its elements (spec §2.2). Longest wins
+/// so a nested include outranks its parent (Bud round 4, M-1).
+fn include_source_at<'a>(module: &'a Module, path: &str) -> Option<&'a MergeSource> {
+    module
+        .include_sources
+        .iter()
+        .filter(|(candidate, _)| contracts::path_matches(candidate, path))
+        .max_by_key(|(candidate, _)| candidate.len())
+        .map(|(_, source)| source)
+}
+
 fn bounded(text: &str) -> String {
     if text.len() <= MAX_DETAIL_BYTES {
         return text.to_string();
@@ -468,9 +482,6 @@ impl EffectMap {
         let Some(existing) = self.records.get(store_path) else {
             return true;
         };
-        if existing.is_empty() {
-            return true;
-        }
         let label = bounded(&redact_label(profile, include_label(&source.label)));
         let mut labels = Vec::new();
         let mut overflow = false;
@@ -773,7 +784,7 @@ fn loser_effects(
             let mut record = node_effects(module, node, memo, visiting, profile, map);
             // A base loser that came from an include carries the include
             // identity of that base path (Bud round 3).
-            if let Some(source) = module.include_sources.get(path) {
+            if let Some(source) = include_source_at(module, path) {
                 record.set.insert(EffectSet::CAME_FROM_INCLUDE);
                 record.includes.insert(bounded(&redact_label(
                     profile,
@@ -825,7 +836,7 @@ fn cover_value(
             if profile_source {
                 record.set.insert(EffectSet::CAME_FROM_PROFILE);
             }
-            if module.include_sources.contains_key(source_path) {
+            if include_source_at(module, source_path).is_some() {
                 record.set.insert(EffectSet::CAME_FROM_INCLUDE);
             }
             if profile.is_some_and(|profile| profile.path_is_secret(source_path)) {
@@ -845,27 +856,27 @@ fn cover_value(
         // target is post-evaluation and does not re-resolve the alias.
         // The base record is reused when present, otherwise derived from
         // the base node. Include provenance comes from the base identity
-        // only, and an empty base stays empty (Bud round 3, A/B).
+        // (the longest covering key) and attaches even to an empty base
+        // (Bud round 4, option a).
         let mut record = match map.records.get(store_path) {
             Some(existing) => existing.clone(),
             None => node_effects(module, id, memo, visiting, profile, map),
         };
-        if !record.is_empty() {
-            if let Some(source) = module.include_sources.get(source_path) {
-                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
-                record.includes.insert(bounded(&redact_label(
-                    profile,
-                    include_label(&source.label),
-                )));
-            }
-            map.insert(store_path, record);
-        } else if !map.records.contains_key(store_path)
-            && module.include_sources.contains_key(source_path)
-        {
-            // The base is empty now; a later phase could still insert a
-            // record at this path. Defer only the include union, never a
-            // winner copy.
+        let base_empty = record.is_empty();
+        let source = include_source_at(module, source_path);
+        if let Some(source) = source {
+            record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+            record.includes.insert(bounded(&redact_label(
+                profile,
+                include_label(&source.label),
+            )));
+        }
+        if base_empty && source.is_some() {
+            // An include-only record is deferred so the resolver inserts
+            // it after every base record exists; never a winner copy.
             deferred.insert((store_path.to_string(), source_path.to_string()));
+        } else if !record.is_empty() {
+            map.insert(store_path, record);
         }
     }
     match module.get(id) {
@@ -1146,7 +1157,7 @@ fn effect_map_inner(
                     .is_none_or(|(_, record)| record.winner.priority == MergePriority::Include),
             };
         if include_winner {
-            if let Some(source) = module.include_sources.get(path) {
+            if let Some(source) = include_source_at(module, path) {
                 record.set.insert(EffectSet::CAME_FROM_INCLUDE);
                 record.includes.insert(bounded(&redact_label(
                     profile,
@@ -1198,7 +1209,7 @@ fn effect_map_inner(
             !merges.truncated()
                 && deepest_merge(merges, path)
                     .is_some_and(|(record_path, _)| !merges.is_patched(record_path))
-        }) || module.include_sources.contains_key(path)
+        }) || include_source_at(module, path).is_some()
             || layers.contains_key(path);
         if winner_owned {
             map.mark_authoritative(path);
@@ -1594,12 +1605,23 @@ fn resolve_deferred_aliases(
             if map.unknown.contains(&store) || map.is_authoritative(&store) {
                 continue;
             }
-            if let Some(record) = map.records.get(&store) {
-                if !record.is_empty() {
-                    if let Some(include) = module.include_sources.get(&source) {
-                        map.union_include_source(&store, profile, include);
-                    }
+            if map.records.contains_key(&store) {
+                if let Some(include) = include_source_at(module, &source) {
+                    map.union_include_source(&store, profile, include);
                 }
+                progressed = true;
+                continue;
+            }
+            if let Some(include) = include_source_at(module, &source) {
+                // Option (a): an empty base with include provenance gains
+                // an include-only record instead of staying covered-empty.
+                let mut record = EffectRecord::empty();
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                record.includes.insert(bounded(&redact_label(
+                    profile,
+                    include_label(&include.label),
+                )));
+                map.insert(&store, record);
                 progressed = true;
                 continue;
             }
@@ -1610,8 +1632,8 @@ fn resolve_deferred_aliases(
             break;
         }
     }
-    // No record at a deferred store means the base has no effects: that
-    // is a covered empty claim, never a copied winner and never a stale
+    // No record and no include source means the base has no effects: a
+    // covered empty claim, never a copied winner and never a stale
     // unknown. A store the walk did not cover already reads Unknown.
 }
 

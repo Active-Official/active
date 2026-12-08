@@ -12157,9 +12157,10 @@ fn effects_why_alias_uses_the_base_env_not_a_profile_secret() {
 }
 
 #[test]
-fn effects_why_alias_with_a_plain_base_stays_empty() {
-    // Direction B: a plain base value stays a positive empty claim; the
-    // profile winner's secret does not appear.
+fn effects_why_alias_plain_base_carries_include_identity() {
+    // Direction B (Bud round 4, option a): a plain base value carries the
+    // include identity of its base path; the profile winner's secret does
+    // not appear.
     let dir = trace_dir("why-alias-base-b");
     let lib = dir.join("lib.active");
     let main = dir.join("main.active");
@@ -12182,9 +12183,23 @@ fn effects_why_alias_with_a_plain_base_stays_empty() {
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
     let set = report["effects"]["set"].as_array().expect("winner set");
+    assert_eq!(
+        set,
+        &vec![serde_json::json!("came-from-include")],
+        "the plain base carries only its include identity: {report}"
+    );
     assert!(
-        set.is_empty(),
-        "the base plain value has no effects: {report}"
+        report["effects"]["came-from-include"]
+            .as_array()
+            .expect("include labels")
+            .iter()
+            .any(|label| label.as_str().unwrap_or("").contains("lib.active")),
+        "{report}"
+    );
+    assert!(
+        !set.iter()
+            .any(|name| name == "contains-secret" || name == "came-from-profile"),
+        "the profile winner does not flow through the alias: {report}"
     );
     let out = active()
         .args(["eval", "--path", "a"])
@@ -12231,8 +12246,8 @@ fn effects_why_alias_keeps_include_provenance_without_a_profile() {
 }
 
 #[test]
-fn effects_why_alias_plain_base_stays_empty_without_a_profile() {
-    // Control for direction B with the profile unselected.
+fn effects_why_alias_plain_base_carries_include_identity_without_a_profile() {
+    // Control for direction B with the profile unselected (option a).
     let dir = trace_dir("why-alias-base-b-noprofile");
     let lib = dir.join("lib.active");
     let main = dir.join("main.active");
@@ -12250,12 +12265,158 @@ fn effects_why_alias_plain_base_stays_empty_without_a_profile() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    assert_eq!(
+        report["effects"]["set"].as_array().expect("winner set"),
+        &vec![serde_json::json!("came-from-include")],
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_inspect_alias_to_an_include_array_carries_include() {
+    // M-1: the array container's include identity covers its elements.
+    let dir = trace_dir("inspect-alias-array");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = [env.T]\n").expect("lib");
+    std::fs::write(&main, "include \"lib.active\"\na = t\n").expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "a[0]", "--format", "json"])
+        .output()
+        .expect("run active");
     assert!(
-        report["effects"]["set"]
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    let set = report["effects"]["set"].as_array().expect("effects set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "the array element keeps its container's include identity: {report}"
+    );
+    assert!(
+        report["effects"]["came-from-include"]
+            .as_array()
+            .expect("include labels")
+            .iter()
+            .any(|label| label.as_str().unwrap_or("").contains("lib.active")),
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_inspect_alias_to_an_include_array_of_tables_carries_include() {
+    // M-1: the longest covering key still covers a nested array element.
+    let dir = trace_dir("inspect-alias-array-table");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = [{ b = env.T }]\n").expect("lib");
+    std::fs::write(&main, "include \"lib.active\"\na = t\n").expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "a[0].b", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    let set = report["effects"]["set"].as_array().expect("effects set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "{report}"
+    );
+}
+
+#[test]
+fn effects_inspect_direct_include_array_element_carries_include() {
+    // M-1 direct case: the element path itself, with no alias.
+    let dir = trace_dir("inspect-direct-array");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = [env.T]\n").expect("lib");
+    std::fs::write(&main, "include \"lib.active\"\n").expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["inspect", "--from"])
+        .arg(&main)
+        .args(["--path", "t[0]", "--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    let set = report["effects"]["set"].as_array().expect("effects set");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "the direct element path keeps its container's include identity: {report}"
+    );
+}
+
+#[test]
+fn effects_why_alias_keeps_include_provenance_under_a_patch() {
+    // A patch at the target changes the value but never flows through
+    // the alias's base-derived effects; the patched path itself is clean.
+    let dir = trace_dir("why-alias-patched-target");
+    let lib = dir.join("lib.active");
+    let main = dir.join("main.active");
+    std::fs::write(&lib, "t = { b = env.T }\n").expect("lib");
+    std::fs::write(
+        &main,
+        "include \"lib.active\"\n@patch(\"t.b\", \"patched\")\na = t.b\n",
+    )
+    .expect("main");
+    let out = active()
+        .env("T", "envvalue")
+        .args(["why", "a"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    let set = report["effects"]["set"].as_array().expect("winner set");
+    assert!(set.iter().any(|name| name == "reads-env"), "{report}");
+    assert!(
+        set.iter().any(|name| name == "came-from-include"),
+        "{report}"
+    );
+    let out = active()
+        .env("T", "envvalue")
+        .args(["why", "t.b"])
+        .arg(&main)
+        .args(["--format", "json"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let patched: serde_json::Value = serde_json::from_slice(&out.stdout).expect("why json");
+    assert!(
+        patched["effects"]["set"]
             .as_array()
             .expect("winner set")
             .is_empty(),
-        "{report}"
+        "the patched literal has no effects: {patched}"
     );
 }
 

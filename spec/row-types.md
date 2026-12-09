@@ -1,6 +1,6 @@
 # Row types for open/closed tables (L-P43)
 
-Status: **normative specification, R3** — the design deliverable of Relay 10
+Status: **normative specification, R4** — the design deliverable of Relay 10
 Phase E1. It gives the schema layer's `closed` flag a row-type account so
 that L-P09's unification has a type rule to follow. The implementation
 stays boolean flags in v1; §5 says why, and §4 maps every existing flag
@@ -12,9 +12,9 @@ in §8):
 
 > - **L-P43 — PROPOSAL (steal): row types for open/closed tables.** Row polymorphism is the type-theoretic account of "this table has at least these keys, maybe more" (open) vs "exactly these keys" (closed). Active's `closed` flag is a boolean; row types would make open-vs-closed *compositional* (merging two open tables, closing a table, extending a closed table are all typed operations). Proposal: adopt row-type semantics for the schema layer's *specification* (even if the implementation stays boolean flags initially) so that L-P09's unification has a type rule to follow. *Value: medium (mostly conceptual hygiene). Effort: low (spec) → medium (implementation). Order: research track, with L-P09.*
 
-Anchor: SOLID HEAD `20aec5f7` ("docs: row-type specification
-corrections (L-P43)"). L-P09 commits `d4374e61` (unification core) and
-`538c7383` (migration audit / release notes) are ancestors of HEAD.
+Anchor: SOLID HEAD `2f9b009b` ("docs: row-type specification
+corrections round 3 (L-P43)"). L-P09 commits `d4374e61` (unification core)
+and `538c7383` (migration audit / release notes) are ancestors of HEAD.
 
 Revision history:
 
@@ -23,6 +23,7 @@ Revision history:
 | R1 | 2026-12-07 | First spec at HEAD 7949d34f. |
 | R2 | 2026-12-08 | Bud's corrections: writable examples (`a = Int`), both merge directions by priority, schema merge separated from value unification, one check-point statement, inventory recounted, root metadata exemption and v1 flat scope, exercisable vectors, gate-0 evidence. |
 | R3 | 2026-12-08 | Bud's round-2 findings: corrupted header repaired and the verbatim quote restored with `→`; §1 metalanguage-vs-writable convention stated once and every example probed; §2 include/include cascade stated with probe evidence and every E046-from-schema-merge claim removed; §3 keeps schema merge and value unification separate; §4 inventory recounted at 20aec5f7 (line-hits vs occurrences, scope and every exclusion justified, dispositions per hit class, self count corrected); §5 rejection list completed; §6 vector kinds aligned to the manifest legend and 0135 split into single-direction vectors; §7 negative controls fully specified; §8 gate-0 quote restored verbatim; §9–§11 added (open questions, rejected alternatives, citations). |
+| R4 | 2026-12-08 | Bud's round-3 findings: §6.5 corpus verdicts re-probed and corrected (a schema-field disagreement resolves by priority with no rejection, and closed-table extension is a row-layer T005 with no unification opinion); §3 obligation restated as "no layer swallows another's rejection"; §4 inventory recounted at 2f9b009b (76/701/777, whole tree 239/1455/1568, self row 73/92) and the self-count convention stated; §5.5 field-metadata set completed (`removed_in`, leaf-level `deprecated`, Blob-only and Enum-only arguments); §6.3 auxiliary include fixtures specified; §5.7 comment names the merge site and no longer implies a mandatory edit; §10 rejection list completed (R-8, R-9); §2 type rules use the metalanguage `:`; §8 cross-reference fixed; §1 diagnostics quoted with backticks and the full diagnostic sets; anchor moved to 2f9b009b. |
 
 ---
 
@@ -65,9 +66,9 @@ Two writable forms are **not** rows and are rejected by the parser:
 
 | Writable input | Probe result |
 |---|---|
-| `schema = { t = Table { name = Type } }` | rc 1, **E020** `unknown schema type 'Type'` (a table element must be `name = <known type>`) |
-| `schema = { t = Table { a: Int } }` | rc 1, **E001** `expected Assign, found Colon` **plus E020** `expected a schema entry ('name = Type')` |
-| `schema = { t = Table { a = Int, closed = "yes" } }` | rc 1, **E020** `closed must be true or false` (`spec/grammar.md:543`) |
+| `schema = { t = Table { name = Type } }` | rc 1, **E020** ``unknown schema type `Type` `` (a table element must be `name = <known type>`) |
+| `schema = { t = Table { a: Int } }` | rc 1, **E001** `expected Assign, found Colon`, then **E020** ``expected a schema entry (`name = Type`)``, then **E001** `expected Assign, found RBrace` (three diagnostics) |
+| `schema = { t = Table { a = Int, closed = "yes" } }` | rc 1, **E020** `closed must be true or false`, then **E020** ``expected a schema entry (`name = Type`)`` (`spec/grammar.md:543`) |
 
 IR and type sites: a schema table is `Node::SchemaTable { fields, closed,
 meta }` (the `SchemaTable` variant in `active-core/src/ir.rs`; the
@@ -107,7 +108,7 @@ probed in §2.4.
 ### 2.2 (a) Merge two open tables
 
 ```
-Γ ⊢ { a = τ₁ | ρ₁ } + { b = τ₂ | ρ₂ } ⇒ { a = τ₁, b = τ₂ | ρ₃ }
+Γ ⊢ { a: τ₁ | ρ₁ } + { b: τ₂ | ρ₂ } ⇒ { a: τ₁, b: τ₂ | ρ₃ }
 ```
 
 Schema layer: fields union by `MergePriority`; the result stays open
@@ -125,7 +126,7 @@ Schema layer: fields union by `MergePriority`; the result stays open
 
 ### 2.3 (b) Close, (c) extend, (d) open + closed
 
-**(b) Close.** `Γ ⊢ { a = τ | ρ } ⇒ { a = τ }`. Sets `closed = true`.
+**(b) Close.** `Γ ⊢ { a: τ | ρ } ⇒ { a: τ }`. Sets `closed = true`.
 Always allowed; **idempotent** — closing a closed table is rc 0.
 
 - Probe: a closed schema defined by an include and again locally
@@ -133,7 +134,7 @@ Always allowed; **idempotent** — closing a closed table is rc 0.
   true } }`, both closed), `t = { a = 1 }`. Result: rc 0, `OK`.
 - Violation behaviour: none.
 
-**(c) Extend a closed table.** `Γ ⊢ { a = τ } + { b = σ } = ✗` at the
+**(c) Extend a closed table.** `Γ ⊢ { a: τ } + { b: σ } = ✗` at the
 **validation** layer: **T005**, message `schema violation at '<path>':
 unexpected key '<key>' in closed table`, exit 1
 (`spec/validation.md:253-260`; code emitted at
@@ -149,8 +150,8 @@ schema.
 merge is **not commutative**; the flag follows the priority winner:
 
 ```
-Γ ⊢ { a = τ | ρ } + { b = σ }      ⇒ { a = τ, b = σ }      (open is the include; closed is local)   ← stays closed
-Γ ⊢ { a = τ }      + { b = σ | ρ } ⇒ { a = τ, b = σ | ρ }  (closed is the include; open is local)   ← stays open
+Γ ⊢ { a: τ | ρ } + { b: σ }      ⇒ { a: τ, b: σ }      (open is the include; closed is local)   ← stays closed
+Γ ⊢ { a: τ }      + { b: σ | ρ } ⇒ { a: τ, b: σ | ρ }  (closed is the include; open is local)   ← stays open
 ```
 
 - Probe (closed include, open local): `include "lib.active"` with a
@@ -227,12 +228,14 @@ invent one. Enforcement is split across three sites:
 | Validation | `validate_table`, `active-core/src/validate.rs:1108` | Enforces the closed-table rule as **T005** (`:1452` message, `:1476`/`:2053`/`:2183` code sites). |
 | Value unification | `unify`, `active-core/src/unify.rs:1074` (`MergePriority` `:288-293`, `merge_agree` `:1398`) | Equal-priority value conflicts → **E046**. |
 
-The row spec's obligation is that these three agree. A row rule that
-passes while validation fails on the same input, or the reverse, is a
-defect. The differential test **T-E5** (`row_check_agrees_with_unification`)
-compares the **row verdict** (schema merge + validation) with the
-**unification outcome** (equal-priority conflict or winner) over the
-corpus defined in §6.3, and asserts they agree on every case.
+The row spec's obligation is that these sites never contradict on a
+document: the document is rejected when at least one layer rejects, and
+no layer's rejection is swallowed by another. A rule that passes while
+another layer rejects on the same input is a defect. The differential
+test **T-E5** (`row_check_agrees_with_unification`) runs each document in
+the corpus of §6.5 through the single reference entry point and asserts
+the observed verdict equals the pinned verdict, including which layer
+supplies the rejection.
 
 ---
 
@@ -251,13 +254,24 @@ so a line with two matches counts once as a line-hit and twice as
 occurrences. Both are reported because the earlier revision gave only
 line-hits and a stale count.
 
-At HEAD `20aec5f7`:
+At HEAD `2f9b009b`:
 
 | Set | Files | Line-hits | Occurrences |
 |---|---|---|---|
-| Whole tree | 239 | 1421 | 1525 |
-| **In scope** (`active-core/src`, `spec`, `docs`, `active-cli`) | **76** | **667** | **734** |
+| Whole tree | 239 | 1455 | 1568 |
+| **In scope** (`active-core/src`, `spec`, `docs`, `active-cli`) | **76** | **701** | **777** |
 | Excluded (complement) | 163 | 754 | 791 |
+
+**Method and the self-count convention.** Counts come from
+`git grep -c closed 2f9b009b -- <roots>` (line-hits) and
+`git grep -o closed 2f9b009b -- <roots>` (occurrences); the commands are
+recorded in §8. Every row is taken at HEAD `2f9b009b`, the last
+committed revision. That revision is the predecessor of this document,
+so **the self row (`spec/row-types.md`) is the count in the committed R3
+document, not in this in-flight revision**; using one revision for every
+row is the only reproducible choice. R3 reported in-scope 667/734 and a
+self row of 39/49; the first counted the predecessor for the self row and
+the second was the R2 document's count. Both are corrected here.
 
 **Dispositions per hit class.** Every in-scope line was read and
 classified by hand (not by a lexical regex, which over-counts English
@@ -265,8 +279,11 @@ idioms as flag use):
 
 | Class | Line-hits |
 |---|---|
-| Flag-bearing (the schema flag, its merge, or a site that consumes the parsed flag) | 406 |
+| Flag-bearing (the schema flag, its merge, or a site that consumes the parsed flag) | 440 |
 | English-only (the word `closed` in prose: "closing quote", "fails closed", "closed over", "closing brace") | 261 |
+
+The two classes sum to the 701 in-scope line-hits. R3's 406/261 summed
+its 667 total, which counted the predecessor document for the self row.
 
 By file: 13 files are flag-only, 46 are English-only, 17 are mixed. The
 per-file table below lists all 76 in-scope files.
@@ -340,7 +357,7 @@ per-file table below lists all 76 in-scope files.
 | `spec/registry.md` | 1 | 1 | 0 | 1 | english |
 | `spec/repair.md` | 1 | 1 | 0 | 1 | english |
 | `spec/reproducibility.md` | 7 | 7 | 0 | 7 | english |
-| `spec/row-types.md` | 39 | 49 | 39 | 0 | flag |
+| `spec/row-types.md` | 73 | 92 | 73 | 0 | flag |
 | `spec/schema-evolution.md` | 9 | 13 | 9 | 0 | flag |
 | `spec/schema-extensions.md` | 3 | 3 | 2 | 1 | mixed |
 | `spec/schema-library.md` | 1 | 1 | 1 | 0 | flag |
@@ -351,9 +368,9 @@ per-file table below lists all 76 in-scope files.
 | `spec/validation.md` | 9 | 10 | 7 | 2 | mixed |
 
 The self row (`spec/row-types.md`) is counted **flag-bearing** because it
-is the spec of the flag itself. Its live count is **39 line-hits / 49
-occurrences**; the R2 figure of 41 was taken before this revision and is
-corrected here.
+is the spec of the flag itself. Its count at HEAD `2f9b009b` is **73
+line-hits / 92 occurrences** (the committed R3 document, per the
+convention above).
 
 **Disposition of the flag across the scope.** None of these sites is
 deprecated, and this design changes no code. The one parser site
@@ -429,17 +446,28 @@ The complete rejection list for v1; §10 gives the rationale per entry.
    evaluates to the same value as before (`spec/validation.md:278`),
    pinned by T-E6.
 5. **No change to field metadata.** The full set of schema arguments is
-   unchanged: `min`, `max`, `min_len`, `max_len`, `pattern`, `format`,
-   `media_type`, `max_size`, `description`, `descriptions`, `requires`,
-   `default` (field-level), plus `deprecated` (type-level). See
-   `spec/grammar.md:500-511`. (The R2 document listed only
-   `min, max, pattern, requires, default`; that list was incomplete.)
+   unchanged (`spec/grammar.md:500-511`; the `Blob` arguments at
+   `:471-472`): `Int`/`Float` and `Duration`/`Bytes` take `min`, `max`,
+   `default`; `String` takes `min_len`, `max_len`, `pattern`, `format`,
+   `default`; `Bool`/`Null`/`Secret`/`Any` take `default`; `Enum` takes
+   positional members plus the `Enum`-only `descriptions`; `Array` takes
+   only `<T>`; `Table` takes only `{...}` plus the reserved
+   `closed = true`; `Blob` adds `media_type`, `max_size`; every type
+   accepts `description` and `requires`; every leaf accepts the
+   leaf-level `deprecated`; evolution metadata accepts `removed_in`.
+   (R2 listed only `min, max, pattern, requires, default`; R3 added the
+   rest but omitted `removed_in`, labelled `deprecated` type-level when
+   it is leaf-level, and left the `Blob`-only and `Enum`-only arguments
+   unqualified. All are corrected here.)
 6. **No non-flat rows.** Nested rows, `Array<Table>`, and `OneOf`
    branches are outside v1 (§4).
-7. **No mandatory implementation change.** The implementation may stay
-   boolean flags in v1. The check-site comment must read "row-type
-   semantics, boolean-flag implementation (L-P43 v1)" so a later reader
-   does not mistake the flags for the absence of the rule.
+7. **No mandatory implementation change.** The implementation stays
+   boolean flags in v1; nothing in this specification forces a code
+   change. The row rule attaches at one site, the schema merge
+   (`Parser::merge_schemas_inner`, `active-core/src/parser/mod.rs:4157`).
+   If a maintainer adds a clarifying comment there it should read
+   "row-type semantics, boolean-flag implementation (L-P43 v1)"; the
+   comment is optional documentation and is not a required edit.
 
 ---
 
@@ -484,6 +512,11 @@ kind = "clean"
 
 - `file` is the writable document (schema plus value, or includes), in
   `conformance/cases/`.
+- An include-based vector ships its include targets as sibling files in
+  `conformance/cases/`, named with the vector id as a prefix (for example
+  `0133-lib-a.active`, `0133-lib-b.active`). Include paths resolve
+  relative to the including file, so `file` names only the main document
+  and the fixture set is self-contained under `cases/`.
 - The committed value is `conformance/expected/<id>.json` (redacted JSON;
   a raw secret fails the run). For `refused`-kind strict violations the
   value is still required (per §6.2).
@@ -497,35 +530,51 @@ kind = "clean"
 | 0134 | close then extend | T005 at the extra key (T-E2) | `refused` |
 | 0135 | open include + closed local | flag = closed; extra key → T005 (T-E3, open→closed) | `refused` |
 | 0136 | closed include + open local | flag = open; extra key allowed (T-E3, closed→open) | `clean` |
-| 0137 | two includes collide on one key at equal priority | E046 with both source identities (T-E4) | `refused` |
-| 0138 | differential anchor | row verdict = unification outcome (T-E5) | `refused` |
+| 0137 | two includes collide on one value key at equal priority | E046 with both source identities (T-E4) | `refused` |
+| 0138 | differential anchor: two includes collide on `t.a` under an agreeing schema | row layer accepts; value unification rejects with E046 at `t.a` (T-E5) | `refused` |
 | 0139 | evaluated value unchanged | same value before/after the row check (T-E6) | `clean` |
 | 0140 | close idempotent | closing a closed table succeeds (T-E7) | `clean` |
 
 Probe evidence for each: 0133 (§2.2), 0134 (§2.3c), 0135 (§2.3d),
-0136 (§2.3d), 0137 (§2.5), 0138 (§3), 0139 (§3), 0140 (§2.3b). 0137 is
-the equal-priority direction, so it is `refused` (E046); a local-over-
-include collision is rc 0 and is not a vector.
+0136 (§2.3d), 0137 (§2.5), 0138 (§6.5, case C), 0139 (§3), 0140 (§2.3b).
+0137 is the equal-priority direction, so it is `refused` (E046); a
+local-over-include collision is rc 0 and is not a vector.
 
-### 6.5 T-E5: the differential corpus, with expected verdicts
+### 6.5 T-E5: the differential corpus, with probe-backed verdicts
 
-T-E5 compares three layers on the same input. For each corpus
-case the expected verdict per layer is fixed; the test asserts the row
-verdict equals the unification outcome, and both counterexample
-directions exist (a case where they would disagree if the row check
-were wrong).
+T-E5 runs each corpus document through the single reference entry point
+(`active check`, with `active eval` to capture the value) and asserts the
+observed verdict equals the pinned verdict. The corpus exercises both
+layers and records which layer supplies each rejection. The two layers
+have disjoint rejection causes — the row layer rejects schema-shape and
+closed-table violations (T002/T005), value unification rejects
+equal-priority value collisions (E046) — so the property the test pins
+is that neither layer swallows the other's rejection and the document is
+rejected when at least one layer rejects.
 
-| Corpus case | Row verdict (merge + validation) | Unification outcome | Expected |
-|---|---|---|---|
-| two includes, same field type | keys union, open | values agree | both pass |
-| two includes, field types disagree | last include wins | equal priority → conflict | **both report the conflict** (T-E5 guard: a merge that silently drops the conflict fails) |
-| local overrides include | local type wins | higher priority wins | both pass, local value |
-| closed local + extra key | T005 | no value conflict | both fail |
+Each row is a live probe (the document, then the observed verdict):
 
-Counterexamples both ways: NC-E1 makes the row check pass where
-unification fails (T-E5 must fail); the second corpus row is the case
-where unification must report a conflict and a merge that dropped it
-would not.
+| Case | Document | Row layer (merge + validation) | Value unification | Pinned verdict (probe) |
+|---|---|---|---|---|
+| A | two includes, disjoint fields `t.a`/`t.b`; value `t = { a = 1, b = 2 }` | fields union, open → accept | no shared value → accept | rc 0, `{"t":{"a":1,"b":2}}` |
+| B | two includes agree on field `t.a` (`Int`) and on value `t = { a = 1 }` | field agrees → accept | values agree → accept | rc 0, `{"t":{"a":1}}` |
+| C | two includes agree on field `t.a` (`Int`); value nodes disagree (`t = { a = 1 }` vs `t = { a = 2 }`) | fields agree → **accept** | equal priority → **reject (E046)** | rc 1, E046 `merge conflict at 't.a'` (sources `lib_k1`/`lib_k2`); document rejects |
+| D | local `t = { a = 2 }` over an include's `t = { a = 1 }` (same schema) | local field wins → accept | higher priority wins → accept | rc 0, `{"t":{"a":2}}` |
+| E | closed table `t` plus an extra value key `t.b` | **reject (T005)** at `t.b` | no value conflict → accept | rc 1, T005 `unexpected key 'b' in closed table`; document rejects |
+
+Cases C and E are the two decisive directions: C is where the row layer
+accepts and unification rejects; E is where the row layer rejects and
+unification accepts. In both, the document follows the rejecting layer,
+so neither layer's rejection is swallowed. A merge that dropped the
+equal-priority collision would turn C into rc 0 (NC-E1).
+
+The R3 corpus asserted, for its row 2 (field types disagree), "both
+report the conflict", and for its row 4 (closed local + extra key),
+"both fail". Both verdicts were wrong. A schema-field disagreement is
+resolved by priority with no rejection at either layer (probes d8, d10,
+d11: T002 from validation only, never E046), and closed-table extension
+is a row-layer T005 with no unification opinion (probe d3). The corpus
+above replaces those rows with cases whose verdicts match the probes.
 
 ---
 
@@ -548,13 +597,15 @@ shows (the flag follows the priority winner).
 Negative controls, each fully specified as **break → expected failure →
 restore → assertion**:
 
-- **NC-E1** — *Break:* add a row rule that accepts equal-priority
-  disagreement (drops the E046 path). *Fail:* T-E5 must fail on the
-  second corpus row of §6.5. *Restore:* revert. *Assert:* the suite is
-  red before the restore and green after.
+- **NC-E1** — *Break:* make the document-level check accept an
+  equal-priority value collision (drop the E046 reporting). *Fail:* T-E5
+  must fail on corpus case C of §6.5 (the document stops rejecting while
+  the pinned unification outcome is reject). *Restore:* revert. *Assert:*
+  the suite is red before the restore and green after.
 - **NC-E2** — *Break:* allow extending a closed table in the row path
   (skip the T005 check). *Fail:* T-E2 must fail (0134 no longer
-  refuses). *Restore:* revert. *Assert:* red then green.
+  refuses), and T-E5 case E of §6.5 stops rejecting. *Restore:* revert.
+  *Assert:* red then green.
 - **NC-E3** — *Break:* drop a key in the row path so the value changes.
   *Fail:* T-E6 must fail (0139's value differs). *Restore:* revert.
   *Assert:* red then green.
@@ -568,26 +619,27 @@ restore → assertion**:
   compared to it with a byte-equality script (read both with UTF-8, strip
   the leading `> `, compare with `==`): length 703, equal. The character
   after "Effort: low (spec) " is **U+2192 `→`**; R2 had written `-`, and
-  it is restored verbatim (§2, top of document).
+  it is restored verbatim (top of document, before §1).
 - **L-P09 ancestry.** `git merge-base --is-ancestor d4374e61 HEAD` and
   `git merge-base --is-ancestor 538c7383 HEAD` both return 0 at
-  `20aec5f7`.
+  `2f9b009b`.
 - **Placeholder scan.** The file carries no placeholder marker: no
   at-sign delimited quote slot, no unfinished-task markers, no ellipsis
   standing in for omitted text, and no invented API. Every named symbol
   was located live (§11).
 - **Syntax probes.** Every writable example was run through
-  `target/debug/active.exe` (`active 1.4.0`) at `20aec5f7`; the probe
+  `target/debug/active.exe` (`active 1.4.0`) at `2f9b009b`; the probe
   command and result appear with the example, in §1–§6.
 - **Inventory commands.**
-  - Scope: `git grep -c closed HEAD -- active-core/src spec docs
-    active-cli` gives 76 files, 667 line-hits; `git grep -o closed HEAD
-    -- active-core/src spec docs active-cli` gives 734 occurrences.
-  - Whole tree: `git grep -c closed HEAD` gives 239 files, 1421
-    line-hits; `git grep -o closed HEAD` gives 1525 occurrences.
-  - Excluded: 239 − 76 = 163 files, 1421 − 667 = 754 line-hits,
-    1525 − 734 = 791 occurrences.
-- **Anchor.** HEAD `20aec5f7`; every citation verified at that revision
+  - Scope: `git grep -c closed 2f9b009b -- active-core/src spec docs
+    active-cli` gives 76 files, 701 line-hits; `git grep -o closed
+    2f9b009b -- active-core/src spec docs active-cli` gives 777
+    occurrences.
+  - Whole tree: `git grep -c closed 2f9b009b` gives 239 files, 1455
+    line-hits; `git grep -o closed 2f9b009b` gives 1568 occurrences.
+  - Excluded: 239 − 76 = 163 files, 1455 − 701 = 754 line-hits,
+    1568 − 777 = 791 occurrences.
+- **Anchor.** HEAD `2f9b009b`; every citation verified at that revision
   (§11).
 
 ---
@@ -623,10 +675,10 @@ Each question keeps a recommendation; none blocks v1.
 ## 10. Rejected alternatives
 
 - **R-1: dependent types (L-P08).** Rejected upstream; a row variable is
-  a type-level remainder, not a value-dependent type.
+  a type-level remainder, not a value-dependent type (§5 item 2).
 - **R-2: algebraic data types (L-P24).** Rejected upstream; rows do not
-  add sums.
-- **R-3: new surface syntax for the row variable.** Rejected (§5, item
+  add sums (§5 item 3).
+- **R-3: new surface syntax for the row variable.** Rejected (§5 item
   1); the grammar stays `name = Type` with the reserved `closed =
   true`.
 - **R-4: attach E046 to the schema merge.** Rejected; the probes show a
@@ -636,15 +688,22 @@ Each question keeps a recommendation; none blocks v1.
   across the schema merge, validation, and value unification (§3), and
   the specification states the split rather than inventing one.
 - **R-6: make `closed` a non-boolean in v1.** Rejected; the flag stays a
-  boolean and the row is the specification (§5, item 7).
+  boolean and the row is the specification (§5 item 7).
 - **R-7: non-flat rows in v1.** Rejected; nested rows, `Array<Table>`,
-  and `OneOf` are out of scope (§4).
+  and `OneOf` are out of scope (§5 item 6).
+- **R-8: let the row check rewrite values (for example drop extra keys to
+  satisfy a closed row).** Rejected; the row check is a verdict, and the
+  evaluated value is unchanged (`spec/validation.md:278`), pinned by
+  T-E6 (§5 item 4).
+- **R-9: extend the field-metadata set as part of this design.**
+  Rejected; L-P43 adds no schema argument. The argument set is fixed by
+  `spec/grammar.md:500-511` (§5 item 5).
 
 ---
 
 ## 11. Citations
 
-All file:line pairs verified at HEAD `20aec5f7`.
+All file:line pairs verified at HEAD `2f9b009b`.
 
 Specification of the flag:
 

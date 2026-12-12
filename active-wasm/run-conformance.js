@@ -17,15 +17,20 @@ function parseManifest(text) {
 	let section = null;
 	for (const line of text.split("\n")) {
 		const t = line.trim();
-		if (t === "[[cases]]") {
-			cur = {};
-			section = "case";
-			cases.push(cur);
-			continue;
-		}
-		if (t === "[[pins]]") {
-			cur = {};
-			section = "pin";
+		// Every `[[...]]` header closes the previous entry. Unknown
+		// sections (`[[bundles]]`, future tables) never inherit a case's
+		// id/file/kind and are not collected here.
+		if (t.startsWith("[[") && t.endsWith("]]")) {
+			cur = null;
+			section = null;
+			if (t === "[[cases]]") {
+				cur = {};
+				section = "case";
+				cases.push(cur);
+			} else if (t === "[[pins]]") {
+				cur = {};
+				section = "pin";
+			}
 			continue;
 		}
 		const m = t.match(/^(\w+)\s*=\s*"(.*)"$/);
@@ -34,6 +39,13 @@ function parseManifest(text) {
 			pins[cur.id] = cur.reason;
 	}
 	return { cases, pins };
+}
+
+// A green wasm run must execute at least one case and account for every
+// case as pass or pin. An all-pinned or filtered-empty manifest is not a
+// pass.
+function tallyVerdict(pass, pins, cases) {
+	return pass > 0 && pass + pins === cases;
 }
 
 function codesOf(text) {
@@ -157,10 +169,41 @@ function selfCheck() {
 		false,
 		"a clean case with a diagnostic does not pass",
 	);
+	const shadowed = parseManifest(
+		'[[cases]]\nid = "a"\nfile = "a.active"\nkind = "clean"\n' +
+			'[[bundles]]\nid = "b"\nfile = "b"\nkind = "clean"\nharness = "lineage"\n',
+	);
+	assert.deepStrictEqual(
+		shadowed.cases,
+		[{ id: "a", file: "a.active", kind: "clean" }],
+		"a [[bundles]] entry must not overwrite the preceding case",
+	);
+	assert.strictEqual(shadowed.cases.length, 1, "only [[cases]] entries count");
+	assert.deepStrictEqual(shadowed.pins, {}, "bundle fields never become pins");
+	const pinned = parseManifest(
+		'[[bundles]]\nid = "b"\n[[cases]]\nid = "a"\nfile = "a.active"\n' +
+			'[[pins]]\nid = "a"\nreason = "pinned"\n',
+	);
+	assert.strictEqual(
+		pinned.pins["a"],
+		"pinned",
+		"a pin after a bundle still binds its case",
+	);
+	assert.strictEqual(
+		tallyVerdict(0, 3, 3),
+		false,
+		"an all-pinned manifest is not a pass",
+	);
+	assert.strictEqual(tallyVerdict(3, 0, 3), true, "three executed cases pass");
+	assert.strictEqual(tallyVerdict(1, 1, 3), false, "unaccounted cases fail");
 }
 
 async function main() {
 	selfCheck();
+	if (process.argv.includes("--self-check")) {
+		console.log("self-check ok");
+		return;
+	}
 	const wasmPath =
 		process.argv[2] ||
 		ROOT + "/target/wasm32-unknown-unknown/release/active_wasm.wasm";
@@ -225,6 +268,12 @@ async function main() {
 		console.log(c.id, ok ? "PASS" : "FAIL", "codes=" + JSON.stringify(codes));
 		if (ok) pass++;
 		else process.exitCode = 1;
+	}
+	// A zero-case or all-pinned manifest must not look green: at least
+	// one case executes, and every case is accounted for as pass or pin.
+	if (!tallyVerdict(pass, pins, manifest.cases.length)) {
+		console.error("WASM-CONF-FAIL: no executed cases or cases unaccounted for");
+		process.exitCode = 1;
 	}
 	console.log(
 		pass + "/" + manifest.cases.length + " pass, " + pins + " pinned",

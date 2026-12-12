@@ -2147,6 +2147,12 @@ impl Parser {
             if let Some(path) = diagnostic.path.as_mut() {
                 *path = redact(path);
             }
+            // The file prefix is authored text too: a secret spelled into
+            // an include or document name must not survive the parse
+            // diagnostic (the same separator-aware identity rule).
+            if let Some(file) = diagnostic.file.as_mut() {
+                *file = redact(file);
+            }
             if let Some(repair) = diagnostic.repair.as_mut() {
                 repair.original = redact(&repair.original);
                 repair.suggested = redact(&repair.suggested);

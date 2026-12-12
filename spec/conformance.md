@@ -36,6 +36,14 @@ Two suites serve different jobs and must both stay green:
   (0017-0018), mode (0019-0020), and capability-shape (0021) vectors
   carry the newer surfaces through the same gate.
 
+[[bundles]] entries are non-evaluation conformance bundles executed only
+by their named harness; they are never [[cases]], ids are unique across
+[[cases]] and [[bundles]] together, and every [[pins]] entry references
+exactly one [[cases]] id, which its own id equals. A bundle's kind is its
+headline verdict only: clean means its pinned success outcome (for
+lineage, the record is emitted with exit 0) and never claims zero
+diagnostics, and refused means its pinned refusal outcome.
+
 ### 2.1 Harness contract (what "passing" means)
 
 The reference runner is `spec_corpus_matches_expected_values`

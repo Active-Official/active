@@ -75,6 +75,15 @@ cannot contaminate this module's map, because the map is built from
 this module after the walk. Two evaluations of the same module produce
 the same map.
 
+### 2.5 Lineage
+
+Lineage is a consumer of the effect map: `lineage.effects` equals
+`EffectMap::json_for(path)` except the came-from-include detail
+transform (the detail array names the redacted include file rather than
+the raw label). It adds no new effect, no new pass, and no effect-set
+member; a truncated map serialises `"unknown"` and lineage never derives
+a partial set.
+
 ## 3. The no-drop invariant and the membrane
 
 A value carrying `contains-secret` crosses a **serialisation or

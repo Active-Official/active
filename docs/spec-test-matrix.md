@@ -1,6 +1,6 @@
 # Spec → test matrix (test-supremacy goal)
 
-Every `spec/*.md` chapter (all 41 files) is mapped below to the test targets
+Every `spec/*.md` chapter (all 42 files) is mapped below to the test targets
 that pin it. `★` marks coverage added by this goal. `readiness-1.0.md` is a
 meta record, so its row names the full gate instead of a test target. A new
 chapter lands with its row in the same change. Oracles (`conformance.rs`
@@ -20,6 +20,7 @@ changes.
 | `dual-syntax.md` | `dual_syntax.rs`, `format_roundtrip.rs`, `ported.rs` (brace+indent round-trip) |
 | `formatter.md` | `format_roundtrip.rs`, `redaction_paths.rs` (locator fidelity), `active-fmt/tests/cli.rs` |
 | `linter.md` (L001–L004+) | `lint.rs` incl. ★ chained/nested-use guard for the flat scan |
+| `lineage.md` (L-P65) | `active-core/src/lineage.rs` unit tests, `lineage_conformance.rs`, `active-cli/tests/lineage_cli.rs`, `convert/explain.rs` (X008) |
 | `row-types.md` (row semantics for closed tables) | `validation.rs` (T005 closed-table enforcement) |
 | `validation.md` / schema (T-codes) | `validation.rs`, `schema.rs`, `secrets.rs` (T002/T003 bound silence) |
 | `annotations.md` (@-codes, immutability) | `annotations.rs` (incl. immutable-patch rejection) |

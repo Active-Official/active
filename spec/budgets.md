@@ -312,6 +312,23 @@ total. Surfaces that cannot supply the evaluator's complete runtime
 profile (serve/gate/cache receipts and pre-evaluation refusals) omit the
 member rather than emit a leaky or misleading bill.
 
+## 2e. Lineage marshalled-output ceiling (L-P65)
+
+`max_lineage_bytes` is 1048576 and `MAX_LINEAGE_HISTORY` is 8. Both are
+surface safety invariants, not budget fields, not `--max-*` flags, and
+not profile-dependent: `--budget-profile` selects evaluation limits only
+and never moves this ceiling. A final lineage render of exactly 1048576
+bytes is emitted; 1048577 or more refuses X008 before any byte is
+emitted, with no partial record, and the refusal names the lineage
+surface. Retained-chain truncation (`replaced_truncated`) is not X008.
+The lineage surface emits no gas object.
+
+The E053 secret-boundary refusal is not a budget or profile refusal, no
+budget profile waives it, and it keeps its pinned priority before the
+ceiling measure/X008.
+
+The L-P56 view ceiling is §2f immediately after this section.
+
 ## 3. Why wall-clock is special
 
 Counts are deterministic: same input always trips (or clears) the

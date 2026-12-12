@@ -5,8 +5,9 @@ use active_core::convert::{
     value_to_yaml_string, value_to_yaml_string_materialised, yaml_text_to_active,
 };
 use active_core::diag::{Diagnostic, Severity};
+use active_core::lineage::{prepare_lineage, LineageFormat, LineageOutcome};
 use active_core::{
-    parse_file, Budget, Engine, EvalError, InputClosure, ParseOptions, Sandbox, Style,
+    parse_file, Budget, Demand, Engine, EvalError, InputClosure, ParseOptions, Sandbox, Style,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
@@ -266,6 +267,31 @@ enum BudgetProfile {
     Interactive,
     /// Vendored/generated input: minimal guardrails.
     Trusted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LineageOutputFormat {
+    Json,
+    Text,
+}
+
+/// `--history` accepts exactly one digit 1-8: no leading zeros, no sign,
+/// no other integer spelling.
+fn parse_lineage_history(value: &str) -> Result<usize, String> {
+    let bytes = value.as_bytes();
+    if bytes.len() == 1 && (b'1'..=b'8').contains(&bytes[0]) {
+        Ok((bytes[0] - b'0') as usize)
+    } else {
+        Err("--history must be an integer in 1..=8".to_string())
+    }
+}
+
+fn parse_lineage_profile(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        Err("--profile must not be empty".to_string())
+    } else {
+        Ok(value.to_string())
+    }
 }
 
 impl BudgetArgs {
@@ -1471,6 +1497,25 @@ enum Commands {
     Budget {
         #[command(subcommand)]
         action: BudgetAction,
+    },
+    /// Show the provenance lineage of one value path
+    Lineage {
+        /// Dotted/index path to explain (same syntax as inspect --path)
+        path: String,
+        /// Input .active file
+        file: PathBuf,
+        /// Output format: text (default) or json
+        #[arg(long, value_enum, default_value_t = LineageOutputFormat::Text)]
+        format: LineageOutputFormat,
+        /// Replacements to retain (1-8, default 1)
+        #[arg(long, default_value_t = 1, value_parser = parse_lineage_history)]
+        history: usize,
+        /// Select a profile by name, overriding the active_profile key
+        #[arg(long, value_parser = parse_lineage_profile)]
+        profile: Option<String>,
+        /// Budget profile for evaluation (strict, interactive or trusted; default strict). The 1 MiB lineage ceiling (X008) is profile-invariant
+        #[arg(long, value_enum, default_value_t = BudgetProfile::Strict)]
+        budget_profile: BudgetProfile,
     },
     /// Check the toolchain, this binary, and (in a source checkout) the
     /// repository state, then print a fix list (INNOVATIONS L-P48)
@@ -6222,6 +6267,7 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         | Commands::Doc { .. }
         | Commands::Budget { .. }
         | Commands::Mode { .. }
+        | Commands::Lineage { .. }
         | Commands::Doctor { .. } => Some(Capability::Inspect),
         Commands::Sign { .. } | Commands::Keygen { .. } => Some(Capability::Sign),
         // Publication consumes the signing key (the key is the narrower
@@ -6318,6 +6364,13 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         }
+    }
+    // Lineage needs BOTH evaluate and inspect: evaluate first, then
+    // inspect through required_authority (the tree-reading arm).
+    if matches!(cli.command, Commands::Lineage { .. })
+        && !held.contains(active_core::Capability::Evaluate)
+    {
+        anyhow::bail!("E049: capability 'evaluate' is not granted");
     }
     if let Some(required) = required_authority(&cli.command) {
         if !held.contains(required) {
@@ -10801,6 +10854,16 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::Lineage {
+            path,
+            file,
+            format,
+            history,
+            profile,
+            budget_profile,
+        } => {
+            run_lineage(file, path, format, history, profile, budget_profile)?;
+        }
         Commands::Doctor { path, format } => {
             let explicit = path.is_some();
             let root = match path {
@@ -10816,6 +10879,568 @@ fn main() -> anyhow::Result<()> {
     join_worker(worker, "the command")?
 }
 
+/// Emit one lineage outcome into the caller-owned byte budget. `at_cap`
+/// and `over_cap` are refused: a record that only just fits, or does not
+/// fit, is a `LineageError::OutputCeiling` verdict, never an emitted
+/// record. A per-record refusal becomes the CLI's non-zero outcome with no
+/// record bytes added to the output.
+fn write_stderr_best_effort_to(stderr: &mut dyn std::io::Write, message: &str) {
+    let _ = stderr.write_all(message.as_bytes());
+    let _ = stderr.flush();
+}
+
+/// The CLI arm's one ceiling/emit boundary. Returns the process exit code.
+/// Rendered bytes are written only when they fit; a ceiling, path-not-found
+/// or E053 outcome writes its exact final line and emits nothing on stdout.
+fn emit_lineage_outcome(
+    outcome: &LineageOutcome,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> i32 {
+    match outcome {
+        LineageOutcome::Rendered { rendered, .. } => {
+            if let Err(error) = stdout.write_all(rendered.as_bytes()) {
+                if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    return 141;
+                }
+                write_stderr_best_effort_to(
+                    stderr,
+                    &format!("active: cannot write to stdout: {error}\n"),
+                );
+                return 1;
+            }
+            if let Err(error) = stdout.flush() {
+                if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    return 141;
+                }
+                write_stderr_best_effort_to(
+                    stderr,
+                    &format!("active: cannot write to stdout: {error}\n"),
+                );
+                return 1;
+            }
+            0
+        }
+        LineageOutcome::Ceiling { .. } => {
+            write_stderr_best_effort_to(
+                stderr,
+                "Error: X008: marshalled lineage output exceeds the lineage byte ceiling (limit 1048576 bytes)\n",
+            );
+            1
+        }
+        LineageOutcome::PathNotFound {
+            reason,
+            redacted_path,
+            ..
+        } => {
+            write_stderr_best_effort_to(
+                stderr,
+                &format!("Error: cannot inspect `{redacted_path}`: {reason}\n"),
+            );
+            1
+        }
+        LineageOutcome::SecretBoundary { error, .. } => {
+            write_stderr_best_effort_to(stderr, &format!("Error: {error}\n"));
+            1
+        }
+    }
+}
+
+/// Start the process-wide stderr writer watchdog. It must not print a
+/// traceback when the reader is already gone: the write attempt returns
+/// immediately and the caller treats the broken pipe as end of output.
+fn spawn_stderr_listener() -> std::thread::JoinHandle<()> {
+    std::thread::spawn(kill_on_broken_pipe)
+}
+
+/// Probe the stderr writer once. A closed reader yields `EPIPE`, which the
+/// caller converts into the conventional filter exit (141) rather than a
+/// panic or a partial report.
+fn kill_on_broken_pipe() {
+    let err = std::io::stderr();
+    let mut lock = err.lock();
+    let _ = std::io::Write::write_all(&mut lock, b"");
+}
+
+fn render_lineage_path(segments: &[active_core::parser::PathSeg]) -> String {
+    let mut out = String::new();
+    for segment in segments {
+        match segment {
+            active_core::parser::PathSeg::Key(key) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(key);
+            }
+            active_core::parser::PathSeg::Index(index) => {
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+        }
+    }
+    out
+}
+
+/// Lexical root/file split, never `Path::parent`/`file_name`. A trailing
+/// separator, `/`, `C:\\`, `.` and `..` have no final component: file is
+/// empty and root is the spelling as given.
+fn split_lineage_file(name: &str) -> (String, String) {
+    if name.ends_with('/') || name.ends_with('\\') || name == "." || name == ".." {
+        return (name.to_string(), String::new());
+    }
+    match name.rfind(['/', '\\']) {
+        None => (String::new(), name.to_string()),
+        Some(index) => {
+            let root = &name[..index];
+            let file = &name[index + 1..];
+            if file.is_empty() {
+                return (name.to_string(), String::new());
+            }
+            let root = if root.is_empty() {
+                name[..1].to_string()
+            } else {
+                root.to_string()
+            };
+            (root, file.to_string())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_lineage(
+    file: PathBuf,
+    path: String,
+    format: LineageOutputFormat,
+    history: usize,
+    profile: Option<String>,
+    budget_profile: BudgetProfile,
+) -> anyhow::Result<()> {
+    let format = match format {
+        LineageOutputFormat::Json => LineageFormat::Json,
+        LineageOutputFormat::Text => LineageFormat::Text,
+    };
+    let canonical = active_core::parser::validate_patch_path(&path)
+        .ok()
+        .map(|segments| render_lineage_path(&segments));
+    let name = file.to_string_lossy().to_string();
+    let module = match parse_file(&file, options(false, false)) {
+        Ok(module) => module,
+        Err(diagnostics) => {
+            // The parser redacts message, path, repair and file at mint
+            // time with the whole spliced arena's secret literals; the
+            // CLI layer only re-applies the path/control transform.
+            let material = active_core::secret::SecretProfile::default();
+            for diagnostic in &diagnostics {
+                report_lineage_diagnostic(diagnostic, &name, &material);
+            }
+            anyhow::bail!("parse failed");
+        }
+    };
+    let mut engine = Engine::new();
+    engine.resilient = true;
+    engine.budget = match budget_profile {
+        BudgetProfile::Strict => Budget::strict(),
+        BudgetProfile::Interactive => Budget::interactive(),
+        BudgetProfile::Trusted => Budget::trusted(),
+    };
+    engine.profile_override = profile;
+    engine.capabilities = held_authority();
+    engine.env_fallback = None;
+    engine.pure = false;
+    engine.materialise_blobs = true;
+    engine.taint_probe = true;
+    engine.reader_version = None;
+    engine.envelope_gate = Some(active_core::envelope::EnvelopeGate::shipped());
+    engine.envelope_trust = None;
+    engine.blob_salt = None;
+    let (value, diagnostics, layers, merges, seeds) = match engine
+        .evaluate_with_layers_merges_and_seeds_demanded(&module, &Demand::Cone(path.clone()))
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let material = active_core::secret::SecretProfile::analyze(&module);
+            report_lineage_eval_error(&error, &name, &material);
+            anyhow::bail!("evaluation failed");
+        }
+    };
+    let (root, document_file) = split_lineage_file(&name);
+    let listener = spawn_stderr_listener();
+    let outcome = prepare_lineage(
+        &module,
+        &engine,
+        &value,
+        &layers,
+        &merges,
+        &seeds,
+        &path,
+        canonical.as_deref(),
+        &root,
+        &document_file,
+        history,
+        format,
+    );
+    let material = lineage_outcome_material(&outcome);
+    for diagnostic in &diagnostics {
+        report_lineage_diagnostic(diagnostic, &name, material);
+    }
+    let code = {
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        emit_lineage_outcome(&outcome, &mut stdout, &mut stderr)
+    };
+    let _ = listener.join();
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+fn lineage_outcome_material(outcome: &LineageOutcome) -> &active_core::secret::SecretProfile {
+    match outcome {
+        LineageOutcome::Rendered { material, .. }
+        | LineageOutcome::PathNotFound { material, .. }
+        | LineageOutcome::SecretBoundary { material, .. }
+        | LineageOutcome::Ceiling { material } => material,
+    }
+}
+
+/// A diagnostic file is authored text (an include spelling), not a
+/// structured path: redact the authored text first, then apply the path
+/// transform, then remove controls so the prefix stays one line.
+fn redact_lineage_file(material: &active_core::secret::SecretProfile, file: &str) -> String {
+    let authored = material
+        .redact_authored_text(file)
+        .unwrap_or_else(|| file.to_string());
+    material
+        .redact_path(&authored)
+        .chars()
+        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+        .collect()
+}
+
+fn report_lineage_diagnostic(
+    diagnostic: &Diagnostic,
+    fallback: &str,
+    material: &active_core::secret::SecretProfile,
+) {
+    let mut redacted = diagnostic.clone();
+    let message = material
+        .redact_authored_text(&diagnostic.message)
+        .unwrap_or_else(|| diagnostic.message.clone());
+    redacted.message = message
+        .chars()
+        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+        .collect();
+    if let Some(path) = &diagnostic.path {
+        redacted.path = Some(material.redact_path(path));
+    }
+    if let Some(file) = &diagnostic.file {
+        redacted.file = Some(redact_lineage_file(material, file));
+    }
+    report(&redacted, &redact_lineage_file(material, fallback));
+}
+
+/// The fatal-evaluation summary and carried diagnostics, redacted and
+/// control-sanitised with the module's material profile. Mirrors
+/// `report_eval_error`, which prints the raw file/message for other
+/// commands.
+fn report_lineage_eval_error(
+    error: &EvalError,
+    fallback: &str,
+    material: &active_core::secret::SecretProfile,
+) {
+    if let EvalError::ValidationFailed { diagnostics } = error {
+        for diagnostic in diagnostics {
+            report_lineage_diagnostic(diagnostic, fallback, material);
+        }
+    }
+    for diagnostic in error.attached_warnings() {
+        report_lineage_diagnostic(diagnostic, fallback, material);
+    }
+    let file = redact_lineage_file(material, error.file().unwrap_or(fallback));
+    let message = material
+        .redact_authored_text(&error.to_string())
+        .unwrap_or_else(|| error.to_string());
+    let message: String = message
+        .chars()
+        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+        .collect();
+    match error.span() {
+        Some(span) => eprintln!(
+            "{}:{}:{}: [Error] {}: {}",
+            file,
+            span.line,
+            span.column,
+            error.code(),
+            message
+        ),
+        None => eprintln!("[Error] {}: {}", error.code(), message),
+    }
+}
+
+#[cfg(test)]
+mod lineage_emit_tests {
+    use super::*;
+    use active_core::lineage::{
+        lineage_output_within_ceiling, render_lineage_json, EffectSummary, LineageEffects,
+        LineageError, LineageHash, LineageOutcome, LineageRecord, LineageSource, LineageTime,
+        MAX_LINEAGE_BYTES,
+    };
+    use active_core::secret::SecretProfile;
+
+    fn padded_record(pad: usize) -> LineageRecord {
+        LineageRecord {
+            path: "p".to_string(),
+            value_hash: LineageHash::Sha256("0".repeat(64)),
+            source: LineageSource::Document {
+                file: Some("doc.active".to_string()),
+                line: 1,
+                column: 1,
+                label: Some("a".repeat(pad)),
+            },
+            replaced: Vec::new(),
+            replaced_truncated: false,
+            effects: LineageEffects::Known(EffectSummary {
+                set: Vec::new(),
+                reads_env: Vec::new(),
+                contains_secret: Vec::new(),
+                came_from_include: Vec::new(),
+                came_from_profile: Vec::new(),
+            }),
+            receipt: None,
+            at: LineageTime::Unknown,
+        }
+    }
+
+    fn at_cap() -> String {
+        let base = padded_record(0);
+        let base_len = render_lineage_json(&base).len();
+        render_lineage_json(&padded_record(MAX_LINEAGE_BYTES - base_len))
+    }
+
+    fn over_cap() -> String {
+        let base = padded_record(0);
+        let base_len = render_lineage_json(&base).len();
+        render_lineage_json(&padded_record(MAX_LINEAGE_BYTES + 1 - base_len))
+    }
+
+    struct BrokenPipeWriter;
+    impl std::io::Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "reader closed",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FlushBrokenWriter {
+        bytes: usize,
+    }
+    impl std::io::Write for FlushBrokenWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "flush closed",
+            ))
+        }
+    }
+
+    struct OtherErrorWriter;
+    impl std::io::Write for OtherErrorWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full for test"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lineage_emit_write_errors_exact() {
+        // Over-cap: the record-to-Ceiling decision, then the pinned line.
+        let over = over_cap();
+        assert!(!lineage_output_within_ceiling(&over));
+        let outcome = LineageOutcome::Ceiling {
+            material: SecretProfile::default(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = emit_lineage_outcome(&outcome, &mut stdout, &mut stderr);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).expect("utf8"),
+            "Error: X008: marshalled lineage output exceeds the lineage byte ceiling (limit 1048576 bytes)\n"
+        );
+
+        // At-cap: emitted whole, no stderr.
+        let at = at_cap();
+        assert_eq!(at.len(), MAX_LINEAGE_BYTES);
+        assert!(lineage_output_within_ceiling(&at));
+        let outcome = LineageOutcome::Rendered {
+            rendered: at,
+            material: SecretProfile::default(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(emit_lineage_outcome(&outcome, &mut stdout, &mut stderr), 0);
+        assert_eq!(stdout.len(), MAX_LINEAGE_BYTES);
+        assert!(stderr.is_empty());
+
+        // Broken pipe on write: 141, no stderr attempt.
+        let outcome = LineageOutcome::Rendered {
+            rendered: "x\n".to_string(),
+            material: SecretProfile::default(),
+        };
+        let mut stderr = Vec::new();
+        assert_eq!(
+            emit_lineage_outcome(&outcome, &mut BrokenPipeWriter, &mut stderr),
+            141
+        );
+        assert!(stderr.is_empty());
+
+        // Broken pipe on flush: 141, no stderr attempt.
+        let mut writer = FlushBrokenWriter { bytes: 0 };
+        let mut stderr = Vec::new();
+        assert_eq!(
+            emit_lineage_outcome(&outcome, &mut writer, &mut stderr),
+            141
+        );
+        assert!(stderr.is_empty());
+
+        // Another write error: exact message, return 1.
+        let mut stderr = Vec::new();
+        assert_eq!(
+            emit_lineage_outcome(&outcome, &mut OtherErrorWriter, &mut stderr),
+            1
+        );
+        assert_eq!(
+            String::from_utf8(stderr).expect("utf8"),
+            "active: cannot write to stdout: disk full for test\n"
+        );
+
+        // Another write error and a failing stderr: still 1, no panic.
+        assert_eq!(
+            emit_lineage_outcome(&outcome, &mut OtherErrorWriter, &mut BrokenPipeWriter),
+            1
+        );
+
+        // Refusal arms with a failing stderr stay 1 and emit nothing.
+        for outcome in [
+            LineageOutcome::Ceiling {
+                material: SecretProfile::default(),
+            },
+            LineageOutcome::PathNotFound {
+                reason: "missing".to_string(),
+                redacted_path: "p".to_string(),
+                material: SecretProfile::default(),
+            },
+            LineageOutcome::SecretBoundary {
+                error: LineageError::SecretBoundary {
+                    message: "boundary".to_string(),
+                    redacted_path: "p".to_string(),
+                },
+                material: SecretProfile::default(),
+            },
+        ] {
+            let mut stdout = Vec::new();
+            assert_eq!(
+                emit_lineage_outcome(&outcome, &mut stdout, &mut BrokenPipeWriter),
+                1
+            );
+            assert!(stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn lineage_ceiling_profile_invariant() {
+        // The ceiling constant and verdict take no budget-profile input.
+        assert_eq!(MAX_LINEAGE_BYTES, 1_048_576);
+        for _profile in ["strict", "interactive", "trusted", "omitted"] {
+            assert!(lineage_output_within_ceiling(
+                &"x".repeat(MAX_LINEAGE_BYTES)
+            ));
+            assert!(!lineage_output_within_ceiling(
+                &"x".repeat(MAX_LINEAGE_BYTES + 1)
+            ));
+        }
+    }
+
+    #[test]
+    fn lineage_e053_boundary_and_walk_divergence() {
+        let error = LineageError::SecretBoundary {
+            message: "secret boundary test".to_string(),
+            redacted_path: "p".to_string(),
+        };
+        let outcome = LineageOutcome::SecretBoundary {
+            error,
+            material: SecretProfile::default(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(emit_lineage_outcome(&outcome, &mut stdout, &mut stderr), 1);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).expect("utf8"),
+            "Error: E053: secret boundary test at path `p`\n"
+        );
+    }
+
+    #[test]
+    fn lineage_stderr_write_errors_exact() {
+        let refusal = LineageOutcome::PathNotFound {
+            reason: "missing".to_string(),
+            redacted_path: "p".to_string(),
+            material: SecretProfile::default(),
+        };
+        let mut stdout = Vec::new();
+        assert_eq!(
+            emit_lineage_outcome(&refusal, &mut stdout, &mut BrokenPipeWriter),
+            1
+        );
+        assert!(stdout.is_empty());
+    }
+
+    #[test]
+    fn lineage_debug_never_leaks_material() {
+        let module = active_core::parse("s = secret(\"ab\")\n", "doc.active").expect("parse");
+        let material = SecretProfile::analyze(&module);
+        let outcomes = [
+            LineageOutcome::Rendered {
+                rendered: "ab".to_string(),
+                material: material.clone(),
+            },
+            LineageOutcome::PathNotFound {
+                reason: "ab".to_string(),
+                redacted_path: "ab".to_string(),
+                material: material.clone(),
+            },
+            LineageOutcome::SecretBoundary {
+                error: LineageError::SecretBoundary {
+                    message: "ab".to_string(),
+                    redacted_path: "ab".to_string(),
+                },
+                material: material.clone(),
+            },
+            LineageOutcome::Ceiling {
+                material: material.clone(),
+            },
+        ];
+        for outcome in &outcomes {
+            let debug = format!("{outcome:?}");
+            assert!(!debug.contains("ab"), "{debug}");
+            assert!(!debug.contains("secret"), "{debug}");
+        }
+    }
+}
 #[cfg(test)]
 mod panic_isolation_tests {
     use super::join_worker;

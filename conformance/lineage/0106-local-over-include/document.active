@@ -1,0 +1,2 @@
+include "lib.active"
+service = { timeout = 20 }

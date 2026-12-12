@@ -1,0 +1,6 @@
+include "a.active"
+include "b.active"
+active_profile = "prod"
+profile "prod" {
+  service = { timeout = 30 }
+}

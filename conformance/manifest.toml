@@ -750,3 +750,61 @@ kind = "refused"
 id = "0102-v1-envelope-capabilities"
 file = "cases/0102-v1-envelope-capabilities.active"
 kind = "refused"
+
+# L-P65 lineage bundles (0103-0110): non-evaluation bundles executed by the
+# lineage harness. Manifest order is append-at-landing, ascending id.
+[[bundles]]
+id = "0103-base-only"
+surface = "lineage"
+file = "lineage/0103-base-only"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0104-include-winner-loser"
+surface = "lineage"
+file = "lineage/0104-include-winner-loser"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0105-profile-winner-loser"
+surface = "lineage"
+file = "lineage/0105-profile-winner-loser"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0106-local-over-include"
+surface = "lineage"
+file = "lineage/0106-local-over-include"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0107-secret-withheld"
+surface = "lineage"
+file = "lineage/0107-secret-withheld"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0108-include-graph-not-retained"
+surface = "lineage"
+file = "lineage/0108-include-graph-not-retained"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0109-history-truncated"
+surface = "lineage"
+file = "lineage/0109-history-truncated"
+kind = "clean"
+harness = "lineage"
+
+[[bundles]]
+id = "0110-determinism"
+surface = "lineage"
+file = "lineage/0110-determinism"
+kind = "clean"
+harness = "lineage"

@@ -246,6 +246,29 @@ its `diagnostics` describe one reproducible whole-document run, while
 `budget explain --path P` runs the cone and reports that cone's cost
 model (its `demand` names `P`); without `--path` it reports the full run.
 
+## Lineage
+
+`active lineage <path> <file>` shows the provenance of one value path:
+its winning source, the values it replaced, its effect set, its
+path-scoped value hash, and its time stamp. The path grammar is the same
+as `inspect --path`; a malformed path fails at projection with
+`Error: cannot inspect ...`.
+
+- Flags: `--format text|json` (default text), `--history 1-8` (default 1),
+  `--profile <name>`, `--budget-profile strict|interactive|trusted`
+  (default strict). No other lineage flag exists.
+- Streams: the record is written to stdout; recoverable diagnostics and
+  any refusal line are written to stderr. A refusal writes nothing to
+  stdout.
+- Exits: 0 on a record; 1 on a fatal evaluation, E053, a missing path or
+  an X008 ceiling; 2 on a usage error.
+- Ceiling: the final marshalled record is capped at 1 MiB
+  (`MAX_LINEAGE_BYTES` 1048576). A final render over the cap refuses
+  `X008: marshalled lineage output exceeds the lineage byte ceiling
+  (limit 1048576 bytes)` before any byte is emitted. The ceiling is
+  profile-invariant and is not a budget flag.
+- Authority: both `evaluate` and `inspect`.
+
 ## Semantic diff
 
 ```sh

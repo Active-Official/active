@@ -10,6 +10,22 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Add: lineage command (L-P65)
+
+`active lineage <path> <file>` reports
+the provenance of one value path as a stable JSON or text record:
+winning source, replacement chain, effect set, path-scoped value hash,
+and time stamp. Flags are `--format text|json`, `--history 1-8`,
+`--profile`, and `--budget-profile strict|interactive|trusted`. The
+record goes to stdout; diagnostics and refusals go to stderr. Exit 0 is
+a record, 1 is a fatal evaluation, E053, a missing path or the X008
+1 MiB ceiling, and 2 is a usage error. The final marshalled record is
+capped at 1048576 bytes, profile-invariant; X008 refuses before any byte
+is emitted. `spec/lineage.md`, `spec/effects.md` §2.5,
+`spec/budgets.md` §2e, the X008 row in `docs/diagnostics.md`, the
+tooling entry, and the eight lineage conformance bundles 0103-0110
+travel with the command.
+
 ### Fix: deterministic, bounded, attribution-complete effects (L-P45 close-out)
 
 The effect derivation now walks one sorted path order and inserts every

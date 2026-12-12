@@ -222,6 +222,41 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^TEST-OK$",
     ),
     (
+        # L-P65: the eight lineage bundles, exact manifest tuples and
+        # record/stderr comparison. Tier-1 reference surface.
+        "lineage",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-core",
+            "--test",
+            "lineage_conformance",
+            "lineage_bundles_execute_exactly_eight",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
+        # L-P65: the real CLI on the 0103/0107 subset.
+        "lineage-cli",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-cli",
+            "--test",
+            "lineage_cli",
+            "lineage_cli_bundles_0103_0107_exactly_two",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
         # Cross-implementation differential: identical codes, spans, and
         # redacted JSON across the C ABI, Python, and JS embeddings on
         # every hermetic manifest case (pins honored). This is what makes

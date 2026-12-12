@@ -102,6 +102,7 @@ pub fn explain_code(code: &str) -> &'static str {
         "E052" => "Registry refusal (L-P31): the fetched config did not verify - the bytes do not hash to the address, the log chain is broken or truncated against a recorded head, or the publisher signature is missing, untrusted, or invalid - or the consumer's `registry_policy` refused it (superseded beyond the window, publisher not allowed, signature required). No bytes were returned. Fix the registry or the policy; `--resilient` never relaxes a registry refusal.",
         "E054" => "Import refused a quantity wrapper whose unit is not one of the parser's admitted suffixes (`ADMITTED_UNIT_SUFFIXES`). The unit is untrusted text that would become source, so a newline or punctuation could inject statements. Import validates the unit and writes the canonical `Unit::suffix`; correct the unit to an admitted spelling (the same spelling Active source accepts) and re-import.",
     "W018" => "Include store write failed: the cache directory is missing, read-only, or full. Evaluation used the bytes already read, so the tree is unchanged. Fix the store path or permissions, or drop `--store` when the cache is not wanted.",
+        "X008" => "Marshalled output ceiling: the lineage record (or view) exceeded its surface byte ceiling (lineage limit 1048576 bytes) and no partial output was emitted. Query a narrower path or reduce --history; raising the budget profile does not raise this ceiling.",
         _ => "No canned guidance for this code: the code and span are the contract — read the message, fix the span it names, and re-run check.",
     }
 }
@@ -151,4 +152,17 @@ pub fn explain_structured(items: &[(String, Option<String>, Option<String>)]) ->
             span: span.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod lineage_x008_tests {
+    use super::explain_code;
+
+    #[test]
+    fn lineage_explain_code_x008_exact() {
+        let expected = "Marshalled output ceiling: the lineage record (or view) exceeded its surface byte ceiling (lineage limit 1048576 bytes) and no partial output was emitted. Query a narrower path or reduce --history; raising the budget profile does not raise this ceiling.";
+        assert_eq!(explain_code("X008"), expected);
+        assert!(!explain_code("X008").contains("No canned guidance"));
+        assert_ne!(explain_code("X008"), explain_code("X999"));
+    }
 }

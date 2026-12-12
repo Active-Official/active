@@ -296,7 +296,7 @@ impl EffectMap {
 
     /// A map with an explicit retained-byte ceiling, for the truncation
     /// tests; the shipped entry point always uses the provenance bound.
-    fn with_limit(byte_limit: usize) -> Self {
+    pub(crate) fn with_limit(byte_limit: usize) -> Self {
         Self {
             byte_limit,
             ..Self::default()
@@ -305,6 +305,13 @@ impl EffectMap {
 
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Test hook: mark the map truncated without building a byte-limit
+    /// document. Used by the lineage truncation tests.
+    #[cfg(test)]
+    pub(crate) fn force_truncated(&mut self) {
+        self.truncated = true;
     }
 
     pub fn losers_truncated(&self) -> bool {

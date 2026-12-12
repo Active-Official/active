@@ -20,6 +20,7 @@ pub mod graph;
 pub mod heal;
 pub mod ir;
 pub mod layers;
+pub mod lineage;
 pub mod lint;
 pub mod parser;
 pub mod provenance;
@@ -45,6 +46,12 @@ pub use ir::{
     Annotation, AnnotationKind, Attachment, BinOp, DependsOn, IncludeStmt, InterpPart, Mode,
     Module, Node, NodeId, Origin, PatchOp, SchemaField, SchemaMeta, SemanticTag, Style,
     TriviaComment, UnOp, Value,
+};
+pub use lineage::{
+    assemble_lineage, lineage_output_within_ceiling, prepare_lineage, render_lineage_json,
+    render_lineage_text, Attribution, AttributionKind, EffectSummary, LineageEffects, LineageError,
+    LineageFormat, LineageHash, LineageInput, LineageOutcome, LineageRecord, LineageSource,
+    LineageTime, UnknownReason, MAX_LINEAGE_BYTES, MAX_LINEAGE_HISTORY,
 };
 pub use lint::{lint, lint_with, LintOptions};
 pub use parser::{

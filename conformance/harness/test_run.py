@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from run import PATHS, TIER1, classify, finalize_ok, verify_parity
+from run import PATHS, TIER1, classify, finalize_ok, parse_tally, verify_parity
 
 
 def passing_report() -> dict:
@@ -69,6 +69,16 @@ class ClassifyTest(unittest.TestCase):
         status, _, clean = classify(0, "token hunter2 ok\n", r"^token .* ok$")
         self.assertFalse(clean)
         self.assertEqual(status, "fail")
+
+    def test_zero_passed_cargo_tally_is_not_a_pass(self) -> None:
+        # A filtered cargo run that matches no test exits 0 with
+        # "0 passed"; the lineage paths require the exact 1-passed tally.
+        self.assertIsNone(
+            parse_tally(
+                "test result: ok. 0 passed; 0 failed; finished in 0.01s",
+                r"^test result: ok\. 1 passed",
+            )
+        )
 
 
 class ParityTest(unittest.TestCase):
@@ -233,6 +243,8 @@ class RegistryTest(unittest.TestCase):
             "vlang",
             "kotlin",
             "swift",
+            "lineage",
+            "lineage-cli",
             "differential",
         }
         wired = {name for name, _, _, _ in PATHS}
@@ -278,6 +290,409 @@ class ExpectationFilesTest(unittest.TestCase):
                 (root / "conformance" / "expected" / f"{cid}.json").is_file(),
                 f"non-refused case {cid} lacks expected value file",
             )
+
+
+import re
+
+BUNDLE_FIELDS = {"id", "surface", "file", "kind", "harness"}
+SURFACE_HARNESS = {
+    "lineage": "lineage",
+    "simulation": "simulate",
+    "index": "index",
+    "query": "query",
+    "view": "view",
+    "crdt": "crdt",
+    "state": "state",
+    "negotiate": "negotiate",
+    "evolve": "evolve",
+}
+DIRECTORY_SURFACES = {"lineage", "simulation", "index", "query", "negotiate", "evolve"}
+FILE_SURFACES = {"view": ".json", "crdt": ".case", "state": ".statecase"}
+KINDS_BY_SURFACE = {
+    "lineage": {"clean"},
+    "index": {"clean"},
+    "evolve": {"clean"},
+    "view": {"refused"},
+    "simulation": {"clean", "refused"},
+    "query": {"clean", "refused"},
+    "crdt": {"clean", "refused"},
+    "state": {"clean", "refused"},
+    "negotiate": {"clean", "refused"},
+}
+LINEAGE_TUPLES = {
+    "0103-base-only": ("lineage", "lineage/0103-base-only", "clean", "lineage"),
+    "0104-include-winner-loser": (
+        "lineage",
+        "lineage/0104-include-winner-loser",
+        "clean",
+        "lineage",
+    ),
+    "0105-profile-winner-loser": (
+        "lineage",
+        "lineage/0105-profile-winner-loser",
+        "clean",
+        "lineage",
+    ),
+    "0106-local-over-include": (
+        "lineage",
+        "lineage/0106-local-over-include",
+        "clean",
+        "lineage",
+    ),
+    "0107-secret-withheld": (
+        "lineage",
+        "lineage/0107-secret-withheld",
+        "clean",
+        "lineage",
+    ),
+    "0108-include-graph-not-retained": (
+        "lineage",
+        "lineage/0108-include-graph-not-retained",
+        "clean",
+        "lineage",
+    ),
+    "0109-history-truncated": (
+        "lineage",
+        "lineage/0109-history-truncated",
+        "clean",
+        "lineage",
+    ),
+    "0110-determinism": ("lineage", "lineage/0110-determinism", "clean", "lineage"),
+}
+
+
+def _anchor(conformance: Path, file: object) -> tuple[bool, Path | None, str]:
+    if not isinstance(file, str):
+        return False, None, "file is not a string"
+    if file == "":
+        return False, None, "empty file"
+    if file.startswith("/"):
+        return False, None, "leading slash"
+    if "\\" in file:
+        return False, None, "backslash"
+    if re.match(r"^[A-Za-z]:", file):
+        return False, None, "drive letter"
+    parts = file.split("/")
+    if any(part == "" for part in parts):
+        return False, None, "empty component"
+    if any(part == "." for part in parts):
+        return False, None, "dot component"
+    if any(part == ".." for part in parts):
+        return False, None, "dotdot component"
+    root = conformance.resolve()
+    resolved = (conformance / file).resolve()
+    if resolved != root and root not in resolved.parents:
+        return False, None, "outside conformance"
+    return True, resolved, ""
+
+
+def validate_manifest(
+    manifest: dict,
+    conformance: Path,
+    paths_names: set[str],
+    check_lineage_tuples: bool = True,
+) -> list[str]:
+    errors: list[str] = []
+    bundles = manifest.get("bundles", [])
+    cases = manifest.get("cases", [])
+    pins = manifest.get("pins", [])
+
+    case_ids: dict[str, int] = {}
+    for case in cases:
+        cid = case.get("id")
+        if not isinstance(cid, str):
+            errors.append("case id is not a string")
+            continue
+        case_ids[cid] = case_ids.get(cid, 0) + 1
+        if case_ids[cid] > 1:
+            errors.append(f"duplicate case id {cid}")
+
+    bundle_ids: dict[str, int] = {}
+    lineage_seen: dict[str, tuple[str, str, str, str]] = {}
+    for bundle in bundles:
+        fields = set(bundle.keys())
+        if fields != BUNDLE_FIELDS:
+            errors.append(f"bundle fields mismatch: {sorted(fields)}")
+            continue
+        values = {key: bundle[key] for key in BUNDLE_FIELDS}
+        if not all(isinstance(value, str) for value in values.values()):
+            errors.append(f"bundle {values.get('id')}: non-string field")
+            continue
+        bid = values["id"]
+        bundle_ids[bid] = bundle_ids.get(bid, 0) + 1
+        if case_ids.get(bid, 0) or bundle_ids[bid] > 1:
+            errors.append(f"duplicate id across cases+bundles {bid}")
+        surface = values["surface"]
+        harness = values["harness"]
+        kind = values["kind"]
+        file = values["file"]
+        if surface not in SURFACE_HARNESS:
+            errors.append(f"{bid}: unknown surface {surface}")
+            continue
+        if SURFACE_HARNESS[surface] != harness:
+            errors.append(f"{bid}: surface/harness unpaired {surface}/{harness}")
+        if kind not in {"clean", "refused"}:
+            errors.append(f"{bid}: bad kind {kind}")
+        if kind not in KINDS_BY_SURFACE[surface]:
+            errors.append(f"{bid}: kind {kind} not allowed for {surface}")
+        anchored, resolved, why = _anchor(conformance, file)
+        if not anchored:
+            errors.append(f"{bid}: bad anchoring ({why})")
+            continue
+        if surface in DIRECTORY_SURFACES:
+            if not resolved.is_dir():
+                errors.append(f"{bid}: directory surface is not a directory")
+        else:
+            if not resolved.is_file():
+                errors.append(f"{bid}: file surface is not a regular file")
+            else:
+                suffix = FILE_SURFACES[surface]
+                if resolved.suffix != suffix:
+                    errors.append(f"{bid}: wrong extension for {surface}")
+        if surface == "view":
+            if harness in paths_names:
+                errors.append(f"{bid}: view harness must not name a PATHS entry")
+        elif harness not in paths_names:
+            errors.append(f"{bid}: harness {harness} has no PATHS entry")
+        if surface == "lineage":
+            lineage_seen[bid] = (surface, file, kind, harness)
+
+    for pin in pins:
+        pid = pin.get("id")
+        if not isinstance(pid, str):
+            errors.append("pin id is not a string")
+            continue
+        if bundle_ids.get(pid, 0):
+            errors.append(f"pin names a bundle {pid}")
+        if case_ids.get(pid, 0) != 1:
+            errors.append(f"pin names no single case {pid}")
+
+    if check_lineage_tuples:
+        if set(lineage_seen) != set(LINEAGE_TUPLES):
+            errors.append(f"lineage id set mismatch: {sorted(lineage_seen)}")
+        for bid, expected in LINEAGE_TUPLES.items():
+            if lineage_seen.get(bid) != expected:
+                errors.append(
+                    f"lineage tuple mismatch {bid}: {lineage_seen.get(bid)} != {expected}"
+                )
+    return errors
+
+
+class ManifestBundleCheckTest(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parents[2]
+    CONFORMANCE = ROOT / "conformance"
+
+    def real_manifest(self) -> dict:
+        import tomllib
+
+        return tomllib.loads(
+            (self.CONFORMANCE / "manifest.toml").read_text(encoding="utf-8")
+        )
+
+    def paths_names(self) -> set[str]:
+        return {entry[0] for entry in PATHS}
+
+    def test_real_manifest_bundles_valid(self) -> None:
+        errors = validate_manifest(
+            self.real_manifest(), self.CONFORMANCE, self.paths_names()
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def synthetic_tree(self, tmp: Path) -> dict:
+        for directory in [
+            "lineage/0103-base-only",
+            "simulation/0111-x",
+            "index/0118-x",
+            "query/0121-x",
+            "negotiate/0140-x",
+            "evolve/0150-x",
+        ]:
+            (tmp / directory).mkdir(parents=True, exist_ok=True)
+        (tmp / "view").mkdir(parents=True, exist_ok=True)
+        (tmp / "crdt").mkdir(parents=True, exist_ok=True)
+        (tmp / "state").mkdir(parents=True, exist_ok=True)
+        (tmp / "view/view-x.json").write_text("{}\n", encoding="utf-8")
+        (tmp / "crdt/crdt-x.case").write_text("x\n", encoding="utf-8")
+        (tmp / "state/state-x.statecase").write_text("x\n", encoding="utf-8")
+        bundles = [
+            {
+                "id": "0103-base-only",
+                "surface": "lineage",
+                "file": "lineage/0103-base-only",
+                "kind": "clean",
+                "harness": "lineage",
+            },
+            {
+                "id": "0111-x",
+                "surface": "simulation",
+                "file": "simulation/0111-x",
+                "kind": "clean",
+                "harness": "simulate",
+            },
+            {
+                "id": "0118-x",
+                "surface": "index",
+                "file": "index/0118-x",
+                "kind": "clean",
+                "harness": "index",
+            },
+            {
+                "id": "0121-x",
+                "surface": "query",
+                "file": "query/0121-x",
+                "kind": "refused",
+                "harness": "query",
+            },
+            {
+                "id": "view-x",
+                "surface": "view",
+                "file": "view/view-x.json",
+                "kind": "refused",
+                "harness": "view",
+            },
+            {
+                "id": "crdt-x",
+                "surface": "crdt",
+                "file": "crdt/crdt-x.case",
+                "kind": "clean",
+                "harness": "crdt",
+            },
+            {
+                "id": "state-x",
+                "surface": "state",
+                "file": "state/state-x.statecase",
+                "kind": "clean",
+                "harness": "state",
+            },
+            {
+                "id": "0140-x",
+                "surface": "negotiate",
+                "file": "negotiate/0140-x",
+                "kind": "clean",
+                "harness": "negotiate",
+            },
+            {
+                "id": "0150-x",
+                "surface": "evolve",
+                "file": "evolve/0150-x",
+                "kind": "clean",
+                "harness": "evolve",
+            },
+        ]
+        return {
+            "cases": [{"id": "0001-x", "file": "cases/0001-x.active"}],
+            "bundles": bundles,
+        }
+
+    def assert_invalid(
+        self, manifest: dict, conformance: Path, paths: set[str]
+    ) -> None:
+        errors = validate_manifest(
+            manifest, conformance, paths, check_lineage_tuples=False
+        )
+        self.assertNotEqual(errors, [], "negative control was not refused")
+
+    def test_synthetic_negative_controls(self) -> None:
+        import copy
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            base = self.synthetic_tree(tmp)
+            paths = {
+                "lineage",
+                "simulate",
+                "index",
+                "query",
+                "crdt",
+                "state",
+                "negotiate",
+                "evolve",
+            }
+            self.assertEqual(
+                validate_manifest(
+                    copy.deepcopy(base), tmp, paths, check_lineage_tuples=False
+                ),
+                [],
+            )
+
+            def mutate(index: int, **changes: object) -> dict:
+                manifest = copy.deepcopy(base)
+                manifest["bundles"][index].update(changes)
+                return manifest
+
+            self.assert_invalid(
+                {
+                    **copy.deepcopy(base),
+                    "bundles": copy.deepcopy(base["bundles"])
+                    + [copy.deepcopy(base["bundles"][0])],
+                },
+                tmp,
+                paths,
+            )
+            self.assert_invalid(
+                {
+                    **copy.deepcopy(base),
+                    "cases": copy.deepcopy(base["cases"])
+                    + [copy.deepcopy(base["cases"][0])],
+                },
+                tmp,
+                paths,
+            )
+            self.assert_invalid(
+                {
+                    **copy.deepcopy(base),
+                    "pins": [{"id": "0103-base-only", "reason": "names a bundle"}],
+                },
+                tmp,
+                paths,
+            )
+            self.assert_invalid(
+                {
+                    **copy.deepcopy(base),
+                    "pins": [{"id": "9999-nope", "reason": "missing"}],
+                },
+                tmp,
+                paths,
+            )
+            missing = copy.deepcopy(base["bundles"][0])
+            del missing["harness"]
+            self.assert_invalid(
+                {**copy.deepcopy(base), "bundles": [missing]}, tmp, paths
+            )
+            extra = copy.deepcopy(base["bundles"][0])
+            extra["extra"] = "x"
+            self.assert_invalid({**copy.deepcopy(base), "bundles": [extra]}, tmp, paths)
+            self.assert_invalid(mutate(0, kind=7), tmp, paths)
+            self.assert_invalid(mutate(0, kind="diagnosed"), tmp, paths)
+            self.assert_invalid(mutate(0, file="lineage/does-not-exist"), tmp, paths)
+            self.assert_invalid(mutate(0, harness="simulate"), tmp, paths)
+            self.assert_invalid(
+                mutate(0, kind="refused"), tmp, paths
+            )  # lineage clean only
+            self.assert_invalid(mutate(4, harness="view"), tmp, paths | {"view"})
+            self.assert_invalid(mutate(4, harness="nopath"), tmp, paths)
+            self.assert_invalid(
+                mutate(0, file="lineage/0103-base-only/document.active"),
+                tmp,
+                paths,
+            )  # file where a directory is pinned
+            self.assert_invalid(
+                mutate(4, file="view"), tmp, paths
+            )  # directory where a file is pinned
+            self.assert_invalid(
+                mutate(4, file="view/view-x.txt"), tmp, paths
+            )  # wrong extension
+            for bad in [
+                "/lineage/0103-base-only",
+                "C:/lineage/0103-base-only",
+                "lineage\\0103-base-only",
+                "lineage//0103-base-only",
+                "lineage/./0103-base-only",
+                "lineage/../0103-base-only",
+                "../outside",
+            ]:
+                self.assert_invalid(mutate(0, file=bad), tmp, paths)
 
 
 if __name__ == "__main__":

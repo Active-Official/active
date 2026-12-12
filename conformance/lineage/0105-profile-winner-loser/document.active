@@ -1,0 +1,6 @@
+include "lib.active"
+active_profile = "prod"
+profile "prod" {
+  service = { timeout = 20 }
+}
+service = { timeout = 30 }

@@ -1473,10 +1473,7 @@ fn simulate_flag_global_pinning() {
         );
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(text.contains('\u{FFFD}'), "lossy component echo: {text}");
-        assert!(
-            !output.stderr.iter().any(|byte| *byte == 0x80),
-            "no raw byte in stderr"
-        );
+        assert!(!output.stderr.contains(&0x80), "no raw byte in stderr");
 
         // A non-UTF-8 --out path is accepted as a path; a missing parent
         // makes the cannot-write echo lossy and raw-byte-free.
@@ -1501,10 +1498,7 @@ fn simulate_flag_global_pinning() {
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(text.contains("cannot write"), "{text}");
         assert!(text.contains('\u{FFFD}'), "lossy out echo: {text}");
-        assert!(
-            !output.stderr.iter().any(|byte| *byte == 0x80),
-            "no raw byte in stderr"
-        );
+        assert!(!output.stderr.contains(&0x80), "no raw byte in stderr");
 
         // Backslash in a final component is a base-name refusal on Unix.
         let backslash = OsString::from("bad\\name.active");

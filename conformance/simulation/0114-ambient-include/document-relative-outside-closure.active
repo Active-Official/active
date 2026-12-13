@@ -1,0 +1,2 @@
+include "./lib/other.active"
+x = 1

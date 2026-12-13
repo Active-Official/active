@@ -257,6 +257,41 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^test result: ok\. 1 passed",
     ),
     (
+        # L-P61: seven simulation bundles, exact manifest tuples and
+        # report/stderr comparison.
+        "simulate",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-core",
+            "--test",
+            "simulation_conformance",
+            "simulate_bundles_execute_exactly_seven",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
+        # L-P61: the real CLI on the 0111/0112/0115 subset.
+        "simulate-cli",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-cli",
+            "--test",
+            "simulation_cli",
+            "simulate_cli_bundles_0111_0112_0115_exactly_three",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
         # Cross-implementation differential: identical codes, spans, and
         # redacted JSON across the C ABI, Python, and JS embeddings on
         # every hermetic manifest case (pins honored). This is what makes

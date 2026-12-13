@@ -24,10 +24,12 @@ pub mod lineage;
 pub mod lint;
 pub mod parser;
 pub mod provenance;
+pub mod receipt;
 pub mod registry;
 pub mod sandbox;
 pub mod secret;
 pub mod sign;
+pub mod simulate;
 pub mod store;
 pub mod trace;
 pub mod types;
@@ -58,6 +60,12 @@ pub use parser::{
     parse, parse_file, parse_file_with_trust, parse_recovering, parse_text_recovering_with_file,
     parse_text_with_file, parse_text_with_trust, parse_with, validate_patch_path, IncludeLoader,
     Lexed, ParseOptions, PathSeg,
+};
+pub use receipt::{BudgetProfileName, ReportReceipt};
+pub use simulate::{
+    prepare_simulation, simulate, DocumentReportMeta, ParseLimits, PrepareSimulationRequest,
+    PreparedSimulation, SimulateError, SimulateFailure, SimulateReport, SimulateRequest,
+    Simulation, SimulationReportMeta, TodaySource,
 };
 
 pub use sandbox::{ClosureError, IncludeFile, InputClosure, Sandbox, SandboxedModule};

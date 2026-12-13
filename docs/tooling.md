@@ -269,6 +269,36 @@ as `inspect --path`; a malformed path fails at projection with
   profile-invariant and is not a budget flag.
 - Authority: both `evaluate` and `inspect`.
 
+## Simulation
+
+`active simulate <simulation.active> <document.active>` evaluates a
+document under a mock environment/include closure and emits a report.
+The simulation document supplies `environment`, `includes`, `profile`,
+`models` and `stale_after`; the document never reads the ambient
+environment or the real filesystem.
+
+- Flags: `--format text|json` (default text), `--out <path>`,
+  `--budget-profile strict|interactive|trusted` (default strict),
+  `--today YYYY-MM-DD` (default the UTC system date). The four global
+  flags (`--capability`, `--max-input-bytes`, `--parse-wall-ms`,
+  `--sandbox-closure`) keep their global meaning.
+- Authority: `evaluate`, then `inspect`, plus `apply` iff `--out`.
+- Exits: 0 report; 1 every domain refusal (E060 stale/malformed, E048
+  closure/profile/undeclared env, E015 containment, E027 material
+  selector, X001-X006 budget, I/O); 2 usage.
+- Streams: the report goes to stdout, or atomically to `--out`; on every
+  refusal `--out` is untouched and stdout is empty. Diagnostics and the
+  final refusal line go to stderr; a budget refusal adds one
+  `receipt: <canonical JSON>` line.
+- `--out` may not alias either input (file identity, not spelling):
+  `Error: cannot write <path>: --out is the same file as the simulation
+  input` (or document input), exit 1, inputs and pre-existing `--out`
+  byte-identical.
+- CI example: `cargo run --locked -q -p active-cli -- simulate
+  tests/sim/prod-2027-01.active configs/service.active --format json
+  --out target/simulation-report.json --budget-profile strict --today
+  2027-02-15`.
+
 ## Semantic diff
 
 ```sh

@@ -1,0 +1,46 @@
+include "lib/0.active"
+include "lib/1.active"
+include "lib/2.active"
+include "lib/3.active"
+include "lib/4.active"
+include "lib/5.active"
+include "lib/6.active"
+include "lib/7.active"
+active_profile = "prod"
+e00 = env.E00
+e01 = env.E01
+e02 = env.E02
+e03 = env.E03
+e04 = env.E04
+e05 = env.E05
+e06 = env.E06
+e07 = env.E07
+e08 = env.E08
+e09 = env.E09
+e10 = env.E10
+e11 = env.E11
+e12 = env.E12
+e13 = env.E13
+e14 = env.E14
+e15 = env.E15
+e16 = env.E16
+e17 = env.E17
+e18 = env.E18
+e19 = env.E19
+e20 = env.E20
+e21 = env.E21
+e22 = env.E22
+e23 = env.E23
+e24 = env.E24
+e25 = env.E25
+e26 = env.E26
+e27 = env.E27
+e28 = env.E28
+e29 = env.E29
+e30 = env.E30
+e31 = env.E31
+absent = env.ABSENT ?: "none"
+base = 1
+profile "prod" {
+  base = 2
+}

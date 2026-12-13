@@ -1176,7 +1176,19 @@ fn rb_063_no_unsafe_blocks_in_workspace() {
                                     && enclosing_fn.is_some_and(|line| {
                                         line.contains("fn restore_default_sigpipe")
                                     });
-                                if !sigpipe_exception {
+                                // L-P61 --OUT/INPUT IDENTITY: the ruling
+                                // authorises exactly one new unsafe block for
+                                // the Windows file-identity FFI; it is
+                                // labelled, closed on every path, and calls
+                                // only kernel32.
+                                let identity_exception = path
+                                    .ends_with(std::path::Path::new("active-cli/src/main.rs"))
+                                    && lines[..=i]
+                                        .iter()
+                                        .rev()
+                                        .find(|line| line.starts_with("fn "))
+                                        .is_some_and(|line| line.contains("fn file_identity"));
+                                if !sigpipe_exception && !identity_exception {
                                     hits.push(format!(
                                         "{}:{}: {}",
                                         path.display(),

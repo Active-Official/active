@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+### Add: simulation command (L-P61)
+
+`active simulate <simulation.active> <document.active>` evaluates a
+document under a mock environment/include closure. Flags are
+`--format text|json`, `--out`, `--budget-profile
+strict|interactive|trusted`, and `--today YYYY-MM-DD`. It requires
+evaluate, inspect, and (with `--out`) apply. Exit 0 emits a report;
+exit 1 covers E060 stale/malformed, E048 closure/profile, E015
+containment, E027 material selectors, X001-X006 budget, and I/O; exit 2
+is usage. `--out` is atomic, never aliases an input, and is untouched on
+refusal. Vectors 0111-0117, `spec/simulation.md`, the sandbox §2b and
+effects placements, the E060 diagnostics row, and the CI `simulation`
+job travel with the command.
+
 ### Add: lineage command (L-P65)
 
 `active lineage <path> <file>` reports

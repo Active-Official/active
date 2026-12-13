@@ -808,3 +808,53 @@ surface = "lineage"
 file = "lineage/0110-determinism"
 kind = "clean"
 harness = "lineage"
+
+# L-P61 simulation bundles (0111-0117).
+[[bundles]]
+id = "0111-mock-env"
+surface = "simulation"
+file = "simulation/0111-mock-env"
+kind = "clean"
+harness = "simulate"
+
+[[bundles]]
+id = "0112-ambient-env"
+surface = "simulation"
+file = "simulation/0112-ambient-env"
+kind = "refused"
+harness = "simulate"
+
+[[bundles]]
+id = "0113-mock-include"
+surface = "simulation"
+file = "simulation/0113-mock-include"
+kind = "clean"
+harness = "simulate"
+
+[[bundles]]
+id = "0114-ambient-include"
+surface = "simulation"
+file = "simulation/0114-ambient-include"
+kind = "refused"
+harness = "simulate"
+
+[[bundles]]
+id = "0115-mock-secret"
+surface = "simulation"
+file = "simulation/0115-mock-secret"
+kind = "clean"
+harness = "simulate"
+
+[[bundles]]
+id = "0116-determinism"
+surface = "simulation"
+file = "simulation/0116-determinism"
+kind = "clean"
+harness = "simulate"
+
+[[bundles]]
+id = "0117-stale-simulation"
+surface = "simulation"
+file = "simulation/0117-stale-simulation"
+kind = "refused"
+harness = "simulate"

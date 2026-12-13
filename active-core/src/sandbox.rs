@@ -495,7 +495,7 @@ impl InputClosure {
     }
 }
 
-fn normalize_include_key(key: &str) -> Result<String, ClosureError> {
+pub(crate) fn normalize_include_key(key: &str) -> Result<String, ClosureError> {
     if key.contains('\\')
         || key.starts_with('/')
         || key.starts_with("//")
@@ -535,7 +535,7 @@ fn put_str(hasher: &mut blake3::Hasher, text: &str) {
     hasher.update(text.as_bytes());
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -665,6 +665,24 @@ impl Sandbox {
     /// Parse the closure document. Every closure-bound parse field is set
     /// here; the caller's options supply only healing and parse budgets.
     pub fn parse(&self, options: ParseOptions) -> Result<SandboxedModule, Vec<Diagnostic>> {
+        self.parse_inner(options, true)
+    }
+
+    /// The same parse as `parse`, but without the undeclared-profile
+    /// check, so a caller can apply the strict Warning gate before profile
+    /// validation. Every other observable behaviour is identical.
+    pub(crate) fn parse_deferring_profile_check(
+        &self,
+        options: ParseOptions,
+    ) -> Result<SandboxedModule, Vec<Diagnostic>> {
+        self.parse_inner(options, false)
+    }
+
+    fn parse_inner(
+        &self,
+        options: ParseOptions,
+        check_profile: bool,
+    ) -> Result<SandboxedModule, Vec<Diagnostic>> {
         let mut options = options;
         options.enable_includes = true;
         options.resolve_includes = true;
@@ -707,25 +725,69 @@ impl Sandbox {
             }
         };
         self.rebrand_files(&mut module);
-        if let Some(profile) = &self.closure.profile_override {
-            if !module.profiles.contains_key(profile) {
-                let diagnostic = Diagnostic {
-                    severity: crate::diag::Severity::Error,
-                    code: "E048".into(),
-                    message: format!("sandbox profile `{profile}` is not declared by the document"),
-                    path: Some("active_profile".into()),
-                    span: None,
-                    repair: None,
-                    confidence: 1.0,
-                    file: None,
-                };
-                return Err(vec![diagnostic]);
+        if check_profile {
+            if let Some(profile) = &self.closure.profile_override {
+                if !module.profiles.contains_key(profile) {
+                    let diagnostic = Diagnostic {
+                        severity: crate::diag::Severity::Error,
+                        code: "E048".into(),
+                        message: format!(
+                            "sandbox profile `{profile}` is not declared by the document"
+                        ),
+                        path: Some("active_profile".into()),
+                        span: None,
+                        repair: None,
+                        confidence: 1.0,
+                        file: None,
+                    };
+                    return Err(vec![diagnostic]);
+                }
             }
         }
         Ok(SandboxedModule {
             module,
             id: self.id,
         })
+    }
+
+    /// L-P61/L-P58 seam: evaluate a sandboxed module through the closure
+    /// guard, returning the expanded module and receipt parts. The id is
+    /// checked exactly as `checked_module` does before any evaluation.
+    // Same pinned `Result<SeamSuccess, SeamError>` signature as
+    // `Engine::evaluate_seam`: the large Err variant is required by the seam.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn evaluate_for_simulation(
+        &self,
+        module: &SandboxedModule,
+        engine: Engine,
+    ) -> Result<crate::eval::SeamSuccess, crate::eval::SeamError> {
+        let checked = match self.checked_module(module) {
+            Ok(checked) => checked,
+            Err(error) => return Err(self.seam_error(error, module, engine)),
+        };
+        let guarded = match self.guarded_engine(&engine) {
+            Ok(guarded) => guarded,
+            Err(error) => return Err(self.seam_error(error, module, engine)),
+        };
+        guarded.evaluate_seam(checked, &crate::Demand::All)
+    }
+
+    fn seam_error(
+        &self,
+        error: EvalError,
+        module: &SandboxedModule,
+        engine: Engine,
+    ) -> crate::eval::SeamError {
+        let mut diagnostics = module.module.diagnostics.clone();
+        diagnostics.extend(module.module.healing.clone());
+        diagnostics.extend(error.attached_warnings().iter().cloned());
+        crate::eval::SeamError {
+            error,
+            module: module.module.clone(),
+            engine,
+            diagnostics,
+            seeds: crate::secret::SecretRedactor::new(),
+        }
     }
 
     fn checked_module<'a>(&self, module: &'a SandboxedModule) -> Result<&'a Module, EvalError> {

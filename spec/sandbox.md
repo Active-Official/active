@@ -131,6 +131,19 @@ paths would over-redact). The closure cannot fix this by growing; a host
 must raise the analysis scale or refuse the export. This is an E048
 subcase, not a new code.
 
+## 2b. Simulation use (L-P61)
+
+The simulation document builds the `InputClosure`: `environment` is the
+closure env, `includes` are the include files with computed digests, and
+`profile` is the closure profile. Sandbox mechanics are unchanged only
+in closure construction, include loading, env guard and evaluation. An
+absolute, escaping or malformed include is **E015** containment; **E016**
+is include cycle/depth only, never containment. Profile validation in
+simulation is the deferred-profile-check seam's **E048**, applied after
+the strict parse-Warning gate, so a document parse Warning outranks an
+undeclared profile. That ordering is a diagnostic-precedence change, not
+a change to closure mechanics.
+
 ## 3. Determinism
 
 For the same closure and engine configuration, a sandboxed run that is

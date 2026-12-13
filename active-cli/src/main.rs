@@ -10,6 +10,7 @@ use active_core::{
     parse_file, Budget, Demand, Engine, EvalError, InputClosure, ParseOptions, Sandbox, Style,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -1497,6 +1498,25 @@ enum Commands {
     Budget {
         #[command(subcommand)]
         action: BudgetAction,
+    },
+    /// Run a document under a mock simulation closure (L-P61)
+    Simulate {
+        /// Simulation file (.active)
+        simulation: PathBuf,
+        /// Document file (.active)
+        document: PathBuf,
+        /// Output format: text (default) or json
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<std::ffi::OsString>,
+        /// Write the report to this path instead of stdout
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Budget profile (strict, interactive or trusted; default strict)
+        #[arg(long, value_name = "PROFILE")]
+        budget_profile: Option<std::ffi::OsString>,
+        /// ISO date (YYYY-MM-DD); default is the UTC system date
+        #[arg(long, value_name = "DATE")]
+        today: Option<std::ffi::OsString>,
     },
     /// Show the provenance lineage of one value path
     Lineage {
@@ -3374,7 +3394,7 @@ fn write_envelope_v2(path: &std::path::Path, body: EnvelopeV2<'_>) -> anyhow::Re
     // L-P41: a receipt is a committed artifact too. A plain truncating
     // write can leave half a receipt after a crash; publish it through
     // the same atomic path the plan receipts use.
-    atomic_write(path, text.as_bytes())
+    Ok(atomic_write(path, text.as_bytes())?)
 }
 
 /// Trace-size profile for the debug trace surface (L-P51 §6.3): the
@@ -4112,7 +4132,7 @@ fn write_audit_trail(
     // and envelope receipts. Publish it through the same atomic path so a
     // crash cannot leave half a document and a symlink planted at the
     // target is replaced as a link, never followed.
-    atomic_write(path, doc.as_bytes())
+    Ok(atomic_write(path, doc.as_bytes())?)
 }
 
 /// LANG-F-010: a parse failure that was asked for an audit writes one. No
@@ -4180,7 +4200,7 @@ fn write_failed_parse_audit(
         codes_list,
     );
     // L-P35 review H1: the failed-parse audit publishes atomically too.
-    atomic_write(path, doc.as_bytes())
+    Ok(atomic_write(path, doc.as_bytes())?)
 }
 
 /// Decidable graph query entry point (PROPOSAL §2.6, CHECKLIST
@@ -5885,7 +5905,7 @@ fn write_apply_refusal_receipt(
     let document = serde_json::json!({ "refusal": refusal });
     let rendered = serde_json::to_string_pretty(&document)
         .map_err(|e| anyhow::anyhow!("receipt serialize failed: {e}"))?;
-    atomic_write(path, rendered.as_bytes())
+    Ok(atomic_write(path, rendered.as_bytes())?)
 }
 
 fn normalize_approve(approve: &str) -> String {
@@ -5914,14 +5934,121 @@ impl Drop for Prepared {
     }
 }
 
+/// Structured atomic-write failure: the stage is carried as data because
+/// simulate must map it to a fixed reason while every other caller keeps
+/// the live byte-identical messages through Display.
+pub(crate) enum AtomicWriteError {
+    SymlinkRefused {
+        target: PathBuf,
+    },
+    TempCreate {
+        temp: PathBuf,
+        error: std::io::Error,
+    },
+    TempCreateExhausted {
+        target: PathBuf,
+    },
+    Write {
+        temp: PathBuf,
+        error: std::io::Error,
+    },
+    Rename {
+        target: PathBuf,
+        error: std::io::Error,
+    },
+    RenameRestorePermissions {
+        target: PathBuf,
+        rename: std::io::Error,
+        restore: std::io::Error,
+    },
+    PublishedRestorePermissions {
+        target: PathBuf,
+        error: std::io::Error,
+    },
+}
+
+impl std::fmt::Debug for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AtomicWriteError::SymlinkRefused { .. } => {
+                write!(f, "AtomicWriteError::SymlinkRefused")
+            }
+            AtomicWriteError::TempCreate { error, .. } => {
+                write!(f, "AtomicWriteError::TempCreate {{ error: {error:?} }}")
+            }
+            AtomicWriteError::TempCreateExhausted { .. } => {
+                write!(f, "AtomicWriteError::TempCreateExhausted")
+            }
+            AtomicWriteError::Write { error, .. } => {
+                write!(f, "AtomicWriteError::Write {{ error: {error:?} }}")
+            }
+            AtomicWriteError::Rename { error, .. } => {
+                write!(f, "AtomicWriteError::Rename {{ error: {error:?} }}")
+            }
+            AtomicWriteError::RenameRestorePermissions {
+                rename, restore, ..
+            } => write!(
+                f,
+                "AtomicWriteError::RenameRestorePermissions {{ rename: {rename:?}, restore: {restore:?} }}"
+            ),
+            AtomicWriteError::PublishedRestorePermissions { error, .. } => write!(
+                f,
+                "AtomicWriteError::PublishedRestorePermissions {{ error: {error:?} }}"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AtomicWriteError::SymlinkRefused { target } => {
+                write!(
+                    f,
+                    "refusing to replace the symlink {}",
+                    display_path(target)
+                )
+            }
+            AtomicWriteError::TempCreate { temp, error } => {
+                write!(f, "cannot create {}: {error}", display_path(temp))
+            }
+            AtomicWriteError::TempCreateExhausted { target } => write!(
+                f,
+                "cannot create a temporary file next to {}",
+                display_path(target)
+            ),
+            AtomicWriteError::Write { temp, error } => {
+                write!(f, "cannot write {}: {error}", display_path(temp))
+            }
+            AtomicWriteError::Rename { target, error } => {
+                write!(f, "cannot publish {}: {error}", display_path(target))
+            }
+            AtomicWriteError::RenameRestorePermissions { target, rename, .. } => write!(
+                f,
+                "cannot publish {} ({rename}); the destination's permissions could not be restored",
+                display_path(target)
+            ),
+            AtomicWriteError::PublishedRestorePermissions { target, error } => write!(
+                f,
+                "published {} but could not restore its permissions: {error}",
+                display_path(target)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AtomicWriteError {}
+
 /// Create the temporary file for an atomic publish, owner-only on Unix
 /// and never following a pre-created path. The caller publishes it.
 #[allow(clippy::permissions_set_readonly_false)]
-fn prepare_write(path: &Path, bytes: &[u8]) -> anyhow::Result<Prepared> {
+fn prepare_write(path: &Path, bytes: &[u8]) -> Result<Prepared, AtomicWriteError> {
     // A symlink at the target is not a file to replace.
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
-            anyhow::bail!("refusing to replace the symlink {}", display_path(path));
+            return Err(AtomicWriteError::SymlinkRefused {
+                target: path.to_path_buf(),
+            });
         }
     }
     let parent = match path.parent() {
@@ -5952,12 +6079,12 @@ fn prepare_write(path: &Path, bytes: &[u8]) -> anyhow::Result<Prepared> {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                anyhow::bail!("cannot create {}: {error}", display_path(&tmp));
+                return Err(AtomicWriteError::TempCreate { temp: tmp, error });
             }
         };
         if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
             let _ = std::fs::remove_file(&tmp);
-            anyhow::bail!("cannot write {}: {error}", display_path(&tmp));
+            return Err(AtomicWriteError::Write { temp: tmp, error });
         }
         drop(file);
         // Capture but do not apply the target's permissions: the temp
@@ -5969,15 +6096,14 @@ fn prepare_write(path: &Path, bytes: &[u8]) -> anyhow::Result<Prepared> {
             permissions,
         });
     }
-    anyhow::bail!(
-        "cannot create a temporary file next to {}",
-        display_path(path)
-    );
+    Err(AtomicWriteError::TempCreateExhausted {
+        target: path.to_path_buf(),
+    })
 }
 
 /// Publish a prepared temporary file over its target.
 #[allow(clippy::permissions_set_readonly_false)]
-fn publish(prepared: &mut Prepared, path: &Path) -> anyhow::Result<()> {
+fn publish(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError> {
     let tmp = prepared.path.clone();
     // The temp stays owner-only until the rename; the target's mode is
     // restored afterwards (a read-only target must be writable to rename
@@ -5991,24 +6117,28 @@ fn publish(prepared: &mut Prepared, path: &Path) -> anyhow::Result<()> {
     }
     if let Err(error) = std::fs::rename(&tmp, path) {
         if let Some(permissions) = prepared.permissions.take() {
-            if std::fs::set_permissions(path, permissions).is_err() {
+            if let Err(restore) = std::fs::set_permissions(path, permissions) {
                 let _ = std::fs::remove_file(&tmp);
-                anyhow::bail!(
-                    "cannot publish {} ({error}); the destination's permissions could not be restored",
-                    display_path(path)
-                );
+                return Err(AtomicWriteError::RenameRestorePermissions {
+                    target: path.to_path_buf(),
+                    rename: error,
+                    restore,
+                });
             }
         }
         let _ = std::fs::remove_file(&tmp);
-        anyhow::bail!("cannot publish {}: {error}", display_path(path));
+        return Err(AtomicWriteError::Rename {
+            target: path.to_path_buf(),
+            error,
+        });
     }
     prepared.published = true;
     if let Some(permissions) = prepared.permissions.take() {
         if let Err(error) = std::fs::set_permissions(path, permissions) {
-            anyhow::bail!(
-                "published {} but could not restore its permissions: {error}",
-                display_path(path)
-            );
+            return Err(AtomicWriteError::PublishedRestorePermissions {
+                target: path.to_path_buf(),
+                error,
+            });
         }
     }
     #[cfg(unix)]
@@ -6023,7 +6153,7 @@ fn publish(prepared: &mut Prepared, path: &Path) -> anyhow::Result<()> {
 }
 
 /// Write a file atomically, preserving an existing target's permissions.
-fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
     let mut prepared = prepare_write(path, bytes)?;
     publish(&mut prepared, path)
 }
@@ -6222,6 +6352,7 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         // so it needs evaluate (the engine adds read-secrets when the
         // document reads env or secrets).
         Commands::Why { .. } => Some(Capability::Evaluate),
+        Commands::Simulate { .. } => None,
         Commands::Fmt { write: true, .. } => Some(Capability::Apply),
         // L-P51: `--trace FILE` is a workspace write (apply). A
         // source-backed query evaluates the document (evaluate); only a
@@ -6331,6 +6462,26 @@ fn main() -> anyhow::Result<()> {
     let worker = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(move || -> anyhow::Result<()> {
+    // Simulate's manual validation is exit 2 and must beat the capability
+    // name parse in (b); it runs before the held set is built.
+    if let Commands::Simulate {
+        format,
+        budget_profile,
+        today,
+        out,
+        ..
+    } = &cli.command
+    {
+        if let Err(line) = validate_simulate_manual(
+            format.as_ref(),
+            budget_profile.as_ref(),
+            today.as_ref(),
+            out.as_ref(),
+        ) {
+            eprintln!("{line}");
+            std::process::exit(2);
+        }
+    }
     let held = if cli.capability.is_empty() {
         active_core::CapabilitySet::all()
     } else {
@@ -6338,7 +6489,12 @@ fn main() -> anyhow::Result<()> {
             cli.capability.iter().map(String::as_str),
         ) {
             Ok(set) => set,
-            Err(error) => anyhow::bail!("invalid --capability: {error}"),
+            Err(error) => {
+                if matches!(cli.command, Commands::Simulate { .. }) {
+                    anyhow::bail!("invalid --capability: {}", escape_capability_echo(&error));
+                }
+                anyhow::bail!("invalid --capability: {error}")
+            }
         }
     };
     HELD_CAPABILITIES.set(held).ok();
@@ -6363,6 +6519,24 @@ fn main() -> anyhow::Result<()> {
                     required.as_str()
                 );
             }
+        }
+    }
+    // Simulate needs evaluate, then inspect, then apply iff --out. The
+    // core re-checks the first two; apply is CLI-only.
+    if let Commands::Simulate { out, .. } = &cli.command {
+        for required in [
+            active_core::Capability::Evaluate,
+            active_core::Capability::Inspect,
+        ] {
+            if !held.contains(required) {
+                anyhow::bail!(
+                    "E049: capability '{}' is not granted",
+                    required.as_str()
+                );
+            }
+        }
+        if out.is_some() && !held.contains(active_core::Capability::Apply) {
+            anyhow::bail!("E049: capability 'apply' is not granted");
         }
     }
     // Lineage needs BOTH evaluate and inspect: evaluate first, then
@@ -6390,6 +6564,32 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(manifest) = cli.sandbox_closure.clone() {
         install_sandbox_manifest(&manifest);
+        // Simulate uses the parsed-flag scan: a positional or a flag value
+        // spelling a droppable flag is exempt, and `--` ends the flags.
+        if let Commands::Simulate {
+            format,
+            out,
+            budget_profile,
+            today,
+            ..
+        } = &cli.command
+        {
+            for (flag, present) in [
+                ("--budget-profile", budget_profile.is_some()),
+                ("--today", today.is_some()),
+                ("--format", format.is_some()),
+                ("--out", out.is_some()),
+            ] {
+                if present {
+                    anyhow::bail!(
+                        "--sandbox-closure does not silently drop `{flag}`; configure it in the closure/engine or remove it"
+                    );
+                }
+            }
+            anyhow::bail!(
+                "--sandbox-closure is not closure-wired for this command yet; use eval, check, convert, graph, impact, why, or inspect"
+            );
+        }
         let inspect_command = matches!(cli.command, Commands::Inspect { .. });
         for arg in std::env::args_os().skip(1) {
             let arg = arg.to_string_lossy();
@@ -10862,7 +11062,33 @@ fn main() -> anyhow::Result<()> {
             profile,
             budget_profile,
         } => {
-            run_lineage(file, path, format, history, profile, budget_profile)?;
+            run_lineage(LineageInvocation {
+                file,
+                path,
+                format,
+                history,
+                profile,
+                budget_profile,
+            })?;
+        }
+        Commands::Simulate {
+            simulation,
+            document,
+            format,
+            out,
+            budget_profile,
+            today,
+        } => {
+            run_simulate(SimulateInvocation {
+                simulation,
+                document,
+                format,
+                out,
+                budget_profile,
+                today,
+                parse_bytes,
+                parse_ms,
+            })?;
         }
         Commands::Doctor { path, format } => {
             let explicit = path.is_some();
@@ -11007,15 +11233,25 @@ fn split_lineage_file(name: &str) -> (String, String) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_lineage(
+/// One `active lineage` invocation.
+struct LineageInvocation {
     file: PathBuf,
     path: String,
     format: LineageOutputFormat,
     history: usize,
     profile: Option<String>,
     budget_profile: BudgetProfile,
-) -> anyhow::Result<()> {
+}
+
+fn run_lineage(invocation: LineageInvocation) -> anyhow::Result<()> {
+    let LineageInvocation {
+        file,
+        path,
+        format,
+        history,
+        profile,
+        budget_profile,
+    } = invocation;
     let format = match format {
         LineageOutputFormat::Json => LineageFormat::Json,
         LineageOutputFormat::Text => LineageFormat::Text,
@@ -11175,6 +11411,770 @@ fn report_lineage_eval_error(
             message
         ),
         None => eprintln!("[Error] {}: {}", error.code(), message),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimulateFormat {
+    Json,
+    Text,
+}
+
+fn validate_simulate_manual(
+    format: Option<&std::ffi::OsString>,
+    budget_profile: Option<&std::ffi::OsString>,
+    today: Option<&std::ffi::OsString>,
+    out: Option<&PathBuf>,
+) -> Result<(), String> {
+    if let Some(value) = format {
+        let text = value
+            .to_str()
+            .ok_or_else(|| "error: invalid value for '--format': expected json|text".to_string())?;
+        if text != "json" && text != "text" {
+            return Err("error: invalid value for '--format': expected json|text".into());
+        }
+    }
+    if let Some(value) = budget_profile {
+        let text = value.to_str().ok_or_else(|| {
+            "error: invalid value for '--budget-profile': expected strict|interactive|trusted"
+                .to_string()
+        })?;
+        if !matches!(text, "strict" | "interactive" | "trusted") {
+            return Err(
+                "error: invalid value for '--budget-profile': expected strict|interactive|trusted"
+                    .into(),
+            );
+        }
+    }
+    if let Some(value) = today {
+        let text = value.to_str().ok_or_else(|| {
+            "error: invalid value for '--today': expected a valid ISO date (YYYY-MM-DD)".to_string()
+        })?;
+        if !active_core::simulate::validate_today(text) {
+            return Err(
+                "error: invalid value for '--today': expected a valid ISO date (YYYY-MM-DD)".into(),
+            );
+        }
+    }
+    if let Some(value) = out {
+        if value.as_os_str().is_empty() {
+            return Err("error: invalid value for '--out': path must not be empty".into());
+        }
+    }
+    Ok(())
+}
+
+fn simulate_format(format: Option<&std::ffi::OsString>) -> SimulateFormat {
+    match format.and_then(|value| value.to_str()) {
+        Some("json") => SimulateFormat::Json,
+        _ => SimulateFormat::Text,
+    }
+}
+
+fn simulate_budget_profile(profile: Option<&std::ffi::OsString>) -> active_core::BudgetProfileName {
+    match profile.and_then(|value| value.to_str()) {
+        Some("interactive") => active_core::BudgetProfileName::Interactive,
+        Some("trusted") => active_core::BudgetProfileName::Trusted,
+        _ => active_core::BudgetProfileName::Strict,
+    }
+}
+
+fn escape_capability_echo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code <= 0x1F || code == 0x7F {
+            out.push_str(&format!("\\u{code:04x}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn escape_operator_path(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if ch.is_control() {
+            out.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn simulate_base_name(path: &Path) -> Result<String, String> {
+    match path.file_name() {
+        None => Err("path has no file name".into()),
+        Some(name) => {
+            let text = name
+                .to_str()
+                .ok_or_else(|| "file name is not valid UTF-8".to_string())?;
+            if text.chars().any(|ch| ch.is_control() || ch == '\\') {
+                return Err("file name is not a valid base name".into());
+            }
+            Ok(text.to_string())
+        }
+    }
+}
+
+enum BoundedRead {
+    Source(String),
+    Oversize(u64),
+    Reason(String),
+}
+
+enum BoundedBytes {
+    Bytes(Vec<u8>),
+    Oversize(u64),
+    Reason(String),
+}
+
+/// The read stage, factored so a deterministic test can supply metadata
+/// length and a reader that yields limit + 1 bytes without a filesystem
+/// race. Metadata-over-cap refuses before the reader is touched.
+fn read_bounded_reader<R: std::io::Read>(
+    mut reader: R,
+    metadata_len: u64,
+    limit: usize,
+) -> BoundedBytes {
+    let unlimited = limit == active_core::parser::UNLIMITED_PARSE_BYTES;
+    if !unlimited && metadata_len > limit as u64 {
+        return BoundedBytes::Oversize(metadata_len);
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) =
+        std::io::Read::take(&mut reader, limit.saturating_add(1) as u64).read_to_end(&mut bytes)
+    {
+        return BoundedBytes::Reason(error.to_string());
+    }
+    if !unlimited && bytes.len() > limit {
+        return BoundedBytes::Oversize(bytes.len() as u64);
+    }
+    BoundedBytes::Bytes(bytes)
+}
+
+fn read_bounded_utf8(path: &Path, limit: usize) -> BoundedRead {
+    let unlimited = limit == active_core::parser::UNLIMITED_PARSE_BYTES;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return BoundedRead::Reason(error.to_string()),
+    };
+    if !metadata.is_file() {
+        return BoundedRead::Reason("not a regular file".into());
+    }
+    if !unlimited && metadata.len() > limit as u64 {
+        return BoundedRead::Oversize(metadata.len());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // A FIFO swapped in after the path check must not block the open.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => return BoundedRead::Reason(error.to_string()),
+    };
+    let opened = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return BoundedRead::Reason(error.to_string()),
+    };
+    if !opened.is_file() {
+        return BoundedRead::Reason("not a regular file".into());
+    }
+    match read_bounded_reader(file, opened.len(), limit) {
+        BoundedBytes::Bytes(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => BoundedRead::Source(text),
+            Err(_) => BoundedRead::Reason("not valid UTF-8".into()),
+        },
+        BoundedBytes::Oversize(size) => BoundedRead::Oversize(size),
+        BoundedBytes::Reason(reason) => BoundedRead::Reason(reason),
+    }
+}
+
+fn ambient_snapshot() -> BTreeMap<String, String> {
+    let mut chosen: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(value) = value.to_str() else {
+            continue;
+        };
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '=')
+        {
+            continue;
+        }
+        let folded = active_core::simulate::canonical_env_name(name);
+        let exact = name == folded;
+        match chosen.get_mut(&folded) {
+            None => {
+                chosen.insert(folded, (exact, value.to_string()));
+            }
+            Some((existing_exact, existing_value)) => {
+                if exact && !*existing_exact {
+                    *existing_exact = true;
+                    *existing_value = value.to_string();
+                }
+            }
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|(name, (_, value))| (name, value))
+        .collect()
+}
+
+fn utc_today() -> Option<String> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let days = (seconds / 86_400) as i64;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some(format!("{year:04}-{m:02}-{d:02}"))
+}
+
+/// One `active simulate` invocation: the parsed command plus the
+/// process-wide parse limits resolved once in `main`.
+struct SimulateInvocation {
+    simulation: PathBuf,
+    document: PathBuf,
+    format: Option<std::ffi::OsString>,
+    out: Option<PathBuf>,
+    budget_profile: Option<std::ffi::OsString>,
+    today: Option<std::ffi::OsString>,
+    parse_bytes: usize,
+    parse_ms: u64,
+}
+
+fn run_simulate(invocation: SimulateInvocation) -> anyhow::Result<()> {
+    let SimulateInvocation {
+        simulation,
+        document,
+        format,
+        out,
+        budget_profile,
+        today,
+        parse_bytes,
+        parse_ms,
+    } = invocation;
+    let simulation_name = simulate_base_name(&simulation).map_err(|reason| {
+        anyhow::anyhow!(
+            "cannot read {}: {reason}",
+            escape_operator_path(&simulation)
+        )
+    })?;
+    let document_name = simulate_base_name(&document).map_err(|reason| {
+        anyhow::anyhow!("cannot read {}: {reason}", escape_operator_path(&document))
+    })?;
+    if let Some(out_path) = &out {
+        if let Some(line) = out_identity_refusal(out_path, &simulation, &document) {
+            eprintln!("{line}");
+            std::process::exit(1);
+        }
+    }
+    let simulation_source = match read_bounded_utf8(&simulation, parse_bytes) {
+        BoundedRead::Source(source) => source,
+        BoundedRead::Oversize(n) => anyhow::bail!(
+            "E029: parse budget exceeded: input is {n} bytes; the limit is {parse_bytes}"
+        ),
+        BoundedRead::Reason(reason) => anyhow::bail!(
+            "cannot read {}: {reason}",
+            escape_operator_path(&simulation)
+        ),
+    };
+    let format = simulate_format(format.as_ref());
+    let budget_profile = simulate_budget_profile(budget_profile.as_ref());
+    let today_source = if today.is_some() {
+        active_core::TodaySource::Flag
+    } else {
+        active_core::TodaySource::SystemDate
+    };
+    let today = match today.as_ref().and_then(|value| value.to_str()) {
+        Some(value) => value.to_string(),
+        None => utc_today().ok_or_else(|| anyhow::anyhow!("cannot read the system date"))?,
+    };
+    let prepare = active_core::PrepareSimulationRequest {
+        simulation_source,
+        simulation_name,
+        document_name: document_name.clone(),
+        today,
+        today_source,
+        budget_profile,
+        capabilities: held_authority(),
+        parse_limits: active_core::ParseLimits {
+            max_input_bytes: parse_bytes,
+            max_wall_ms: parse_ms,
+            max_nodes: active_core::parser::DEFAULT_MAX_PARSE_NODES,
+        },
+    };
+    let prepared = match active_core::prepare_simulation(&prepare) {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            print_simulate_failure(&failure, &document_name);
+            std::process::exit(1);
+        }
+    };
+    // Only after a successful prepare (schema + freshness) is the
+    // document read; a stale/malformed simulation never touches it.
+    let document_source = match read_bounded_utf8(&document, parse_bytes) {
+        BoundedRead::Source(source) => source,
+        BoundedRead::Oversize(n) => {
+            for diagnostic in prepared.diagnostics() {
+                report_simulate_diagnostic(&diagnostic, "simulation");
+            }
+            anyhow::bail!(
+                "E029: parse budget exceeded: input is {n} bytes; the limit is {parse_bytes}"
+            );
+        }
+        BoundedRead::Reason(reason) => {
+            for diagnostic in prepared.diagnostics() {
+                report_simulate_diagnostic(&diagnostic, "simulation");
+            }
+            anyhow::bail!("cannot read {}: {reason}", escape_operator_path(&document));
+        }
+    };
+    let ambient = ambient_snapshot();
+    match prepared.run(document_source, &ambient) {
+        Ok(report) => {
+            for diagnostic in report.diagnostics() {
+                report_simulate_diagnostic(diagnostic, "document");
+            }
+            let rendered = match format {
+                SimulateFormat::Json => report.render_json(),
+                SimulateFormat::Text => report.render_text(),
+            };
+            match out {
+                Some(path) => {
+                    if let Err(error) = atomic_write(&path, rendered.as_bytes()) {
+                        eprintln!(
+                            "Error: cannot write {}: {}",
+                            escape_operator_path(&path),
+                            simulate_write_reason(&error)
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                None => {
+                    let mut stdout = std::io::stdout().lock();
+                    std::io::Write::write_all(&mut stdout, rendered.as_bytes())?;
+                    let _ = std::io::Write::flush(&mut stdout);
+                }
+            }
+            Ok(())
+        }
+        Err(failure) => {
+            print_simulate_failure(&failure, &document_name);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn report_simulate_diagnostic(diagnostic: &active_core::Diagnostic, fallback: &str) {
+    // Core finalized message/path/file/repair. A file-less diagnostic has
+    // no profile at print time that could prove the request's base name
+    // clean, so it falls back to the fixed word for its stage.
+    let file = diagnostic.file.as_deref().unwrap_or(fallback);
+    report(diagnostic, file);
+}
+
+/// The ordinary fatal evaluation line uses the ERROR TABLE final-line-only
+/// shape (file:line:col when a span exists), never `Error: ` + Display.
+fn print_simulate_eval_final(error: &active_core::EvalError, fallback: &str) {
+    let file = error.file().unwrap_or(fallback);
+    match error.span() {
+        Some(span) => eprintln!(
+            "{}:{}:{}: [Error] {}: {}",
+            file,
+            span.line,
+            span.column,
+            error.code(),
+            error
+        ),
+        None => eprintln!("[Error] {}: {}", error.code(), error),
+    }
+}
+
+fn print_simulate_failure(failure: &active_core::SimulateFailure, fallback: &str) {
+    for diagnostic in &failure.diagnostics {
+        report_simulate_diagnostic(diagnostic, "simulation");
+    }
+    match &failure.error {
+        active_core::SimulateError::SimulationDiagnostics(diagnostics)
+        | active_core::SimulateError::DocumentDiagnostics(diagnostics) => {
+            for diagnostic in diagnostics {
+                report_simulate_diagnostic(diagnostic, "document");
+            }
+            eprintln!("Error: {}", failure.error);
+        }
+        active_core::SimulateError::Evaluation(error) => {
+            // Truncated-material/selector sub-rows keep their exact
+            // `Error: E048:` / `Error: E027:` line; every other fatal
+            // evaluation uses the ERROR TABLE final-line-only shape.
+            if matches!(error.code(), "E048" | "E027") {
+                eprintln!("Error: {}: {}", error.code(), error);
+            } else {
+                let _ = fallback;
+                print_simulate_eval_final(error, "document");
+            }
+        }
+        other => eprintln!("Error: {other}"),
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut std::ffi::c_void;
+    #[repr(C)]
+    struct FileInformation {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut std::ffi::c_void,
+            creation: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandle(handle: Handle, info: *mut FileInformation) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    // SAFETY: the path is a valid NUL-terminated wide string, the handle is
+    // closed on every success path, and the information buffer is sized for
+    // BY_HANDLE_FILE_INFORMATION.
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0,
+            7,
+            std::ptr::null_mut(),
+            3,
+            0x0200_0000,
+            std::ptr::null_mut(),
+        );
+        if handle as isize == -1 {
+            return None;
+        }
+        let mut info = std::mem::zeroed::<FileInformation>();
+        let ok = GetFileInformationByHandle(handle, &mut info);
+        let _ = CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            info.volume as u64,
+            ((info.index_high as u64) << 32) | info.index_low as u64,
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdentityMeta {
+    Absent,
+    Present,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdentityVerdict {
+    Allow,
+    SameFile(&'static str),
+    CannotProve(&'static str),
+}
+
+/// The pure identity verdict: spelling never decides, only the metadata
+/// state and the platform file identity. Fail-closed on any unknown.
+fn identity_verdict(
+    out_meta: IdentityMeta,
+    out_id: Option<(u64, u64)>,
+    inputs: [(IdentityMeta, Option<(u64, u64)>); 2],
+) -> IdentityVerdict {
+    if out_meta == IdentityMeta::Failed {
+        return IdentityVerdict::CannotProve("simulation");
+    }
+    if out_meta == IdentityMeta::Absent {
+        return IdentityVerdict::Allow;
+    }
+    for (label, (meta, id)) in ["simulation", "document"].into_iter().zip(inputs) {
+        match meta {
+            IdentityMeta::Absent => continue,
+            IdentityMeta::Failed => return IdentityVerdict::CannotProve(label),
+            IdentityMeta::Present => match (out_id, id) {
+                (Some(left), Some(right)) if left == right => {
+                    return IdentityVerdict::SameFile(label)
+                }
+                (Some(_), Some(_)) => {}
+                _ => return IdentityVerdict::CannotProve(label),
+            },
+        }
+    }
+    IdentityVerdict::Allow
+}
+
+fn identity_meta(path: &Path) -> IdentityMeta {
+    match std::fs::metadata(path) {
+        Ok(_) => IdentityMeta::Present,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => IdentityMeta::Absent,
+        Err(_) => IdentityMeta::Failed,
+    }
+}
+
+fn identity_line(out: &Path, verdict: IdentityVerdict) -> Option<String> {
+    let path = escape_operator_path(out);
+    match verdict {
+        IdentityVerdict::Allow => None,
+        IdentityVerdict::SameFile(label) => Some(format!(
+            "Error: cannot write {path}: --out is the same file as the {label} input"
+        )),
+        IdentityVerdict::CannotProve(label) => Some(format!(
+            "Error: cannot write {path}: cannot prove --out is distinct from the {label} input"
+        )),
+    }
+}
+
+fn out_identity_refusal(out: &Path, simulation: &Path, document: &Path) -> Option<String> {
+    let out_meta = identity_meta(out);
+    let out_id = if out_meta == IdentityMeta::Present {
+        file_identity(out)
+    } else {
+        None
+    };
+    let simulation_meta = identity_meta(simulation);
+    let document_meta = identity_meta(document);
+    let simulation_id = if simulation_meta == IdentityMeta::Present {
+        file_identity(simulation)
+    } else {
+        None
+    };
+    let document_id = if document_meta == IdentityMeta::Present {
+        file_identity(document)
+    } else {
+        None
+    };
+    identity_line(
+        out,
+        identity_verdict(
+            out_meta,
+            out_id,
+            [
+                (simulation_meta, simulation_id),
+                (document_meta, document_id),
+            ],
+        ),
+    )
+}
+
+fn simulate_write_reason(error: &AtomicWriteError) -> String {
+    match error {
+        AtomicWriteError::SymlinkRefused { .. } => "refusing to replace a symlink".into(),
+        AtomicWriteError::TempCreate { error, .. }
+        | AtomicWriteError::Write { error, .. }
+        | AtomicWriteError::Rename { error, .. } => error.to_string(),
+        AtomicWriteError::TempCreateExhausted { .. } => "cannot create a temporary file".into(),
+        AtomicWriteError::PublishedRestorePermissions { error, .. } => {
+            format!("published but could not restore permissions: {error}")
+        }
+        AtomicWriteError::RenameRestorePermissions { restore, .. } => {
+            format!("rename failed and destination permissions could not be restored: {restore}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod simulate_identity_tests {
+    use super::*;
+
+    // Instance of the CLI named test over the pure identity verdict: the
+    // cannot-prove rows cannot be forced through a real filesystem.
+    #[test]
+    fn simulate_bounded_reads_exact() {
+        struct Unreadable;
+        impl std::io::Read for Unreadable {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the reader must not be touched when metadata is over the cap")
+            }
+        }
+        match read_bounded_reader(Unreadable, 65, 64) {
+            BoundedBytes::Oversize(65) => {}
+            _ => panic!("metadata over the cap refuses before read"),
+        }
+        let grown = [b'a'; 65];
+        match read_bounded_reader(&grown[..], 64, 64) {
+            BoundedBytes::Oversize(65) => {}
+            _ => panic!("a grown file is caught by take(limit + 1)"),
+        }
+        let under = [b'a'; 64];
+        match read_bounded_reader(&under[..], 64, 64) {
+            BoundedBytes::Bytes(bytes) => assert_eq!(bytes, under),
+            _ => panic!("a file exactly at the cap is accepted"),
+        }
+        match read_bounded_reader(&under[..], 64, active_core::parser::UNLIMITED_PARSE_BYTES) {
+            BoundedBytes::Bytes(bytes) => assert_eq!(bytes.len(), 64),
+            _ => panic!("the unlimited sentinel reads the whole file"),
+        }
+    }
+
+    #[test]
+    fn simulate_out_untouched_on_refusal() {
+        let out = Path::new("report.json");
+        let exact = |verdict| identity_line(out, verdict);
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Failed,
+                None,
+                [(IdentityMeta::Absent, None), (IdentityMeta::Absent, None)]
+            ),
+            IdentityVerdict::CannotProve("simulation")
+        );
+        assert_eq!(
+            exact(IdentityVerdict::CannotProve("simulation")).as_deref(),
+            Some(
+                "Error: cannot write report.json: cannot prove --out is distinct from the simulation input"
+            )
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                Some((1, 2)),
+                [(IdentityMeta::Failed, None), (IdentityMeta::Absent, None)]
+            ),
+            IdentityVerdict::CannotProve("simulation")
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                Some((1, 2)),
+                [(IdentityMeta::Present, None), (IdentityMeta::Absent, None)]
+            ),
+            IdentityVerdict::CannotProve("simulation")
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                None,
+                [
+                    (IdentityMeta::Present, Some((1, 2))),
+                    (IdentityMeta::Absent, None)
+                ]
+            ),
+            IdentityVerdict::CannotProve("simulation")
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                Some((1, 2)),
+                [
+                    (IdentityMeta::Present, Some((1, 2))),
+                    (IdentityMeta::Absent, None)
+                ]
+            ),
+            IdentityVerdict::SameFile("simulation")
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                Some((1, 2)),
+                [
+                    (IdentityMeta::Present, Some((3, 4))),
+                    (IdentityMeta::Failed, None)
+                ]
+            ),
+            IdentityVerdict::CannotProve("document")
+        );
+        assert_eq!(
+            exact(IdentityVerdict::CannotProve("document")).as_deref(),
+            Some(
+                "Error: cannot write report.json: cannot prove --out is distinct from the document input"
+            )
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                Some((1, 2)),
+                [
+                    (IdentityMeta::Absent, None),
+                    (IdentityMeta::Present, Some((1, 2)))
+                ]
+            ),
+            IdentityVerdict::SameFile("document")
+        );
+        assert_eq!(
+            exact(IdentityVerdict::SameFile("document")).as_deref(),
+            Some("Error: cannot write report.json: --out is the same file as the document input")
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Present,
+                Some((1, 2)),
+                [
+                    (IdentityMeta::Present, Some((3, 4))),
+                    (IdentityMeta::Present, Some((5, 6)))
+                ]
+            ),
+            IdentityVerdict::Allow
+        );
+        assert_eq!(
+            identity_line(out, IdentityVerdict::Allow),
+            None,
+            "a distinct or absent --out is allowed"
+        );
+        assert_eq!(
+            identity_verdict(
+                IdentityMeta::Absent,
+                None,
+                [(IdentityMeta::Failed, None), (IdentityMeta::Failed, None)]
+            ),
+            IdentityVerdict::Allow,
+            "an absent --out cannot overwrite anything"
+        );
     }
 }
 

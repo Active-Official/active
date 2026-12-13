@@ -1,0 +1,7 @@
+include "lib/limits.active"
+active_profile = "prod"
+port = env.PORT
+stripe_key = secret(env.STRIPE_KEY)
+profile "prod" {
+  service_name = "prod"
+}

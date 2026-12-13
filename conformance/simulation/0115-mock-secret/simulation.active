@@ -1,0 +1,1 @@
+environment = { STRIPE_KEY = "sk_test_synthetic_0000" }

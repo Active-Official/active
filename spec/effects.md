@@ -30,7 +30,9 @@ A value derived from other values carries the union of its inputs'
 effects: interpolation, arithmetic, function application, table and
 array construction, and every other read of an input. A value derived
 from an env-reading value carries `reads-env`; a value derived from a
-secret carries `contains-secret`. Details union and deduplicate.
+secret carries `contains-secret`. Details union and deduplicate. A
+sandboxed env read during simulation is still a `reads-env` effect
+against the closure input, not against the ambient environment.
 
 An alias's effects are its base target's effects; a profile winner at the
 target never flows through an alias, because profile application is
@@ -128,6 +130,10 @@ claim). A path the recorder did not cover carries the string
 `contains-secret` and the value is not redacted, the command refuses
 with **E053** and exits nonzero. The message names the path. A surface
 that can represent `"unknown"` (inspect, `why`, the receipt) reports it.
+
+A simulation report marks `simulated: true` and introduces no fifth
+effect; its effects are the document evaluation's effects under the mock
+closure.
 
 ### 4.2 `why`
 

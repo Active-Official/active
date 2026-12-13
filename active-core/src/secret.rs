@@ -1952,6 +1952,9 @@ pub struct SecretProfile {
     /// identical copy, while spreading it as a substring would rewrite
     /// unrelated text (that stays limited to [`Self::literals`]).
     exact_literals: SecretRedactor,
+    /// Echo-profile seed bytes (sum of distinct seed lengths + 8), zero
+    /// for document/structural profiles. Item 2's S gas term.
+    echo_seed_bytes: u64,
 }
 
 impl SecretProfile {
@@ -2789,6 +2792,7 @@ impl SecretProfile {
             material_at_path,
             computed_path_nodes,
             exact_literals,
+            echo_seed_bytes: 0,
         }
     }
 
@@ -3206,6 +3210,88 @@ impl SecretProfile {
             }
         }
         walk(value, &self.exact_literals, &self.literals)
+    }
+
+    /// L-P61/L-P58 echo profile: seeded only with mock material, empty
+    /// path index, never truncated. The seeds are partitioned once: every
+    /// seed into `exact_literals`, seeds of >= 4 bytes also into
+    /// `literals`. Never build this from ordinary metadata: it is an
+    /// echo-only profile, not a document analysis.
+    pub(crate) fn echo_only<I>(seeds: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut literals = SecretRedactor::new();
+        let mut exact_literals = SecretRedactor::new();
+        let mut distinct = HashSet::new();
+        let mut echo_seed_bytes = 0u64;
+        for seed in seeds {
+            if seed.is_empty() {
+                continue;
+            }
+            if distinct.insert(seed.clone()) {
+                echo_seed_bytes = echo_seed_bytes
+                    .saturating_add(seed.len() as u64)
+                    .saturating_add(8);
+            }
+            exact_literals.insert(seed.clone());
+            if seed.len() >= 4 {
+                literals.insert(seed);
+            }
+        }
+        Self {
+            nodes: HashSet::new(),
+            paths: HashMap::new(),
+            fallback_secret_paths: HashSet::new(),
+            truncated: false,
+            literals,
+            material_envs: HashSet::new(),
+            material_node_paths: HashMap::new(),
+            data_paths: HashSet::new(),
+            export_visible: HashSet::new(),
+            material_at_path: HashSet::new(),
+            computed_path_nodes: HashMap::new(),
+            exact_literals,
+            echo_seed_bytes,
+        }
+    }
+
+    pub(crate) fn echo_seed_bytes(&self) -> u64 {
+        self.echo_seed_bytes
+    }
+
+    /// PROSE echo form: exact match at any seed length, else a substring
+    /// replacement of seeds >= 4 bytes only.
+    pub(crate) fn redact_echo_text(&self, text: &str) -> Option<String> {
+        if self.exact_literals.contains_exact(text) {
+            Some(MARKER.to_string())
+        } else {
+            self.literals.redact_text(text)
+        }
+    }
+
+    /// WHOLE-FIELD echo form: exact-or-any-length-substring material
+    /// redacts the whole field to the marker; never a partial replacement.
+    pub(crate) fn redact_echo_authored_text(&self, text: &str) -> Option<String> {
+        if self.blob_identity_is_material(text) {
+            Some(MARKER.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Item 2's accounted-bytes figure for the path index, using the live
+    /// `(String, NodeId)` entry before Item 3 introduces `PathEntry`.
+    pub(crate) fn index_accounted_bytes(&self) -> usize {
+        self.paths
+            .len()
+            .saturating_mul(std::mem::size_of::<(String, NodeId)>())
+            .saturating_add(
+                self.paths
+                    .keys()
+                    .map(String::len)
+                    .fold(0usize, usize::saturating_add),
+            )
     }
 
     /// Redact secret substrings in text.

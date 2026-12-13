@@ -1,0 +1,4 @@
+models = "infra-2027-01"
+profile = "prod"
+environment = { E00 = "v0", E01 = "v1", E02 = "v2", E03 = "v3", E04 = "v4", E05 = "v5", E06 = "v6", E07 = "v7", E08 = "v8", E09 = "v9", E10 = "v10", E11 = "v11", E12 = "v12", E13 = "v13", E14 = "v14", E15 = "v15", E16 = "v16", E17 = "v17", E18 = "v18", E19 = "v19", E20 = "v20", E21 = "v21", E22 = "v22", E23 = "v23", E24 = "v24", E25 = "v25", E26 = "v26", E27 = "v27", E28 = "v28", E29 = "v29", E30 = "v30", E31 = "v31", ABSENT = null }
+includes = [{ path = "lib/0.active", text = "v0 = 0" }, { path = "lib/1.active", text = "v1 = 1" }, { path = "lib/2.active", text = "v2 = 2" }, { path = "lib/3.active", text = "v3 = 3" }, { path = "lib/4.active", text = "v4 = 4" }, { path = "lib/5.active", text = "v5 = 5" }, { path = "lib/6.active", text = "v6 = 6" }, { path = "lib/7.active", text = "v7 = 7" }]

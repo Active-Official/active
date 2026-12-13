@@ -567,6 +567,54 @@ impl EvalError {
 /// `profile:<name>` or `patch:<op>`. Empty when no merge or patch ran.
 pub type LayerMap = std::collections::BTreeMap<String, String>;
 
+/// One demanded evaluation, success arm. Crate-private seam shared by the
+/// simulation and query surfaces. Debug prints counts only: `value` and
+/// `seeds` are material-bearing and a derived Debug would leak them.
+pub(crate) struct SeamSuccess {
+    pub(crate) value: Value,
+    pub(crate) module: Module,
+    pub(crate) engine: Engine,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) layers: LayerMap,
+    pub(crate) merges: crate::unify::MergeProvenance,
+    pub(crate) seeds: crate::secret::SecretRedactor,
+    pub(crate) charge: ChargeReport,
+    pub(crate) demand: Demand,
+}
+
+impl std::fmt::Debug for SeamSuccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeamSuccess")
+            .field("module_nodes", &self.module.arena.len())
+            .field("diagnostics", &self.diagnostics.len())
+            .field("layers", &self.layers.len())
+            .field("merges", &self.merges.len())
+            .field("charge_total", &self.charge.total)
+            .field("demand", &self.demand)
+            .finish()
+    }
+}
+
+/// One demanded evaluation, failure arm. The expanded/parsed module and
+/// surviving seeds are kept for receipt fields and redaction.
+pub(crate) struct SeamError {
+    pub(crate) error: EvalError,
+    pub(crate) module: Module,
+    pub(crate) engine: Engine,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) seeds: crate::secret::SecretRedactor,
+}
+
+impl std::fmt::Debug for SeamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeamError")
+            .field("code", &self.error.code())
+            .field("module_nodes", &self.module.arena.len())
+            .field("diagnostics", &self.diagnostics.len())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub resilient: bool,
@@ -5700,6 +5748,67 @@ impl Engine {
     /// demanded walk supplies all four (a second pass would double the wall
     /// cost and could diverge on a marginal budget). `Demand::All` reproduces
     /// the whole-document result byte for byte.
+    /// L-P61/L-P58 seam: one demanded evaluation returning the expanded
+    /// module, layers, merges, seeds and charge together. Crate-private;
+    /// the public surfaces above keep their shapes. `Debug` is
+    /// hand-written to counts only because `value` and `seeds` are
+    /// material-bearing.
+    // The Err variant is inherently large (it carries the module, engine
+    // and seeds so redaction and the failure receipt can run); the prompt
+    // pins this exact `Result<SeamSuccess, SeamError>` signature, so the
+    // lint is a consequence of the pinned API, not a missing restructure.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn evaluate_seam(
+        &self,
+        module: &Module,
+        demand: &Demand,
+    ) -> Result<SeamSuccess, SeamError> {
+        let (closure, effective_demand, fallback) = self.demand_closure(module, demand);
+        let layer_owner = crate::layers::begin_owner();
+        let merge_owner = crate::unify::begin_recording_owner();
+        let mut seeds = crate::secret::SecretRedactor::new();
+        let mut charge = ChargeReport { total: 0, limit: 0 };
+        let outcome = self.evaluate_inner_demanded(
+            module,
+            &closure,
+            None,
+            None,
+            Some(&mut seeds),
+            Some(&mut charge),
+        );
+        let layers = layer_owner.finish();
+        let merges = merge_owner.finish();
+        match outcome {
+            Ok((value, mut diagnostics, expanded)) => {
+                diagnostics.extend(fallback);
+                let module = expanded.into_owned();
+                Ok(SeamSuccess {
+                    value,
+                    module,
+                    engine: self.clone(),
+                    diagnostics,
+                    layers,
+                    merges,
+                    seeds,
+                    charge,
+                    demand: effective_demand,
+                })
+            }
+            Err(error) => {
+                let mut diagnostics = module.diagnostics.clone();
+                diagnostics.extend(module.healing.clone());
+                diagnostics.extend(error.attached_warnings().iter().cloned());
+                Err(SeamError {
+                    error,
+                    module: module.clone(),
+                    engine: self.clone(),
+                    diagnostics,
+                    seeds,
+                })
+            }
+        }
+    }
+
     pub fn evaluate_with_layers_merges_and_seeds_demanded(
         &self,
         module: &Module,

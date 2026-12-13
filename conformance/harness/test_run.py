@@ -245,6 +245,8 @@ class RegistryTest(unittest.TestCase):
             "swift",
             "lineage",
             "lineage-cli",
+            "simulate",
+            "simulate-cli",
             "differential",
         }
         wired = {name for name, _, _, _ in PATHS}
@@ -319,6 +321,46 @@ KINDS_BY_SURFACE = {
     "state": {"clean", "refused"},
     "negotiate": {"clean", "refused"},
 }
+SIMULATION_TUPLES = {
+    "0111-mock-env": ("simulation", "simulation/0111-mock-env", "clean", "simulate"),
+    "0112-ambient-env": (
+        "simulation",
+        "simulation/0112-ambient-env",
+        "refused",
+        "simulate",
+    ),
+    "0113-mock-include": (
+        "simulation",
+        "simulation/0113-mock-include",
+        "clean",
+        "simulate",
+    ),
+    "0114-ambient-include": (
+        "simulation",
+        "simulation/0114-ambient-include",
+        "refused",
+        "simulate",
+    ),
+    "0115-mock-secret": (
+        "simulation",
+        "simulation/0115-mock-secret",
+        "clean",
+        "simulate",
+    ),
+    "0116-determinism": (
+        "simulation",
+        "simulation/0116-determinism",
+        "clean",
+        "simulate",
+    ),
+    "0117-stale-simulation": (
+        "simulation",
+        "simulation/0117-stale-simulation",
+        "refused",
+        "simulate",
+    ),
+}
+
 LINEAGE_TUPLES = {
     "0103-base-only": ("lineage", "lineage/0103-base-only", "clean", "lineage"),
     "0104-include-winner-loser": (
@@ -409,6 +451,7 @@ def validate_manifest(
 
     bundle_ids: dict[str, int] = {}
     lineage_seen: dict[str, tuple[str, str, str, str]] = {}
+    simulation_seen: dict[str, tuple[str, str, str, str]] = {}
     for bundle in bundles:
         fields = set(bundle.keys())
         if fields != BUNDLE_FIELDS:
@@ -456,6 +499,8 @@ def validate_manifest(
             errors.append(f"{bid}: harness {harness} has no PATHS entry")
         if surface == "lineage":
             lineage_seen[bid] = (surface, file, kind, harness)
+        if surface == "simulation":
+            simulation_seen[bid] = (surface, file, kind, harness)
 
     for pin in pins:
         pid = pin.get("id")
@@ -474,6 +519,13 @@ def validate_manifest(
             if lineage_seen.get(bid) != expected:
                 errors.append(
                     f"lineage tuple mismatch {bid}: {lineage_seen.get(bid)} != {expected}"
+                )
+        if set(simulation_seen) != set(SIMULATION_TUPLES):
+            errors.append(f"simulation id set mismatch: {sorted(simulation_seen)}")
+        for bid, expected in SIMULATION_TUPLES.items():
+            if simulation_seen.get(bid) != expected:
+                errors.append(
+                    f"simulation tuple mismatch {bid}: {simulation_seen.get(bid)} != {expected}"
                 )
     return errors
 

@@ -297,6 +297,8 @@ pub struct GasModel {
     pub other_units: u64,
     pub dynamic_units: u64,
     pub truncated: bool,
+    /// The static DP total before the index/echo terms; never serialised.
+    pub(crate) static_units: u64,
 }
 
 /// Build the gas reading for a demand. Deterministic by construction:
@@ -337,6 +339,7 @@ pub fn gas_model(
         other_units,
         dynamic_units,
         truncated: cost.truncated,
+        static_units,
     }
 }
 

@@ -1,0 +1,5 @@
+models = "infra-2027-01"
+stale_after = "2027-04-01"
+profile = "prod"
+environment = { PORT = "8080", STRIPE_KEY = "sk_test_synthetic_0000" }
+includes = [{ path = "lib/limits.active", text = "max_retries = 3" }]

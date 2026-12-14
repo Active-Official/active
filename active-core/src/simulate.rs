@@ -942,8 +942,8 @@ impl PreparedSimulation {
 fn gas_extra(echo: &SecretProfile, material: &SecretProfile) -> u64 {
     let seeds = echo
         .echo_seed_bytes()
-        .saturating_add(echo.index_accounted_bytes() as u64);
-    let index = material.index_accounted_bytes() as u64;
+        .saturating_add(echo.path_index().accounted_bytes() as u64);
+    let index = material.path_index().accounted_bytes() as u64;
     seeds.saturating_add(index)
 }
 
@@ -1669,7 +1669,10 @@ fn map_simulation_seam_error(
                 budget_profile,
                 profile_selector: None,
                 echo: &SecretProfile::default(),
-                retained: &gas_profile,
+                // The simulation material profile is this arm's gas
+                // profile; its index already enters through gas_model,
+                // so A is zero here (Item 3 staging completion).
+                retained: &SecretProfile::default(),
                 selectors_always_null: true,
             });
             SimulateFailure {

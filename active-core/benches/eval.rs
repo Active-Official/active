@@ -232,6 +232,44 @@ fn criterion_benchmark(c: &mut Criterion) {
             json.len()
         });
     });
+    // L-P42: the sorted value-path index over 100k paths. Setup clones the
+    // entry vector outside timing; the timed region builds the index and
+    // runs the three queries.
+    let index_source = doc_index_100k();
+    let index_module = parse(&index_source, "bench").expect("must parse");
+    let index_engine = index_bench_engine();
+    let (index_value, index_expanded, index_seeds) = index_engine
+        .evaluate_seeded_expanded(&index_module, &active_core::Demand::All)
+        .expect("must evaluate");
+    let index_profile = active_core::secret::SecretProfile::for_engine(
+        &index_expanded,
+        &index_engine,
+        &index_seeds,
+    );
+    bench_assert_index(
+        index_profile.path_index(),
+        &index_profile,
+        &index_value,
+        &index_expanded,
+    );
+    let index_entries: Vec<(String, active_core::ir::NodeId)> = index_profile
+        .path_index()
+        .iter()
+        .map(|(path, node)| (path.to_string(), node))
+        .collect();
+    group.bench_function("value_path_index", |b| {
+        b.iter_batched(
+            || index_entries.clone(),
+            |entries| {
+                let index = active_core::secret::SortedPathIndex::from_entries(entries);
+                let point = index.lookup("services.s999.f99");
+                let prefix = index.lookup_prefix("services.s1.").count();
+                let range = index.lookup_range("services.s1", "services.s2").count();
+                std::hint::black_box((index.len(), point, prefix, range))
+            },
+            BatchSize::SmallInput,
+        );
+    });
     group.finish();
 
     // LANG-K-004: re-hash cost when 1 KiB literals are in scope.
@@ -273,6 +311,132 @@ fn criterion_benchmark(c: &mut Criterion) {
             json.len()
         });
     });
+}
+
+fn doc_index_100k() -> String {
+    let mut source = String::from("services = {\n");
+    for service in 0..1_000 {
+        source.push_str(&format!("s{service} = {{\n"));
+        for field in 0..100 {
+            if service < 10 && field == 0 {
+                source.push_str(&format!("f{field} = secret(\"bench-secret-{service}\")\n"));
+            } else {
+                source.push_str(&format!("f{field} = {field}\n"));
+            }
+        }
+        source.push_str("}\n");
+    }
+    source.push_str("}\n");
+    source
+}
+
+fn index_bench_engine() -> Engine {
+    let mut engine = Engine::hermetic();
+    engine.resilient = false;
+    engine.budget = active_core::Budget::trusted();
+    engine.budget.max_wall_ms = active_core::eval::UNLIMITED;
+    engine.capabilities = active_core::CapabilitySet::all();
+    engine.env = std::collections::HashMap::new();
+    engine.env_fallback = None;
+    engine.pure = false;
+    engine.materialise_blobs = true;
+    engine.taint_probe = true;
+    engine.profile_override = None;
+    engine.reader_version = None;
+    engine.envelope_gate = Some(active_core::envelope::EnvelopeGate::shipped());
+    engine.envelope_trust = None;
+    engine.blob_salt = None;
+    engine
+}
+
+fn bench_arena_walk(
+    module: &active_core::ir::Module,
+    path: &str,
+) -> Option<active_core::ir::NodeId> {
+    let mut node = module.root?;
+    for segment in path.split('.') {
+        let active_core::ir::Node::Table { fields } = module.get(node)? else {
+            return None;
+        };
+        node = *fields.get(segment)?;
+    }
+    Some(node)
+}
+
+fn bench_assert_index(
+    index: &active_core::secret::SortedPathIndex,
+    profile: &active_core::secret::SecretProfile,
+    value: &active_core::Value,
+    expanded: &active_core::ir::Module,
+) {
+    assert_eq!(index.len(), 101_002, "entry count includes the root");
+    assert_eq!(
+        profile.query_visible_paths(value).len(),
+        101_001,
+        "query-visible count excludes the root"
+    );
+    assert!(index.lookup("services.s999.f99").is_some(), "point lookup");
+    assert_eq!(
+        index.lookup_prefix("services.s1.").count(),
+        101,
+        "segment-boundary prefix: s1 plus its 100 leaves"
+    );
+    assert_eq!(
+        index.lookup_range("services.s1", "services.s2").count(),
+        11_211,
+        "raw byte range: s1, s10-s19 and s100-s199 subtrees"
+    );
+    let index_debug = format!("{index:?}");
+    let redacted = profile.query_visible_paths(value);
+    let mut outputs = vec![index_debug];
+    for (path, node) in index.iter() {
+        outputs.push(path.to_string());
+        outputs.push(format!(
+            "{:?}",
+            active_core::secret::PathEntry {
+                path: path.to_string(),
+                node,
+            }
+        ));
+    }
+    for row in &redacted {
+        let mut segment = String::new();
+        for (position, part) in row.segments().iter().enumerate() {
+            match part {
+                active_core::secret::PathSegment::Key(key) => {
+                    if position > 0 {
+                        segment.push('.');
+                    }
+                    segment.push_str(&profile.redact_text(key).unwrap_or_else(|| key.clone()));
+                }
+                active_core::secret::PathSegment::Index(index) => {
+                    segment.push_str(&format!("[{index}]"));
+                }
+            }
+        }
+        outputs.push(profile.redact_authored_text(&segment).unwrap_or(segment));
+    }
+    for output in &outputs {
+        assert!(
+            !output.contains("***SECRET***"),
+            "index bench output carries a marker"
+        );
+        assert!(
+            !output.contains("bench-secret-"),
+            "index bench output carries a secret literal"
+        );
+    }
+    for (path, node) in index.iter() {
+        if path.is_empty() {
+            assert_eq!(index.lookup(""), expanded.root, "empty root lookup");
+            continue;
+        }
+        assert_eq!(
+            bench_arena_walk(expanded, path),
+            Some(node),
+            "arena oracle at {path}"
+        );
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);

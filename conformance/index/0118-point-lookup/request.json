@@ -1,0 +1,1 @@
+{"queries":[{"kind":"lookup","path":"nested.leaf"},{"kind":"lookup","path":"nested.table"},{"kind":"lookup","path":"arr[0]"},{"kind":"lookup","path":"secret_value"},{"kind":"lookup","path":"missing"},{"kind":"lookup","path":"nested.leaf.child"},{"kind":"lookup","path":"arr[00]"}]}

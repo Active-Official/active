@@ -5742,17 +5742,25 @@ impl Engine {
         outcome.map(|(value, diagnostics)| (value, diagnostics, layers, provenance, seeds))
     }
 
-    /// The demanded form of [`Engine::evaluate_with_layers_merges_and_seeds`]
-    /// (L-P40 §2.4): `inspect --path P` walks the cone `P` and still needs
-    /// the layer, merge, and seed provenance its report renders, so one
-    /// demanded walk supplies all four (a second pass would double the wall
-    /// cost and could diverge on a marginal budget). `Demand::All` reproduces
-    /// the whole-document result byte for byte.
+    /// Public seeded evaluation: the evaluated value, the EXPANDED module
+    /// actually walked, and the evaluation seeds, over the crate-private
+    /// seam. A failure is `Err(EvalError)` only; seam diagnostics are
+    /// dropped unread, never printed, stored or turned into an error.
+    pub fn evaluate_seeded_expanded(
+        &self,
+        module: &Module,
+        demand: &Demand,
+    ) -> Result<(Value, Module, crate::secret::SecretRedactor), EvalError> {
+        match self.evaluate_seam(module, demand) {
+            Ok(success) => Ok((success.value, success.module, success.seeds)),
+            Err(error) => Err(error.error),
+        }
+    }
+
     /// L-P61/L-P58 seam: one demanded evaluation returning the expanded
     /// module, layers, merges, seeds and charge together. Crate-private;
-    /// the public surfaces above keep their shapes. `Debug` is
-    /// hand-written to counts only because `value` and `seeds` are
-    /// material-bearing.
+    /// the public surfaces keep their shapes. `Debug` is hand-written to
+    /// counts only because `value` and `seeds` are material-bearing.
     // The Err variant is inherently large (it carries the module, engine
     // and seeds so redaction and the failure receipt can run); the prompt
     // pins this exact `Result<SeamSuccess, SeamError>` signature, so the
@@ -5809,6 +5817,12 @@ impl Engine {
         }
     }
 
+    /// The demanded form of [`Engine::evaluate_with_layers_merges_and_seeds`]
+    /// (L-P40 §2.4): `inspect --path P` walks the cone `P` and still needs
+    /// the layer, merge, and seed provenance its report renders, so one
+    /// demanded walk supplies all four (a second pass would double the wall
+    /// cost and could diverge on a marginal budget). `Demand::All` reproduces
+    /// the whole-document result byte for byte.
     pub fn evaluate_with_layers_merges_and_seeds_demanded(
         &self,
         module: &Module,

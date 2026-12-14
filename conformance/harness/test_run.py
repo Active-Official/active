@@ -245,6 +245,7 @@ class RegistryTest(unittest.TestCase):
             "swift",
             "lineage",
             "lineage-cli",
+            "index",
             "simulate",
             "simulate-cli",
             "differential",
@@ -320,6 +321,16 @@ KINDS_BY_SURFACE = {
     "crdt": {"clean", "refused"},
     "state": {"clean", "refused"},
     "negotiate": {"clean", "refused"},
+}
+INDEX_TUPLES = {
+    "0118-point-lookup": ("index", "index/0118-point-lookup", "clean", "index"),
+    "0119-prefix-order": ("index", "index/0119-prefix-order", "clean", "index"),
+    "0120-secret-non-emission": (
+        "index",
+        "index/0120-secret-non-emission",
+        "clean",
+        "index",
+    ),
 }
 SIMULATION_TUPLES = {
     "0111-mock-env": ("simulation", "simulation/0111-mock-env", "clean", "simulate"),
@@ -452,6 +463,7 @@ def validate_manifest(
     bundle_ids: dict[str, int] = {}
     lineage_seen: dict[str, tuple[str, str, str, str]] = {}
     simulation_seen: dict[str, tuple[str, str, str, str]] = {}
+    index_seen: dict[str, tuple[str, str, str, str]] = {}
     for bundle in bundles:
         fields = set(bundle.keys())
         if fields != BUNDLE_FIELDS:
@@ -501,6 +513,8 @@ def validate_manifest(
             lineage_seen[bid] = (surface, file, kind, harness)
         if surface == "simulation":
             simulation_seen[bid] = (surface, file, kind, harness)
+        elif surface == "index":
+            index_seen[bid] = (surface, file, kind, harness)
 
     for pin in pins:
         pid = pin.get("id")
@@ -526,6 +540,13 @@ def validate_manifest(
             if simulation_seen.get(bid) != expected:
                 errors.append(
                     f"simulation tuple mismatch {bid}: {simulation_seen.get(bid)} != {expected}"
+                )
+        if set(index_seen) != set(INDEX_TUPLES):
+            errors.append(f"index id set mismatch: {sorted(index_seen)}")
+        for bid, expected in INDEX_TUPLES.items():
+            if index_seen.get(bid) != expected:
+                errors.append(
+                    f"index tuple mismatch {bid}: {index_seen.get(bid)} != {expected}"
                 )
     return errors
 

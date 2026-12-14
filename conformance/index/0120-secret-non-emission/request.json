@@ -1,0 +1,1 @@
+{"queries":[{"kind":"lookup","path":"secret_literal"},{"kind":"lookup","path":"secret_env"},{"kind":"prefix","prefix":"nested"},{"kind":"redacted-list"}]}

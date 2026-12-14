@@ -284,7 +284,7 @@ fn cost_model_for(
 /// dynamic growth (`ChargeReport::total`, or the static DP total when a
 /// caller ran no accountant). The node bill is the cost model's
 /// bounded top-256 ranking; `other_units` carries the ranked-out static
-/// units so the bill always sums to `total`.
+/// units so the bill always sums to `total` in the unclamped, unsaturated regime.
 #[derive(Debug, Clone)]
 pub struct GasModel {
     pub unit: &'static str,
@@ -315,10 +315,15 @@ pub fn gas_model(
     let parse_units = module.source_text.len() as u64;
     let resolve_units = cost.scope_edges;
     let static_units: u64 = cost.class_units.iter().sum();
+    // L-P42: the path index is priced in the materialise class, once per
+    // profile/gas reading. The constructor stays infallible; a gas total
+    // above its finite limit is reported as-is, never refused here.
+    let index_units = profile.path_index().accounted_bytes() as u64;
     let materialise_units = charge
         .as_ref()
         .map(|charge| charge.total)
-        .unwrap_or(static_units);
+        .unwrap_or(static_units)
+        .saturating_add(index_units);
     let dynamic_units = materialise_units.saturating_sub(static_units);
     let ranked_units: u64 = cost.top.iter().map(|node| node.charged_units).sum();
     let other_units = static_units.saturating_sub(ranked_units);

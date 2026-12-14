@@ -1,0 +1,1 @@
+{"queries":[{"kind":"prefix","prefix":"services"},{"kind":"prefix","prefix":"services."},{"kind":"prefix","prefix":"services.."},{"kind":"prefix","prefix":"items"},{"kind":"prefix","prefix":"items[0]"},{"end":"services.s2","kind":"range","start":"services.s1"},{"end":"services","kind":"range","start":"services"},{"end":"zzzz","kind":"range","start":""}]}

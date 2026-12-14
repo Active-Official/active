@@ -1,0 +1,4 @@
+clean = 1
+secret_literal = secret("index-synthetic-secret-0120-literal")
+secret_env = secret(env.INDEX_SECRET)
+nested = { public = 2, hidden = secret("index-synthetic-secret-0120-nested") }

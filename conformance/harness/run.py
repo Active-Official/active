@@ -13,6 +13,7 @@ registry   L-P31 registry protocol via `cargo test -p active-cli --test registry
   effects    L-P45 effect map + losers via `cargo test -p active-core --lib effects::`
   effects-cli L-P45 inspect/why/receipt surfaces via `cargo test -p active-cli --test cli effects_`
   gas        L-P64 gas reading/bill via `cargo test -p active-cli --test cli gas_`
+  index      L-P42 sorted value-path index via `cargo test -p active-core --test index_conformance`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -257,6 +258,23 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^test result: ok\. 1 passed",
     ),
     (
+        # L-P42: three index bundles through the public seeded entry.
+        "index",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-core",
+            "--test",
+            "index_conformance",
+            "index_bundles_execute_exactly_three",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
         # L-P61: seven simulation bundles, exact manifest tuples and
         # report/stderr comparison.
         "simulate",
@@ -469,6 +487,7 @@ TIER1 = frozenset(
         "js-native",
         "go-native",
         "differential",
+        "index",
     }
 )
 

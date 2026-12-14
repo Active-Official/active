@@ -242,6 +242,16 @@ fn validate_bundle(request: &[u8], expected: &[u8]) -> Result<(Request, Expected
     if exit != 0 && exit != 1 {
         return Err("exit must be 0 or 1".into());
     }
+    let report = expected_object.get("report").cloned().unwrap_or_default();
+    let shape_ok = match (exit, format.as_str()) {
+        (0, "json") => report.is_object(),
+        (0, "text") => report.is_string(),
+        (1, _) => report.is_null(),
+        _ => false,
+    };
+    if !shape_ok {
+        return Err("report shape does not match format/exit".into());
+    }
     let stderr_codes = expected_object
         .get("stderr_codes")
         .and_then(|value| value.as_array())
@@ -254,6 +264,10 @@ fn validate_bundle(request: &[u8], expected: &[u8]) -> Result<(Request, Expected
                 .ok_or_else(|| "code not string".to_string())
         })
         .collect::<Result<Vec<_>, String>>()?;
+    match expected_object.get("stderr_receipt") {
+        Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_)) => {}
+        _ => return Err("stderr_receipt must be object or null".into()),
+    }
     Ok((
         Request {
             ambient_env,
@@ -621,6 +635,54 @@ fn simulate_bundle_validation_refuses_invalid() {
     }
     let bad_expected = expected.replace("\"exit\":0", "\"exit\":9");
     assert!(validate_bundle(request.as_bytes(), bad_expected.as_bytes()).is_err());
+    let mut wrong_codes: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+    wrong_codes["stderr_codes"] = serde_json::json!([123]);
+    let mut text = canonical_json(&wrong_codes);
+    text.push('\n');
+    assert!(
+        validate_bundle(request.as_bytes(), text.as_bytes()).is_err(),
+        "numeric stderr code refuses"
+    );
+    let mut wrong_receipt: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+    wrong_receipt["stderr_receipt"] = serde_json::json!(5);
+    let mut text = canonical_json(&wrong_receipt);
+    text.push('\n');
+    assert!(
+        validate_bundle(request.as_bytes(), text.as_bytes()).is_err(),
+        "scalar stderr receipt refuses"
+    );
+    let mut wrong: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+    wrong["report"] = serde_json::json!("string");
+    let mut text = canonical_json(&wrong);
+    text.push('\n');
+    assert!(
+        validate_bundle(request.as_bytes(), text.as_bytes()).is_err(),
+        "json report as string refuses"
+    );
+    let text_dir = root().join("simulation/0116-determinism");
+    let text_request = std::fs::read_to_string(text_dir.join("request.json")).expect("request");
+    let text_expected = std::fs::read_to_string(text_dir.join("expected.json")).expect("expected");
+    let mut wrong: serde_json::Value = serde_json::from_str(&text_expected).expect("expected");
+    wrong["report"] = serde_json::json!({"x": 1});
+    let mut text = canonical_json(&wrong);
+    text.push('\n');
+    assert!(
+        validate_bundle(text_request.as_bytes(), text.as_bytes()).is_err(),
+        "text report as object refuses"
+    );
+    let refused_dir = root().join("simulation/0112-ambient-env");
+    let refused_request =
+        std::fs::read_to_string(refused_dir.join("request.json")).expect("request");
+    let refused_expected =
+        std::fs::read_to_string(refused_dir.join("expected.json")).expect("expected");
+    let mut wrong: serde_json::Value = serde_json::from_str(&refused_expected).expect("expected");
+    wrong["report"] = serde_json::json!({"x": 1});
+    let mut text = canonical_json(&wrong);
+    text.push('\n');
+    assert!(
+        validate_bundle(refused_request.as_bytes(), text.as_bytes()).is_err(),
+        "refusal with a report refuses"
+    );
 
     let cases = std::fs::read_to_string(root().join("simulation/0112-ambient-env/cases.json"))
         .expect("cases");

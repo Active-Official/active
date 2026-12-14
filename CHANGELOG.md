@@ -10,6 +10,14 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P42: the secret profile's capped path map is replaced by a sorted
+  `SortedPathIndex` (`(path, NodeId)` entries, exact lookup, segment-boundary
+  prefix/range, accounted-byte charge in the materialise class, hand-written
+  Debug), with the query-visible path walk (`PathSegment`/`VisiblePath`,
+  `query_visible_paths` and capped forms), a public
+  `Engine::evaluate_seeded_expanded` entry, vectors 0118-0120, the index
+  conformance runner and differential, and spec/index.md.
+
 ### Add: simulation command (L-P61)
 
 `active simulate <simulation.active> <document.active>` evaluates a

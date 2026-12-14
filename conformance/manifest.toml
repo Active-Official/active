@@ -858,3 +858,25 @@ surface = "simulation"
 file = "simulation/0117-stale-simulation"
 kind = "refused"
 harness = "simulate"
+
+# L-P42 index bundles (0118-0120).
+[[bundles]]
+id = "0118-point-lookup"
+surface = "index"
+file = "index/0118-point-lookup"
+kind = "clean"
+harness = "index"
+
+[[bundles]]
+id = "0119-prefix-order"
+surface = "index"
+file = "index/0119-prefix-order"
+kind = "clean"
+harness = "index"
+
+[[bundles]]
+id = "0120-secret-non-emission"
+surface = "index"
+file = "index/0120-secret-non-emission"
+kind = "clean"
+harness = "index"

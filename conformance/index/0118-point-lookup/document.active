@@ -1,0 +1,5 @@
+let helper = "let-only"
+nested = { leaf = 1, table = { inner = 2 } }
+arr = [10, 20]
+secret_value = secret("sk_index_0118_secret")
+plain = 3

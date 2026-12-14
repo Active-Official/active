@@ -197,16 +197,37 @@ fn validate(request: &[u8], expected: &[u8]) -> Result<serde_json::Value, String
     if keys != wanted {
         return Err("expected keys".into());
     }
-    match expected_object.get("exit").and_then(|value| value.as_i64()) {
-        Some(0 | 1) => {}
+    let exit = match expected_object.get("exit").and_then(|value| value.as_i64()) {
+        Some(0 | 1) => expected_object
+            .get("exit")
+            .and_then(|value| value.as_i64())
+            .expect("exit"),
         _ => return Err("exit".into()),
+    };
+    let format = object
+        .get("format")
+        .and_then(|value| value.as_str())
+        .expect("format");
+    let report = expected_object.get("report").cloned().unwrap_or_default();
+    let shape_ok = match (exit, format) {
+        (0, "json") => report.is_object(),
+        (0, "text") => report.is_string(),
+        (1, _) => report.is_null(),
+        _ => false,
+    };
+    if !shape_ok {
+        return Err("report shape".into());
     }
-    if !expected_object
+    let codes = expected_object
         .get("stderr_codes")
-        .map(|value| value.is_array())
-        .unwrap_or(false)
-    {
-        return Err("codes".into());
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "codes".to_string())?;
+    if !codes.iter().all(|value| value.is_string()) {
+        return Err("codes must be strings".into());
+    }
+    match expected_object.get("stderr_receipt") {
+        Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_)) => {}
+        _ => return Err("stderr_receipt must be object or null".into()),
     }
     Ok(expected)
 }
@@ -487,6 +508,43 @@ fn simulate_bundle_validation_refuses_invalid() {
         ),
     ] {
         assert!(validate(mutated.as_bytes(), expected.as_bytes()).is_err());
+    }
+    let mut wrong_codes: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+    wrong_codes["stderr_codes"] = serde_json::json!([123]);
+    let mut text = canonical_json(&wrong_codes);
+    text.push('\n');
+    assert!(
+        validate(request.as_bytes(), text.as_bytes()).is_err(),
+        "numeric stderr code refuses"
+    );
+    let mut wrong_receipt: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+    wrong_receipt["stderr_receipt"] = serde_json::json!(5);
+    let mut text = canonical_json(&wrong_receipt);
+    text.push('\n');
+    assert!(
+        validate(request.as_bytes(), text.as_bytes()).is_err(),
+        "scalar stderr receipt refuses"
+    );
+    let mut wrong: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+    wrong["report"] = serde_json::json!("string");
+    let mut text = canonical_json(&wrong);
+    text.push('\n');
+    assert!(
+        validate(request.as_bytes(), text.as_bytes()).is_err(),
+        "json report as string refuses"
+    );
+    for id in ["0116-determinism", "0112-ambient-env"] {
+        let dir = root().join("simulation").join(id);
+        let request = std::fs::read_to_string(dir.join("request.json")).expect("request");
+        let expected = std::fs::read_to_string(dir.join("expected.json")).expect("expected");
+        let mut wrong: serde_json::Value = serde_json::from_str(&expected).expect("expected");
+        wrong["report"] = serde_json::json!({"x": 1});
+        let mut text = canonical_json(&wrong);
+        text.push('\n');
+        assert!(
+            validate(request.as_bytes(), text.as_bytes()).is_err(),
+            "{id}: wrong report shape refuses"
+        );
     }
 
     // Subcase shapes share the seam; each invalid shape is refused.

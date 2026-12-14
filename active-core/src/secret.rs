@@ -1911,11 +1911,535 @@ fn collect_default_paths(
     truncated
 }
 
+/// One entry: the full dotted path and the arena node it resolves to.
+/// The entry never carries a value or secret payload; `path` is a raw
+/// spelling that can be material and is trusted in-process only.
+#[derive(Clone)]
+pub struct PathEntry {
+    pub path: String,
+    pub node: NodeId,
+}
+
+impl std::fmt::Debug for PathEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PathEntry {{ node: {} }}", self.node.0)
+    }
+}
+
+/// The sorted value-path index. Entries are `(path, NodeId)` only and the
+/// vector is kept sorted by path byte order; iteration order is the
+/// determinism.
+#[derive(Clone, Default)]
+pub struct SortedPathIndex {
+    entries: Vec<PathEntry>,
+    accounted_bytes: usize,
+}
+
+impl std::fmt::Debug for SortedPathIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SortedPathIndex {{ entries: {}, accounted_bytes: {} }}",
+            self.entries.len(),
+            self.accounted_bytes
+        )
+    }
+}
+
+impl SortedPathIndex {
+    /// Build from `(path, node)` pairs. A total order (path bytes, then
+    /// NodeId.0) makes sort instability unobservable; duplicate paths keep
+    /// the smallest NodeId. Accounted bytes are an exact formula below
+    /// saturation, never measured heap.
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, NodeId)>) -> Self {
+        let mut entries: Vec<PathEntry> = entries
+            .into_iter()
+            .map(|(path, node)| PathEntry { path, node })
+            .collect();
+        entries.sort_unstable_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then(left.node.0.cmp(&right.node.0))
+        });
+        entries.dedup_by(|later, first| later.path == first.path);
+        entries.shrink_to_fit();
+        let accounted_bytes = entries
+            .len()
+            .saturating_mul(std::mem::size_of::<PathEntry>())
+            .saturating_add(
+                entries
+                    .iter()
+                    .map(|entry| entry.path.len())
+                    .fold(0usize, usize::saturating_add),
+            );
+        Self {
+            entries,
+            accounted_bytes,
+        }
+    }
+
+    /// Exact byte equality: the index never canonicalises a spelling.
+    /// TRUSTED-ONLY: the path is a raw spelling and is never an emission
+    /// surface; callers redact segment-wise before printing.
+    pub fn lookup(&self, path: &str) -> Option<NodeId> {
+        self.entries
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .ok()
+            .map(|index| self.entries[index].node)
+    }
+
+    /// Segment-boundary prefix: a single trailing `.` is stripped when the
+    /// stem is non-empty and does not itself end with `.`; matching is the
+    /// exact entry plus the `.` and `[` children ranges. TRUSTED-ONLY raw
+    /// spellings, never an emission surface.
+    pub fn lookup_prefix<'a>(
+        &'a self,
+        prefix: &str,
+    ) -> impl Iterator<Item = (&'a str, NodeId)> + 'a {
+        let stripped = strip_trailing_segment(prefix);
+        let dot = format!("{stripped}.");
+        let bracket = format!("{stripped}[");
+        let entries = &self.entries;
+        let exact = entries
+            .binary_search_by(|entry| entry.path.as_str().cmp(stripped))
+            .ok()
+            .map(move |index| (entries[index].path.as_str(), entries[index].node))
+            .into_iter();
+        let dot_start = entries.partition_point(|entry| entry.path.as_str() < dot.as_str());
+        let dot_end = entries.partition_point(|entry| {
+            entry.path.as_str() < dot.as_str() || entry.path.starts_with(dot.as_str())
+        });
+        let bracket_start = entries.partition_point(|entry| entry.path.as_str() < bracket.as_str());
+        let bracket_end = entries.partition_point(|entry| {
+            entry.path.as_str() < bracket.as_str() || entry.path.starts_with(bracket.as_str())
+        });
+        exact
+            .chain(
+                entries[dot_start..dot_end]
+                    .iter()
+                    .map(|entry: &PathEntry| (entry.path.as_str(), entry.node)),
+            )
+            .chain(
+                entries[bracket_start..bracket_end]
+                    .iter()
+                    .map(|entry: &PathEntry| (entry.path.as_str(), entry.node)),
+            )
+    }
+
+    /// Raw byte range, start-inclusive/end-exclusive; not segment-boundary.
+    /// TRUSTED-ONLY raw spellings, never an emission surface.
+    pub fn lookup_range<'a>(
+        &'a self,
+        start: &str,
+        end: &str,
+    ) -> impl Iterator<Item = (&'a str, NodeId)> + 'a {
+        let ordered = start < end;
+        let from = if ordered {
+            self.entries
+                .partition_point(|entry| entry.path.as_str() < start)
+        } else {
+            0
+        };
+        let to = if ordered {
+            self.entries
+                .partition_point(|entry| entry.path.as_str() < end)
+        } else {
+            0
+        };
+        self.entries[from..to]
+            .iter()
+            .map(|entry: &PathEntry| (entry.path.as_str(), entry.node))
+    }
+
+    /// Sorted raw spellings; TRUSTED-ONLY and never an emission surface.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, NodeId)> + '_ {
+        self.entries
+            .iter()
+            .map(|entry: &PathEntry| (entry.path.as_str(), entry.node))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn accounted_bytes(&self) -> usize {
+        self.accounted_bytes
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PathEntry>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<PathEntry>() == 16);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum PathSegment {
+    Key(String),
+    Index(usize),
+}
+
+impl std::fmt::Debug for PathSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PathSegment::Key(key) => write!(f, "Key({})", key.len()),
+            PathSegment::Index(_) => write!(f, "Index"),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VisiblePath {
+    segments: Vec<PathSegment>,
+    path: String,
+}
+
+impl std::fmt::Debug for VisiblePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "VisiblePath {{ segments: {}, path_len: {} }}",
+            self.segments.len(),
+            self.path.len()
+        )
+    }
+}
+
+impl VisiblePath {
+    /// TRUSTED-ONLY raw segment list (a Key can be material); never an
+    /// emission surface. Redact segment-wise before printing.
+    pub fn segments(&self) -> &[PathSegment] {
+        &self.segments
+    }
+
+    /// TRUSTED-ONLY raw derived spelling; never an emission surface.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+// The Exact/LiteralPrefix variants are the planner-facing scope forms
+// defined here for Item 4; Item 3 uses All through the capped accessor.
+#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum VisibleScope {
+    All,
+    Exact {
+        segments: Vec<PathSegment>,
+        probe_spelling: String,
+    },
+    LiteralPrefix {
+        segments: Vec<PathSegment>,
+        probe_spelling: String,
+    },
+}
+
+impl std::fmt::Debug for VisibleScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VisibleScope::All => f.write_str("VisibleScope::All"),
+            VisibleScope::Exact {
+                segments,
+                probe_spelling,
+            } => write!(
+                f,
+                "VisibleScope::Exact {{ segments: {}, probe_len: {} }}",
+                segments.len(),
+                probe_spelling.len()
+            ),
+            VisibleScope::LiteralPrefix {
+                segments,
+                probe_spelling,
+            } => write!(
+                f,
+                "VisibleScope::LiteralPrefix {{ segments: {}, probe_len: {} }}",
+                segments.len(),
+                probe_spelling.len()
+            ),
+        }
+    }
+}
+
+const ROOT_METADATA_KEYS: [&str; 4] = [
+    "active_mode",
+    "active_capabilities",
+    "active_profile",
+    "schema",
+];
+
+fn row_cost(segments: &[PathSegment]) -> usize {
+    segments
+        .iter()
+        .map(|segment| match segment {
+            PathSegment::Key(key) => key.len(),
+            PathSegment::Index(_) => 0,
+        })
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(segments.len())
+}
+
+fn extend_spelling(spelling: &str, segment: &PathSegment, has_previous: bool) -> String {
+    match segment {
+        PathSegment::Key(key) => {
+            if has_previous {
+                format!("{spelling}.{key}")
+            } else {
+                key.clone()
+            }
+        }
+        PathSegment::Index(index) => format!("{spelling}[{index}]"),
+    }
+}
+
+enum VisibleAction<'a> {
+    Visit {
+        value: &'a Value,
+        segments: Vec<PathSegment>,
+        spelling: String,
+        in_range_ancestor: bool,
+        in_subtree: bool,
+    },
+    ExpandChildren {
+        value: &'a Value,
+        parent_segments: Vec<PathSegment>,
+        parent_spelling: String,
+        next: usize,
+        in_range_ancestor: bool,
+        in_subtree: bool,
+    },
+}
+
+fn spelling_aligned(spelling: &str, probe: &str) -> bool {
+    spelling == probe
+        || probe.starts_with(&format!("{spelling}."))
+        || probe.starts_with(&format!("{spelling}["))
+        || spelling.starts_with(&format!("{probe}."))
+        || spelling.starts_with(&format!("{probe}["))
+}
+
+fn spelling_in_range(spelling: &str, probe: &str) -> bool {
+    spelling == probe
+        || spelling.starts_with(&format!("{probe}."))
+        || spelling.starts_with(&format!("{probe}["))
+}
+
+fn visible_rows(
+    value: &Value,
+    cap: usize,
+    scope: &VisibleScope,
+) -> Result<(Vec<VisiblePath>, usize), usize> {
+    let mut rows = Vec::new();
+    let mut counted = 0usize;
+    let Value::Table(_) = value else {
+        return Ok((rows, 0));
+    };
+    let examine = |counted: &mut usize, segment: &PathSegment| -> Result<(), usize> {
+        let increment = match segment {
+            PathSegment::Key(key) => 1usize.saturating_add(key.len()),
+            PathSegment::Index(_) => 1,
+        };
+        *counted = counted.saturating_add(increment);
+        if *counted > cap {
+            Err(*counted)
+        } else {
+            Ok(())
+        }
+    };
+    let mut stack: Vec<VisibleAction<'_>> = Vec::new();
+    stack.push(VisibleAction::ExpandChildren {
+        value,
+        parent_segments: Vec::new(),
+        parent_spelling: String::new(),
+        next: 0,
+        in_range_ancestor: false,
+        in_subtree: false,
+    });
+    while let Some(action) = stack.pop() {
+        match action {
+            VisibleAction::ExpandChildren {
+                value,
+                parent_segments,
+                parent_spelling,
+                next,
+                in_range_ancestor,
+                in_subtree,
+            } => {
+                let child = match value {
+                    Value::Table(table) => table
+                        .get_index(next)
+                        .map(|(key, child)| (PathSegment::Key(key.clone()), child)),
+                    Value::Array(values) => values
+                        .get(next)
+                        .map(|child| (PathSegment::Index(next), child)),
+                    _ => None,
+                };
+                let Some((segment, child)) = child else {
+                    continue;
+                };
+                if parent_segments.is_empty() {
+                    if let PathSegment::Key(key) = &segment {
+                        if ROOT_METADATA_KEYS.contains(&key.as_str()) {
+                            examine(&mut counted, &segment)?;
+                            stack.push(VisibleAction::ExpandChildren {
+                                value,
+                                parent_segments,
+                                parent_spelling,
+                                next: next + 1,
+                                in_range_ancestor,
+                                in_subtree,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                examine(&mut counted, &segment)?;
+                stack.push(VisibleAction::ExpandChildren {
+                    value,
+                    parent_segments: parent_segments.clone(),
+                    parent_spelling: parent_spelling.clone(),
+                    next: next + 1,
+                    in_range_ancestor,
+                    in_subtree,
+                });
+                let has_previous = !parent_segments.is_empty();
+                let mut segments = parent_segments;
+                segments.push(segment.clone());
+                let spelling = extend_spelling(&parent_spelling, &segment, has_previous);
+                stack.push(VisibleAction::Visit {
+                    value: child,
+                    segments,
+                    spelling,
+                    in_range_ancestor,
+                    in_subtree,
+                });
+            }
+            VisibleAction::Visit {
+                value,
+                segments,
+                spelling,
+                in_range_ancestor,
+                in_subtree,
+            } => {
+                let (returns, descend, in_range) = match scope {
+                    VisibleScope::All => (true, true, false),
+                    VisibleScope::Exact {
+                        segments: selector,
+                        probe_spelling,
+                    } => {
+                        let partial =
+                            selector.starts_with(&segments) && segments.len() < selector.len();
+                        let matched = segments == *selector;
+                        let aligned = spelling_aligned(&spelling, probe_spelling);
+                        let in_range = spelling_in_range(&spelling, probe_spelling);
+                        (
+                            spelling == *probe_spelling,
+                            !matched && (partial || aligned),
+                            in_range,
+                        )
+                    }
+                    VisibleScope::LiteralPrefix {
+                        segments: selector,
+                        probe_spelling,
+                    } => {
+                        let partial =
+                            selector.starts_with(&segments) && segments.len() < selector.len();
+                        let in_scope_subtree = segments.starts_with(selector);
+                        let aligned = spelling_aligned(&spelling, probe_spelling);
+                        let in_range = spelling_in_range(&spelling, probe_spelling);
+                        let maximal = in_range && !in_range_ancestor && !in_scope_subtree;
+                        (
+                            in_scope_subtree || maximal,
+                            in_scope_subtree || partial || aligned,
+                            in_range,
+                        )
+                    }
+                };
+                let literal_subtree = matches!(
+                    scope,
+                    VisibleScope::LiteralPrefix { segments: selector, .. }
+                        if segments.starts_with(selector)
+                );
+                let pruned = in_range
+                    && !in_range_ancestor
+                    && !in_subtree
+                    && !literal_subtree
+                    && !matches!(scope, VisibleScope::All);
+                if returns {
+                    counted = counted.saturating_add(row_cost(&segments));
+                    if counted > cap {
+                        return Err(counted);
+                    }
+                    rows.push(VisiblePath {
+                        segments: segments.clone(),
+                        path: spelling.clone(),
+                    });
+                }
+                if !descend || pruned {
+                    continue;
+                }
+                let child_in_range = in_range_ancestor || in_range;
+                let child_in_subtree = match scope {
+                    VisibleScope::LiteralPrefix {
+                        segments: selector, ..
+                    } => segments.starts_with(selector),
+                    _ => false,
+                };
+                stack.push(VisibleAction::ExpandChildren {
+                    value,
+                    parent_segments: segments,
+                    parent_spelling: spelling,
+                    next: 0,
+                    in_range_ancestor: child_in_range,
+                    in_subtree: child_in_subtree,
+                });
+            }
+        }
+    }
+    Ok((rows, counted))
+}
+
+fn segment_order(left: &PathSegment, right: &PathSegment) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (PathSegment::Key(a), PathSegment::Key(b)) => a.cmp(b),
+        (PathSegment::Key(_), PathSegment::Index(_)) => Ordering::Less,
+        (PathSegment::Index(_), PathSegment::Key(_)) => Ordering::Greater,
+        (PathSegment::Index(a), PathSegment::Index(b)) => a.cmp(b),
+    }
+}
+
+fn sort_visible(rows: &mut [VisiblePath]) {
+    rows.sort_by(|left, right| {
+        left.path.cmp(&right.path).then_with(|| {
+            left.segments
+                .iter()
+                .zip(&right.segments)
+                .find_map(|(a, b)| {
+                    let order = segment_order(a, b);
+                    (!order.is_eq()).then_some(order)
+                })
+                .unwrap_or_else(|| left.segments.len().cmp(&right.segments.len()))
+        })
+    });
+}
+
+fn strip_trailing_segment(prefix: &str) -> &str {
+    if let Some(stem) = prefix.strip_suffix('.') {
+        if !stem.is_empty() && !stem.ends_with('.') {
+            return stem;
+        }
+    }
+    prefix
+}
+
 /// Structural view of the secret material in one module.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SecretProfile {
     nodes: HashSet<NodeId>,
-    paths: HashMap<String, NodeId>,
+    paths: SortedPathIndex,
     /// Paths from **all** profiles that are material, used when the
     /// selector is computed: a set, never a last-wins map, so a later
     /// benign profile cannot hide an earlier material one.
@@ -1955,6 +2479,28 @@ pub struct SecretProfile {
     /// Echo-profile seed bytes (sum of distinct seed lengths + 8), zero
     /// for document/structural profiles. Item 2's S gas term.
     echo_seed_bytes: u64,
+}
+
+impl std::fmt::Debug for SecretProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SecretProfile {{ nodes: {}, index_entries: {}, index_accounted_bytes: {}, fallback_secret_paths: {}, truncated: {}, literals: {}, material_envs: {}, material_node_paths: {}, data_paths: {}, export_visible: {}, material_at_path: {}, computed_path_nodes: {}, exact_literals: {} }}",
+            self.nodes.len(),
+            self.paths.len(),
+            self.paths.accounted_bytes(),
+            self.fallback_secret_paths.len(),
+            self.truncated,
+            self.literals.len(),
+            self.material_envs.len(),
+            self.material_node_paths.len(),
+            self.data_paths.len(),
+            self.export_visible.len(),
+            self.material_at_path.len(),
+            self.computed_path_nodes.len(),
+            self.exact_literals.len()
+        )
+    }
 }
 
 impl SecretProfile {
@@ -2781,7 +3327,7 @@ impl SecretProfile {
         }
         Self {
             nodes,
-            paths,
+            paths: SortedPathIndex::from_entries(paths),
             fallback_secret_paths,
             truncated,
             literals,
@@ -2798,6 +3344,43 @@ impl SecretProfile {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Every non-root visible path of the evaluated value, sorted by
+    /// (path byte order, segment-list order). The receiver is unused:
+    /// visibility is a property of the value tree alone.
+    pub fn query_visible_paths(&self, value: &Value) -> Vec<VisiblePath> {
+        let (mut rows, _) = visible_rows(value, usize::MAX, &VisibleScope::All)
+            .expect("an unlimited visible walk never aborts");
+        sort_visible(&mut rows);
+        rows
+    }
+
+    pub fn query_visible_paths_counted(&self, value: &Value) -> (Vec<VisiblePath>, usize) {
+        visible_rows(value, usize::MAX, &VisibleScope::All)
+            .expect("an unlimited visible walk never aborts")
+    }
+
+    pub fn query_visible_paths_capped(
+        &self,
+        value: &Value,
+        cap: usize,
+    ) -> Result<(Vec<VisiblePath>, usize), usize> {
+        self.query_visible_paths_scoped_capped(value, &VisibleScope::All, cap)
+    }
+
+    pub(crate) fn query_visible_paths_scoped_capped(
+        &self,
+        value: &Value,
+        scope: &VisibleScope,
+        cap: usize,
+    ) -> Result<(Vec<VisiblePath>, usize), usize> {
+        visible_rows(value, cap, scope)
+    }
+
+    /// The value-path index that replaced the `paths` map.
+    pub fn path_index(&self) -> &SortedPathIndex {
+        &self.paths
     }
 
     /// Analyze with the environment snapshot and runtime seeds that
@@ -3086,7 +3669,7 @@ impl SecretProfile {
 
     /// Node addressed by a dotted/indexed path (`a.b[0]`), when known.
     pub fn path_node(&self, path: &str) -> Option<NodeId> {
-        self.paths.get(path).copied()
+        self.paths.lookup(path)
     }
 
     /// Node that answers for a path in the evaluated value. A computed
@@ -3097,7 +3680,7 @@ impl SecretProfile {
         self.computed_path_nodes
             .get(path)
             .copied()
-            .or_else(|| self.paths.get(path).copied())
+            .or_else(|| self.paths.lookup(path))
     }
 
     /// True when a bound stopped the analysis: every path the walk never
@@ -3122,11 +3705,11 @@ impl SecretProfile {
             return true;
         }
         let wildcard = wildcard_indices(path);
-        if let Some(id) = self.paths.get(path) {
+        if let Some(id) = self.paths.lookup(path) {
             // A known concrete path decides for itself: an explicit
             // value wins over a wildcard schema default that cannot
             // fill it (`arr[0].a` written vs `arr[].a` default).
-            return self.nodes.contains(id);
+            return self.nodes.contains(&id);
         }
         if self.fallback_secret_paths.contains(&wildcard) {
             return true;
@@ -3137,13 +3720,13 @@ impl SecretProfile {
         }
         // A path the walk registered and did not mark is benign; an
         // unknown path after a bound stopped the walk fails closed.
-        !self.paths.contains_key(&wildcard) && self.truncated
+        self.paths.lookup(&wildcard).is_none() && self.truncated
     }
 
     fn path_at_is_secret(&self, path: &str) -> bool {
         self.paths
-            .get(path)
-            .is_some_and(|id| self.nodes.contains(id))
+            .lookup(path)
+            .is_some_and(|id| self.nodes.contains(&id))
             || self.fallback_secret_paths.contains(path)
     }
 
@@ -3241,7 +3824,7 @@ impl SecretProfile {
         }
         Self {
             nodes: HashSet::new(),
-            paths: HashMap::new(),
+            paths: SortedPathIndex::default(),
             fallback_secret_paths: HashSet::new(),
             truncated: false,
             literals,
@@ -3278,20 +3861,6 @@ impl SecretProfile {
         } else {
             None
         }
-    }
-
-    /// Item 2's accounted-bytes figure for the path index, using the live
-    /// `(String, NodeId)` entry before Item 3 introduces `PathEntry`.
-    pub(crate) fn index_accounted_bytes(&self) -> usize {
-        self.paths
-            .len()
-            .saturating_mul(std::mem::size_of::<(String, NodeId)>())
-            .saturating_add(
-                self.paths
-                    .keys()
-                    .map(String::len)
-                    .fold(0usize, usize::saturating_add),
-            )
     }
 
     /// Redact secret substrings in text.
@@ -3557,6 +4126,534 @@ mod spanning_cache_tests {
         assert_eq!(
             redact_identity_with(&redactor, "root.other-field"),
             "root.other-field"
+        );
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn node(id: u32) -> NodeId {
+        NodeId(id)
+    }
+
+    #[test]
+    fn index_path_entry_size_by_pointer_width() {
+        assert_eq!(
+            std::mem::size_of::<PathEntry>(),
+            if cfg!(target_pointer_width = "64") {
+                32
+            } else {
+                16
+            }
+        );
+    }
+
+    #[test]
+    fn index_materialise_charge_clamped_exact() {
+        use crate::eval::cost::gas_model;
+        use crate::eval::demand::ChargeReport;
+        let mut source = String::new();
+        for index in 0..100 {
+            source.push_str(&format!("a{index} = {index}\n"));
+        }
+        let module = crate::parser::parse(&source, "clamped").expect("parse");
+        let mut profile = SecretProfile::analyze(&module);
+        // Synthetic clamped fixture: the static class units of the 100-node
+        // document exceed one entry's accounted bytes, so charge.total=0
+        // lands below static and dynamic saturates to zero.
+        profile.paths = SortedPathIndex::from_entries([("a0".to_string(), node(0))]);
+        let index_units = profile.path_index().accounted_bytes() as u64;
+        let budget = crate::eval::Budget::trusted();
+        let charge = ChargeReport { total: 0, limit: 1 };
+        let charged = gas_model(
+            &module,
+            &budget,
+            &crate::Demand::All,
+            &profile,
+            Some(charge),
+        );
+        let empty = SecretProfile::default();
+        let base = gas_model(&module, &budget, &crate::Demand::All, &empty, Some(charge));
+        assert_eq!(charged.materialise_units, index_units);
+        assert_eq!(charged.dynamic_units, 0, "dynamic clamps at zero");
+        assert_eq!(charged.total, base.total + index_units);
+        assert_eq!(
+            format!("{:?}", charged.nodes),
+            format!("{:?}", base.nodes),
+            "ranked bill nodes unchanged"
+        );
+    }
+
+    #[test]
+    fn index_clone_default_preserve_profile_derives() {
+        let empty = SortedPathIndex::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.accounted_bytes(), 0);
+        let built = SortedPathIndex::from_entries(vec![
+            ("a.b".to_string(), node(7)),
+            ("c".to_string(), node(8)),
+        ]);
+        let cloned = built.clone();
+        assert_eq!(
+            built.iter().collect::<Vec<_>>(),
+            cloned.iter().collect::<Vec<_>>(),
+            "clone iterates identically"
+        );
+        let profile = SecretProfile::default();
+        let cloned_profile = profile.clone();
+        assert_eq!(format!("{profile:?}"), format!("{cloned_profile:?}"));
+        assert_eq!(cloned_profile.path_index().accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn index_from_entries_dedup_smallest_node_wins() {
+        for order in [
+            vec![
+                ("a".to_string(), node(2)),
+                ("a".to_string(), node(1)),
+                ("b".to_string(), node(3)),
+            ],
+            vec![
+                ("a".to_string(), node(1)),
+                ("b".to_string(), node(3)),
+                ("a".to_string(), node(2)),
+            ],
+            vec![
+                ("b".to_string(), node(3)),
+                ("a".to_string(), node(2)),
+                ("a".to_string(), node(1)),
+            ],
+        ] {
+            let index = SortedPathIndex::from_entries(order);
+            assert_eq!(index.len(), 2);
+            assert_eq!(index.lookup("a"), Some(node(1)), "smallest NodeId wins");
+            assert_eq!(index.lookup("b"), Some(node(3)));
+        }
+    }
+
+    #[test]
+    fn index_accounted_bytes_formula_exact() {
+        let entries = vec![("ab".to_string(), node(1)), ("cde".to_string(), node(2))];
+        let index = SortedPathIndex::from_entries(entries);
+        let expected = 2usize
+            .saturating_mul(std::mem::size_of::<PathEntry>())
+            .saturating_add(5);
+        assert_eq!(index.accounted_bytes(), expected);
+        assert_eq!(
+            std::mem::size_of::<PathEntry>(),
+            if cfg!(target_pointer_width = "64") {
+                32
+            } else {
+                16
+            }
+        );
+    }
+
+    #[test]
+    fn index_debug_never_prints_paths() {
+        let index = SortedPathIndex::from_entries(vec![("sk_secret_path".to_string(), node(1))]);
+        let debug = format!("{index:?}");
+        assert!(!debug.contains("sk_secret_path"), "{debug}");
+        assert!(debug.starts_with("SortedPathIndex { entries: 1"), "{debug}");
+        let entry = &index.entries[0];
+        let debug = format!("{entry:?}");
+        assert_eq!(debug, "PathEntry { node: 1 }");
+    }
+
+    #[test]
+    fn index_lookup_range_edges_exact() {
+        let index = SortedPathIndex::from_entries(vec![
+            ("a".to_string(), node(0)),
+            ("b".to_string(), node(1)),
+            ("c".to_string(), node(2)),
+            ("services.s10".to_string(), node(3)),
+            ("services.s1x".to_string(), node(4)),
+        ]);
+        let collect = |start: &str, end: &str| {
+            index
+                .lookup_range(start, end)
+                .map(|(path, _)| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(collect("b", "b").is_empty(), "start == end");
+        assert!(collect("c", "b").is_empty(), "start > end");
+        assert_eq!(collect("", "b"), ["a"]);
+        assert_eq!(
+            collect("b", "zzzz"),
+            ["b", "c", "services.s10", "services.s1x"]
+        );
+        assert_eq!(
+            collect("services.s1", "services.s2"),
+            ["services.s10", "services.s1x"],
+            "raw byte range, not segment-boundary"
+        );
+        assert_eq!(index.lookup("arr[00]"), None);
+    }
+
+    #[test]
+    fn index_lookup_prefix_trailing_dot_equivalent() {
+        let index = SortedPathIndex::from_entries(vec![
+            ("items".to_string(), node(0)),
+            ("items-foo".to_string(), node(1)),
+            ("items.foo".to_string(), node(2)),
+            ("items2".to_string(), node(3)),
+            ("items2.name".to_string(), node(4)),
+            ("items[0]".to_string(), node(5)),
+            ("items[0].name".to_string(), node(6)),
+            ("services".to_string(), node(7)),
+            ("services.s1".to_string(), node(8)),
+            ("servicesx".to_string(), node(9)),
+        ]);
+        let collect = |prefix: &str| {
+            index
+                .lookup_prefix(prefix)
+                .map(|(path, _)| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            collect("items"),
+            ["items", "items.foo", "items[0]", "items[0].name"],
+            "segment-boundary prefix never matches items-foo or items2"
+        );
+        assert_eq!(collect("items"), collect("items."));
+        assert_eq!(
+            collect("services"),
+            ["services", "services.s1"],
+            "servicesx is not a child"
+        );
+        assert!(collect("services..").is_empty());
+        assert!(collect(".").is_empty());
+        assert_eq!(collect("items[0]"), ["items[0]", "items[0].name"]);
+        assert!(
+            collect("").is_empty(),
+            "empty prefix matches no fixture entry"
+        );
+        assert_eq!(index.iter().count(), index.len());
+    }
+
+    #[test]
+    fn index_lookup_prefix_two_ranges_items_foo() {
+        let index = SortedPathIndex::from_entries(vec![
+            ("items".to_string(), node(0)),
+            ("items-foo".to_string(), node(1)),
+            ("items.foo".to_string(), node(2)),
+            ("items2".to_string(), node(3)),
+            ("items2.name".to_string(), node(4)),
+            ("items[0]".to_string(), node(5)),
+            ("items[0].name".to_string(), node(6)),
+        ]);
+        let got: Vec<&str> = index.lookup_prefix("items").map(|(path, _)| path).collect();
+        assert_eq!(
+            got,
+            ["items", "items.foo", "items[0]", "items[0].name"],
+            "two ranges plus the exact entry, never items-foo/items2"
+        );
+    }
+
+    #[test]
+    fn index_three_sets_entry_walk_query_visible() {
+        let source = "let bound = 1\nlet generated_default = 1\nschema = { arr = Array<Table { a = Int(default = generated_default) }> }\narr = [{}]\nitems = [10, 20]\nsecret_value = secret(\"sk-three-sets\")\nprofile \"prod\" { items = [3] }\n";
+        let module = crate::parser::parse(source, "three-sets").expect("parse");
+        let mut engine = crate::eval::Engine::hermetic();
+        engine.resilient = true;
+        engine.budget = crate::eval::Budget::trusted();
+        let (value, expanded, seeds) = engine
+            .evaluate_seeded_expanded(&module, &crate::Demand::All)
+            .expect("evaluate");
+        let profile = SecretProfile::for_engine(&expanded, &engine, &seeds);
+        let entry: HashSet<&str> = profile.path_index().iter().map(|(path, _)| path).collect();
+        let walk: HashSet<String> = expanded.value_paths().into_values().collect();
+        let visible_rows = profile.query_visible_paths(&value);
+        let visible: Vec<&str> = visible_rows.iter().map(|row| row.path()).collect();
+        let mut entry_paths: Vec<&str> = entry.iter().copied().collect();
+        entry_paths.sort_unstable();
+        assert_eq!(
+            entry_paths,
+            [
+                "",
+                "arr",
+                "arr[0]",
+                "arr[0].a",
+                "bound",
+                "generated_default",
+                "items",
+                "items[0]",
+                "items[1]",
+                "secret_value"
+            ],
+            "entry set exact membership"
+        );
+        let mut walk_paths: Vec<&str> = walk.iter().map(String::as_str).collect();
+        walk_paths.sort_unstable();
+        assert_eq!(
+            walk_paths,
+            ["arr", "bound", "generated_default", "items", "secret_value"],
+            "walk set exact membership (no array descent)"
+        );
+        assert!(
+            visible.contains(&"arr[0].a"),
+            "the filled array element is visible: {visible:?}"
+        );
+        // Hand-built non-ident keys: segment identity, spellings and order.
+        use indexmap::IndexMap;
+        let mut hand = IndexMap::new();
+        hand.insert("a.b".to_string(), Value::Int(1));
+        let mut nested = IndexMap::new();
+        nested.insert("b".to_string(), Value::Int(2));
+        hand.insert("a".to_string(), Value::Table(nested));
+        hand.insert(
+            "arr".to_string(),
+            Value::Array(vec![Value::Int(3), Value::Int(4)]),
+        );
+        hand.insert("arr[0]".to_string(), Value::Int(5));
+        hand.insert("[]".to_string(), Value::Int(6));
+        let mut empty_child = IndexMap::new();
+        empty_child.insert("b".to_string(), Value::Int(7));
+        hand.insert(String::new(), Value::Table(empty_child));
+        let rows = profile.query_visible_paths(&Value::Table(hand));
+        let rendered: Vec<(&str, Vec<PathSegment>)> = rows
+            .iter()
+            .map(|row| (row.path(), row.segments().to_vec()))
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                ("", vec![PathSegment::Key(String::new())]),
+                (
+                    ".b",
+                    vec![
+                        PathSegment::Key(String::new()),
+                        PathSegment::Key("b".into())
+                    ]
+                ),
+                ("[]", vec![PathSegment::Key("[]".into())]),
+                ("a", vec![PathSegment::Key("a".into())]),
+                (
+                    "a.b",
+                    vec![PathSegment::Key("a".into()), PathSegment::Key("b".into())]
+                ),
+                ("a.b", vec![PathSegment::Key("a.b".into())]),
+                ("arr", vec![PathSegment::Key("arr".into())]),
+                (
+                    "arr[0]",
+                    vec![PathSegment::Key("arr".into()), PathSegment::Index(0)]
+                ),
+                ("arr[0]", vec![PathSegment::Key("arr[0]".into())]),
+                (
+                    "arr[1]",
+                    vec![PathSegment::Key("arr".into()), PathSegment::Index(1)]
+                ),
+            ],
+            "non-ident keys stay single segments; equal spellings are distinct rows"
+        );
+    }
+
+    #[test]
+    fn index_scoped_visible_rows_exact() {
+        use indexmap::IndexMap;
+        let table = |pairs: Vec<(&str, Value)>| {
+            let mut map = IndexMap::new();
+            for (key, value) in pairs {
+                map.insert(key.to_string(), value);
+            }
+            Value::Table(map)
+        };
+        let value = table(vec![
+            ("a.b", Value::Int(0)),
+            ("a", table(vec![("b", table(vec![("c", Value::Int(1))]))])),
+            (
+                "services",
+                table(vec![
+                    ("s1", table(vec![("f", Value::Int(2))])),
+                    ("s2", Value::Int(3)),
+                ]),
+            ),
+            ("", table(vec![("b", Value::Int(4))])),
+        ]);
+        let profile = SecretProfile::default();
+        let exact = VisibleScope::Exact {
+            segments: vec![PathSegment::Key("a".into()), PathSegment::Key("b".into())],
+            probe_spelling: "a.b".into(),
+        };
+        let (rows, exact_counted) = profile
+            .query_visible_paths_scoped_capped(&value, &exact, usize::MAX)
+            .expect("exact");
+        assert_eq!(exact_counted, 26, "Exact visible_visits");
+        let rendered: Vec<(&str, Vec<PathSegment>)> = rows
+            .iter()
+            .map(|row| (row.path(), row.segments().to_vec()))
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                ("a.b", vec![PathSegment::Key("a.b".into())]),
+                (
+                    "a.b",
+                    vec![PathSegment::Key("a".into()), PathSegment::Key("b".into())]
+                ),
+            ],
+            "Exact returns the collision group, never proper-prefix ancestors"
+        );
+        let (counted_rows, _) = profile.query_visible_paths_counted(&value);
+        assert_eq!(
+            counted_rows.first().map(VisiblePath::path),
+            Some("a.b"),
+            "_counted is unsorted All traversal order"
+        );
+        let sorted_rows = profile.query_visible_paths(&value);
+        assert_eq!(
+            sorted_rows.first().map(VisiblePath::path),
+            Some(""),
+            "query_visible_paths sorts by path bytes"
+        );
+        // Exact prunes at the maximal in-range collision spelling: a
+        // descendant of a.b.c is not visited.
+        let dotted = table(vec![
+            (
+                "a",
+                table(vec![(
+                    "b",
+                    table(vec![("c", table(vec![("d", Value::Int(1))]))]),
+                )]),
+            ),
+            ("a.b.c", table(vec![("d", Value::Int(2))])),
+        ]);
+        let (rows, counted) = profile
+            .query_visible_paths_scoped_capped(&dotted, &exact, usize::MAX)
+            .expect("exact dotted");
+        assert_eq!(
+            rows.iter().map(VisiblePath::path).collect::<Vec<_>>(),
+            ["a.b"],
+            "only the exact segment row, never the dotted a.b.c descendant"
+        );
+        assert_eq!(
+            counted, 14,
+            "pruned at a.b.c: the a.b.c.d descendant is never examined"
+        );
+        let prefix = VisibleScope::LiteralPrefix {
+            segments: vec![PathSegment::Key("services".into())],
+            probe_spelling: "services".into(),
+        };
+        let (rows, counted) = profile
+            .query_visible_paths_scoped_capped(&value, &prefix, usize::MAX)
+            .expect("literal prefix");
+        let paths: Vec<&str> = rows.iter().map(|row| row.path()).collect();
+        assert_eq!(
+            paths,
+            ["services", "services.s1", "services.s1.f", "services.s2"],
+            "LiteralPrefix returns the matched subtree in full, traversal order"
+        );
+        assert_eq!(counted, 71, "LiteralPrefix visible_visits");
+        assert_eq!(
+            profile.query_visible_paths_scoped_capped(&value, &prefix, 70),
+            Err(71),
+            "cap below the counted total aborts with the lower bound"
+        );
+        assert!(
+            profile
+                .query_visible_paths_scoped_capped(&value, &prefix, 71)
+                .is_ok(),
+            "a cap at the counted total admits"
+        );
+        // Empty root key with a child spells `.b`, never `b`.
+        let empty = table(vec![("", table(vec![("b", Value::Int(0))]))]);
+        let rows = profile.query_visible_paths(&empty);
+        let spellings: Vec<&str> = rows.iter().map(|row| row.path()).collect();
+        assert_eq!(spellings, ["", ".b"]);
+        assert_eq!(
+            rows[1].segments(),
+            &[
+                PathSegment::Key(String::new()),
+                PathSegment::Key("b".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn index_secret_profile_debug_nonempty_counts_only() {
+        let source =
+            "let s = secret(\"sk-debug-material\")\nplain = 1\nprofile \"p\" { plain = s }\n";
+        let module = crate::parser::parse(source, "debug").expect("parse");
+        let profile = SecretProfile::analyze(&module);
+        let debug = format!("{profile:?}");
+        let expected = format!(
+            "SecretProfile {{ nodes: {}, index_entries: {}, index_accounted_bytes: {}, fallback_secret_paths: {}, truncated: {}, literals: {}, material_envs: {}, material_node_paths: {}, data_paths: {}, export_visible: {}, material_at_path: {}, computed_path_nodes: {}, exact_literals: {} }}",
+            profile.nodes.len(),
+            profile.paths.len(),
+            profile.paths.accounted_bytes(),
+            profile.fallback_secret_paths.len(),
+            profile.truncated,
+            profile.literals.len(),
+            profile.material_envs.len(),
+            profile.material_node_paths.len(),
+            profile.data_paths.len(),
+            profile.export_visible.len(),
+            profile.material_at_path.len(),
+            profile.computed_path_nodes.len(),
+            profile.exact_literals.len()
+        );
+        assert_eq!(debug, expected, "exact 13-field count-only Debug");
+        assert!(!debug.contains("sk-debug-material"), "{debug}");
+        assert!(!debug.contains("plain"), "{debug}");
+    }
+
+    #[test]
+    fn index_root_metadata_excluded_nested_schema_visible() {
+        use indexmap::IndexMap;
+        let table = |pairs: Vec<(&str, Value)>| {
+            let mut map = IndexMap::new();
+            for (key, value) in pairs {
+                map.insert(key.to_string(), value);
+            }
+            Value::Table(map)
+        };
+        let value = table(vec![
+            ("active_mode", table(vec![("x", Value::Int(1))])),
+            ("schema", table(vec![("y", Value::Int(2))])),
+            (
+                "nested",
+                table(vec![("schema", table(vec![("z", Value::Int(3))]))]),
+            ),
+            ("keep", Value::Int(4)),
+        ]);
+        let rows = SecretProfile::default().query_visible_paths(&value);
+        let paths: Vec<&str> = rows.iter().map(|row| row.path()).collect();
+        assert_eq!(
+            paths,
+            ["keep", "nested", "nested.schema", "nested.schema.z"],
+            "root metadata subtrees are excluded; a nested same-name field is visible"
+        );
+    }
+
+    #[test]
+    fn index_visible_capped_wide_root_aborts() {
+        use indexmap::IndexMap;
+        let mut map = IndexMap::new();
+        for index in 0..10_000 {
+            map.insert(format!("k{index}"), Value::Int(index));
+        }
+        let profile = SecretProfile::default();
+        let value = Value::Table(map);
+        let error = profile
+            .query_visible_paths_capped(&value, 1)
+            .expect_err("cap 1 aborts on the first root examination");
+        assert!(error > 1, "the abort reports the counted lower bound");
+        let (rows, counted) = profile
+            .query_visible_paths_capped(&value, usize::MAX)
+            .expect("unlimited");
+        assert_eq!(rows.len(), 10_000);
+        assert!(counted > rows.len());
+    }
+
+    #[test]
+    fn index_secret_profile_debug_counts_only() {
+        let profile = SecretProfile::default();
+        let debug = format!("{profile:?}");
+        assert_eq!(
+            debug,
+            "SecretProfile { nodes: 0, index_entries: 0, index_accounted_bytes: 0, fallback_secret_paths: 0, truncated: false, literals: 0, material_envs: 0, material_node_paths: 0, data_paths: 0, export_visible: 0, material_at_path: 0, computed_path_nodes: 0, exact_literals: 0 }"
         );
     }
 }

@@ -421,7 +421,8 @@ fn cost_nodes_json(
 
 /// L-P64 gas view. Every number is deterministic: parse bytes, scoped
 /// graph edges, and the accountant's DP/dynamic total. The bill's rows
-/// plus `parse`, `resolve`, `dynamic`, and `other` sum to `total`.
+/// plus `parse`, `resolve`, `dynamic`, and `other` sum to `total` in the
+/// unclamped, unsaturated regime.
 pub fn gas_json(gas: &GasModel, profile: &crate::secret::SecretProfile) -> JsonValue {
     json!({
         "unit": gas.unit,

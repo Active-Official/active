@@ -11,6 +11,15 @@
 use active_core::{parse, parse_file, Engine, ParseOptions};
 use std::path::{Path, PathBuf};
 
+/// Structural fixtures lift the load-dependent parse wall clock; the
+/// shipped 100 ms backstop is exercised by the budget suites.
+fn fixture_options() -> ParseOptions {
+    ParseOptions {
+        max_wall_ms: 60_000,
+        ..ParseOptions::default()
+    }
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -20,7 +29,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn eval_file(name: &str) -> (serde_json::Value, Vec<active_core::Diagnostic>) {
-    let module = parse_file(&fixture(name), ParseOptions::default())
+    let module = parse_file(&fixture(name), fixture_options())
         .unwrap_or_else(|diags| panic!("{name}: parse failed: {diags:?}"));
     // Structural patch fixture: lift the load-dependent 100 ms backstop.
     let mut engine = Engine::new();
@@ -63,11 +72,8 @@ fn last_patch_wins_and_missing_targets_warn() {
 
 #[test]
 fn rename_onto_existing_key_is_e019() {
-    let module = parse_file(
-        &fixture("main_rename_conflict.active"),
-        ParseOptions::default(),
-    )
-    .expect("must parse");
+    let module =
+        parse_file(&fixture("main_rename_conflict.active"), fixture_options()).expect("must parse");
     let err = Engine::new()
         .evaluate(&module)
         .expect_err("rename conflict must fail");
@@ -146,8 +152,8 @@ fn failed_remove_and_rename_leave_no_trace() {
 #[test]
 fn patches_round_trip_through_fmt() {
     for style in [active_core::Style::Brace, active_core::Style::Indent] {
-        let module = parse_file(&fixture("main_all_ops.active"), ParseOptions::default())
-            .expect("must parse");
+        let module =
+            parse_file(&fixture("main_all_ops.active"), fixture_options()).expect("must parse");
         assert_eq!(module.patches.len(), 7);
         let out = active_core::fmt::format(&module, style);
         for op in ["@patch", "@remove", "@rename"] {
@@ -171,7 +177,7 @@ fn fmt_preserves_include_patch_order() {
     // evaluation agrees (x=from_a, y=local). fmt must keep the
     // include/patch interleaving so a reparse resolves identically.
     let module =
-        parse_file(&fixture("main_fmt_order.active"), ParseOptions::default()).expect("must parse");
+        parse_file(&fixture("main_fmt_order.active"), fixture_options()).expect("must parse");
     let (v, _) = Engine::new().evaluate(&module).expect("must evaluate");
     let json = active_core::convert::value_to_pretty_json(&v);
     let vv: serde_json::Value = serde_json::from_str(&json).unwrap();

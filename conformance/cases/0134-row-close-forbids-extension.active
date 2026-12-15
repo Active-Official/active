@@ -1,0 +1,3 @@
+schema = { t = Table { a = Int, closed = true } }
+
+t = { a = 1, b = 2 }

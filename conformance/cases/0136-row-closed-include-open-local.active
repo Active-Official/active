@@ -1,0 +1,5 @@
+include "0136-lib.active"
+
+schema = { t = Table { a = Int } }
+
+t = { a = 1, b = 2 }

@@ -1,0 +1,1 @@
+schema = { t = Table { a = Int } }

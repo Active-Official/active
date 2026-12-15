@@ -930,3 +930,67 @@ surface = "query"
 file = "query/0127-determinism"
 kind = "clean"
 harness = "query"
+
+[[cases]]
+id = "0133-row-merge-two-open"
+file = "cases/0133-row-merge-two-open.active"
+kind = "clean"
+
+[[cases]]
+id = "0134-row-close-forbids-extension"
+file = "cases/0134-row-close-forbids-extension.active"
+kind = "refused"
+
+[[cases]]
+id = "0135-row-open-include-closed-local"
+file = "cases/0135-row-open-include-closed-local.active"
+kind = "refused"
+
+[[cases]]
+id = "0136-row-closed-include-open-local"
+file = "cases/0136-row-closed-include-open-local.active"
+kind = "clean"
+
+[[cases]]
+id = "0137-row-key-collision-equal-priority"
+file = "cases/0137-row-key-collision-equal-priority.active"
+kind = "refused"
+
+[[cases]]
+id = "0138-row-check-disagreement-anchor"
+file = "cases/0138-row-check-disagreement-anchor.active"
+kind = "refused"
+
+[[cases]]
+id = "0139-row-value-unchanged"
+file = "cases/0139-row-value-unchanged.active"
+kind = "clean"
+
+[[cases]]
+id = "0140-row-close-idempotent"
+file = "cases/0140-row-close-idempotent.active"
+kind = "clean"
+
+[[pins]]
+id = "0133-row-merge-two-open"
+reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"
+
+[[pins]]
+id = "0135-row-open-include-closed-local"
+reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"
+
+[[pins]]
+id = "0136-row-closed-include-open-local"
+reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"
+
+[[pins]]
+id = "0137-row-key-collision-equal-priority"
+reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"
+
+[[pins]]
+id = "0138-row-check-disagreement-anchor"
+reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"
+
+[[pins]]
+id = "0140-row-close-idempotent"
+reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"

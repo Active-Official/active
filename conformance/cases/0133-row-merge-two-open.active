@@ -1,0 +1,4 @@
+include "0133-lib-a.active"
+include "0133-lib-b.active"
+
+t = { a = 1, b = 2, c = 3 }

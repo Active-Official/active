@@ -10,6 +10,19 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P58: `active query` reads an evaluated document with the bounded
+  `active-query/v1` predicate language, two forms (positional and
+  `--materialise <view> --views <path>`), a closed sidecar schema and
+  in-process predicate memo, and an index-driven planner with its own
+  query-work ceiling (X001, strict 100k / interactive 1M / trusted 10M).
+  Winner effects are the subtree union; loser effects travel separately
+  as labelled `{source, effects}` entries; unknown and spelling-collision
+  rows are labelled, never guessed. Reports are canonical JSON or a
+  fixed text grammar, with a failure receipt on the budget and planner
+  channels. Vectors 0121-0127, `spec/query.md`, effects §2.6, the index
+  cross-reference, the diagnostics X001 note and the tooling entry
+  travel with the command.
+
 - L-P42: the secret profile's capped path map is replaced by a sorted
   `SortedPathIndex` (`(path, NodeId)` entries, exact lookup, segment-boundary
   prefix/range, accounted-byte charge in the materialise class, hand-written

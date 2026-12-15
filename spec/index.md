@@ -124,6 +124,16 @@ with a let binding, a profile body, an array, a secret path and the root
 entry, plus a hand-built value with dotted, bracket, `[]`, empty and
 collision keys.
 
+`active query` (`spec/query.md`) consumes this index. Exact selectors
+admit by the scoped segment collision group with a charged lookup
+verification probe; literal-prefix selectors admit through
+`lookup_prefix` plus the unindexed scoped spelling range; no-literal-
+prefix selectors use the All-scope walk only. The index is never a
+second mapping: the query differential (`query_index_matches_full_walk`)
+asserts that index admission and a full visible scan agree on rows, and
+the index-only entries (let, profile body, schema, wildcard spellings)
+admit nothing.
+
 ## 4. Secrets, budgets, redaction
 
 Entries carry no value or secret payload. A path spelling can be material,

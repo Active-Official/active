@@ -246,6 +246,35 @@ its `diagnostics` describe one reproducible whole-document run, while
 `budget explain --path P` runs the cone and reports that cone's cost
 model (its `demand` names `P`); without `--path` it reports the full run.
 
+## Database-style query (`active query`)
+
+`active query` evaluates a document once and selects rows from the
+evaluated value with `active-query/v1` (`spec/query.md`). Two forms:
+
+```sh
+active query "services.* where .timeout < 5s and is secret" svc.active
+active query "services.db.password" svc.active --format json
+active query --materialise short_services svc.active --views views.active
+```
+
+- Flags: `--format text|json` (default text), `--limit 1-10000` (default
+  100), `--profile <name>`, `--budget-profile strict|interactive|trusted`
+  (default strict), and the materialise pair `--materialise <view>
+  --views <path>`. Global `--capability`, `--max-input-bytes`,
+  `--parse-wall-ms` and `--sandbox-closure` keep their global meaning.
+- Streams and exits: the report goes to stdout; diagnostics and the
+  failure final line(s) go to stderr. Exit 0 ran (including zero rows),
+  1 domain error, 2 usage.
+- `--materialise` reads a sidecar whose root is exactly
+  `views = { <name> = "<query>", ... }`, parses every query at load and
+  resolves the named view; it still evaluates the document once and
+  recomputes inline (the in-process memo is not a view store).
+- A query whose planner estimate exceeds its own ceiling refuses X001
+  before predicate evaluation, regardless of `--limit`, and prints a
+  failure receipt; `--limit` bounds results, never the walk. `--max-nodes`
+  is not a query flag: it would move the evaluation budget, not the
+  planner.
+
 ## Lineage
 
 `active lineage <path> <file>` shows the provenance of one value path:

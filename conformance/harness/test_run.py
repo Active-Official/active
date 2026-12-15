@@ -248,6 +248,8 @@ class RegistryTest(unittest.TestCase):
             "index",
             "simulate",
             "simulate-cli",
+            "query",
+            "query-cli",
             "differential",
         }
         wired = {name for name, _, _, _ in PATHS}
@@ -332,6 +334,31 @@ INDEX_TUPLES = {
         "index",
     ),
 }
+QUERY_TUPLES = {
+    "0121-services-secret": (
+        "query",
+        "query/0121-services-secret",
+        "clean",
+        "query",
+    ),
+    "0122-index-differential": (
+        "query",
+        "query/0122-index-differential",
+        "clean",
+        "query",
+    ),
+    "0123-stale-view": ("query", "query/0123-stale-view", "clean", "query"),
+    "0124-secret-path": ("query", "query/0124-secret-path", "clean", "query"),
+    "0125-unbounded-refusal": (
+        "query",
+        "query/0125-unbounded-refusal",
+        "refused",
+        "query",
+    ),
+    "0126-sorted-order": ("query", "query/0126-sorted-order", "clean", "query"),
+    "0127-determinism": ("query", "query/0127-determinism", "clean", "query"),
+}
+
 SIMULATION_TUPLES = {
     "0111-mock-env": ("simulation", "simulation/0111-mock-env", "clean", "simulate"),
     "0112-ambient-env": (
@@ -464,6 +491,7 @@ def validate_manifest(
     lineage_seen: dict[str, tuple[str, str, str, str]] = {}
     simulation_seen: dict[str, tuple[str, str, str, str]] = {}
     index_seen: dict[str, tuple[str, str, str, str]] = {}
+    query_seen: dict[str, tuple[str, str, str, str]] = {}
     for bundle in bundles:
         fields = set(bundle.keys())
         if fields != BUNDLE_FIELDS:
@@ -515,6 +543,8 @@ def validate_manifest(
             simulation_seen[bid] = (surface, file, kind, harness)
         elif surface == "index":
             index_seen[bid] = (surface, file, kind, harness)
+        if surface == "query":
+            query_seen[bid] = (surface, file, kind, harness)
 
     for pin in pins:
         pid = pin.get("id")
@@ -547,6 +577,13 @@ def validate_manifest(
             if index_seen.get(bid) != expected:
                 errors.append(
                     f"index tuple mismatch {bid}: {index_seen.get(bid)} != {expected}"
+                )
+        if set(query_seen) != set(QUERY_TUPLES):
+            errors.append(f"query id set mismatch: {sorted(query_seen)}")
+        for bid, expected in QUERY_TUPLES.items():
+            if query_seen.get(bid) != expected:
+                errors.append(
+                    f"query tuple mismatch {bid}: {query_seen.get(bid)} != {expected}"
                 )
     return errors
 

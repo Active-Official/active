@@ -880,3 +880,53 @@ surface = "index"
 file = "index/0120-secret-non-emission"
 kind = "clean"
 harness = "index"
+
+# L-P58 query bundles (0121-0127).
+[[bundles]]
+id = "0121-services-secret"
+surface = "query"
+file = "query/0121-services-secret"
+kind = "clean"
+harness = "query"
+
+[[bundles]]
+id = "0122-index-differential"
+surface = "query"
+file = "query/0122-index-differential"
+kind = "clean"
+harness = "query"
+
+[[bundles]]
+id = "0123-stale-view"
+surface = "query"
+file = "query/0123-stale-view"
+kind = "clean"
+harness = "query"
+
+[[bundles]]
+id = "0124-secret-path"
+surface = "query"
+file = "query/0124-secret-path"
+kind = "clean"
+harness = "query"
+
+[[bundles]]
+id = "0125-unbounded-refusal"
+surface = "query"
+file = "query/0125-unbounded-refusal"
+kind = "refused"
+harness = "query"
+
+[[bundles]]
+id = "0126-sorted-order"
+surface = "query"
+file = "query/0126-sorted-order"
+kind = "clean"
+harness = "query"
+
+[[bundles]]
+id = "0127-determinism"
+surface = "query"
+file = "query/0127-determinism"
+kind = "clean"
+harness = "query"

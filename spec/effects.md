@@ -86,6 +86,29 @@ the raw label). It adds no new effect, no new pass, and no effect-set
 member; a truncated map serialises `"unknown"` and lineage never derives
 a partial set.
 
+### 2.6 Query effects
+
+A query result row carries the union of its **winner** subtree effect
+records (`spec/query.md` §2.3): the row's own record, every dot/bracket
+descendant, and any array-container ancestor record the live
+`path_matches` accepts. A `[]`-spelled record covers no concrete row and
+contributes nothing. A Secret variant anywhere in the row value adds
+`contains-secret` to a known union and makes `is secret` true even when
+the union is unknown. An unknown-set path in the subtree, a truncated
+map, a truncated detail list or a detail-union overflow is the string
+`"unknown"`, never a partial union.
+
+Loser records (L-P45) are carried separately in `loser_effects` and
+never merge into the winner union. Each loser is a labelled source
+object `{"file", "kind", "label", "line"}` plus its effects object or
+`"unknown"`; entries dedup by the canonical (source, effects) pair and
+a loser secret bit never makes the winner `contains-secret`. A
+spelling-collision row (two segment lists with one spelling, including
+the empty-key row against the root entry) reports both winner and loser
+effects `"unknown"`, because the spelling-keyed map cannot prove which
+segment list a record belongs to. There is no fifth effect and no
+`[]`-wildcard enumeration.
+
 ## 3. The no-drop invariant and the membrane
 
 A value carrying `contains-secret` crosses a **serialisation or

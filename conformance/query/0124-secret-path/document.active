@@ -1,0 +1,12 @@
+services = {
+  web = {
+    timeout = 3s
+  },
+  api = {
+    timeout = 8s
+  },
+  db = {
+    timeout = 4s,
+    password = secret("hunter2")
+  }
+}

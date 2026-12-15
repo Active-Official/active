@@ -1,0 +1,3 @@
+views = {
+  short_services = "services.* where .timeout < 5s"
+}

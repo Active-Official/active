@@ -2879,7 +2879,7 @@ mod tests {
         assert_eq!(lines[14], "receipt.mode: config");
         assert!(lines[15].starts_with("receipt.budget: nodes="));
         assert!(lines[16].starts_with("receipt.gas: {"));
-        assert_eq!(lines[17], "receipt.effects: reads-env, came-from-include");
+        assert_eq!(lines[17], "receipt.effects: reads-env");
         assert_eq!(lines[18], "  reads-env: \"PORT\"");
         assert!(lines[19].starts_with("value: {"));
 

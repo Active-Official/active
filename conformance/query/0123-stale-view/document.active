@@ -1,0 +1,11 @@
+services = {
+  web = {
+    timeout = 3s
+  },
+  api = {
+    timeout = 4s
+  },
+  db = {
+    timeout = 8s
+  }
+}

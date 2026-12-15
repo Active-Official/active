@@ -1,0 +1,13 @@
+services = {
+  alpha = {
+    timeout = 1s,
+    port = env.PORT
+  },
+  beta = {
+    timeout = 2s,
+    token = secret("include-free-secret")
+  },
+  gamma = {
+    timeout = 3s
+  }
+}

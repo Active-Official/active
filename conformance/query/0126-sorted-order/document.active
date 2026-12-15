@@ -1,0 +1,11 @@
+services = {
+  zeta = {
+    timeout = 9s
+  },
+  alpha = {
+    timeout = 1s
+  },
+  mike = {
+    timeout = 5s
+  }
+}

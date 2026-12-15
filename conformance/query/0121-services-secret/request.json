@@ -1,0 +1,1 @@
+{"budget_profile":null,"format":"json","limit":null,"materialise":null,"max_nodes":null,"profile":null,"query":"services.* where .timeout < 5s and is secret","query_work_limit":null,"views":null}

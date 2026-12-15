@@ -228,6 +228,11 @@ fn redact_source(
     source
 }
 
+/// The Item 1 effects object for one record (cloned, non-consuming).
+pub(crate) fn record_json(record: &EffectRecord) -> serde_json::Value {
+    record.clone().into_json()
+}
+
 /// What a lookup knows about one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectsView {
@@ -438,6 +443,410 @@ impl EffectMap {
             .map(|(_, losers)| losers.as_slice())
     }
 
+    /// The winner union over a row's whole subtree (L-P58 SUBTREE UNION
+    /// COVERAGE). Descendant records are unioned, an array-container
+    /// ancestor record covers the row, and a `[]`-spelled record covers
+    /// nothing. Coverage is proved by a winner record or covered path the
+    /// live `path_matches` accepts; descendant-only records are `Unknown`.
+    pub fn subtree_view(&self, path: &str) -> EffectsView {
+        if self.truncated {
+            return EffectsView::Unknown;
+        }
+        let ancestors = array_ancestors(path);
+        if set_entries(&self.unknown, path, &ancestors)
+            .iter()
+            .any(|unknown| in_subtree(unknown, path))
+        {
+            return EffectsView::Unknown;
+        }
+        // Coverage is the row itself or an array-container ancestor, never
+        // a descendant-only record.
+        let proved = self.records.contains_key(path)
+            || self.covered.contains(path)
+            || ancestors.iter().any(|ancestor| {
+                self.records.contains_key(*ancestor) || self.covered.contains(*ancestor)
+            });
+        let mut union = EffectRecord::empty();
+        for (record_path, record) in collect_map_entries(&self.records, path, &ancestors) {
+            if in_subtree(record_path, path) {
+                union.union(record);
+            }
+        }
+        if union.details_truncated || !proved {
+            return EffectsView::Unknown;
+        }
+        EffectsView::Known(union)
+    }
+
+    /// `subtree_view` in the live `json_for` shape: an effects object or
+    /// the string `"unknown"`.
+    pub fn subtree_union_json(&self, path: &str) -> serde_json::Value {
+        match self.subtree_view(path) {
+            EffectsView::Unknown => serde_json::Value::String("unknown".to_string()),
+            EffectsView::Known(record) => record.into_json(),
+        }
+    }
+
+    /// The winner union over several row paths. `"unknown"` when any view
+    /// is unknown, the map is truncated (zero paths included), or the
+    /// cross-path detail union overflows a live per-record bound. Zero
+    /// paths on a complete map is the known empty object.
+    pub fn union_json_for(&self, paths: &[String]) -> serde_json::Value {
+        if self.truncated {
+            return serde_json::Value::String("unknown".to_string());
+        }
+        let mut union = EffectRecord::empty();
+        for path in paths {
+            match self.subtree_view(path) {
+                EffectsView::Unknown => {
+                    return serde_json::Value::String("unknown".to_string());
+                }
+                EffectsView::Known(record) => union.union(&record),
+            }
+        }
+        if union.details_truncated {
+            return serde_json::Value::String("unknown".to_string());
+        }
+        union.into_json()
+    }
+
+    /// The labelled loser list for a row subtree: each entry
+    /// `{effects, source}` with the source object
+    /// `{"file", "kind", "label", "line"}`, deduped by
+    /// (canonical source bytes, canonical effects bytes) and ordered by
+    /// that pair. `"unknown"` when the map or the loser set is truncated.
+    pub fn subtree_losers_json(&self, path: &str) -> serde_json::Value {
+        if self.truncated || self.losers_truncated {
+            return serde_json::Value::String("unknown".to_string());
+        }
+        let mut entries = Vec::new();
+        let ancestors = array_ancestors(path);
+        for (record_path, losers) in collect_map_entries(&self.losers, path, &ancestors) {
+            if !in_subtree(record_path, path) {
+                continue;
+            }
+            for loser in losers {
+                let source = loser_source_json(&loser.source);
+                let effects = loser_effects_json(&loser.effects);
+                let key = (
+                    crate::envelope::canonical_json(&source),
+                    crate::envelope::canonical_json(&effects),
+                );
+                entries.push((key, source, effects));
+            }
+        }
+        entries.sort_by(|left, right| left.0 .0.cmp(&right.0 .0).then(left.0 .1.cmp(&right.0 .1)));
+        entries.dedup_by(|later, first| later.0 == first.0);
+        serde_json::Value::Array(
+            entries
+                .into_iter()
+                .map(|(_, source, effects)| {
+                    let mut object = serde_json::Map::new();
+                    object.insert("effects".into(), effects);
+                    object.insert("source".into(), source);
+                    serde_json::Value::Object(object)
+                })
+                .collect(),
+        )
+    }
+
+    fn examined_sets(&self, path: &str, ancestors: &[&str]) -> [u64; 4] {
+        let dot = format!("{path}.");
+        let bracket = format!("{path}[");
+        let mut examined = [0u64; 4];
+        examined[0] = u64::from(self.records.contains_key(path))
+            .saturating_add(map_prefix_len(&self.records, &dot))
+            .saturating_add(map_prefix_len(&self.records, &bracket));
+        examined[1] = u64::from(self.losers.contains_key(path))
+            .saturating_add(map_prefix_len(&self.losers, &dot))
+            .saturating_add(map_prefix_len(&self.losers, &bracket));
+        examined[2] = u64::from(self.unknown.contains(path))
+            .saturating_add(set_prefix_len(&self.unknown, &dot))
+            .saturating_add(set_prefix_len(&self.unknown, &bracket));
+        examined[3] = u64::from(self.covered.contains(path))
+            .saturating_add(set_prefix_len(&self.covered, &dot))
+            .saturating_add(set_prefix_len(&self.covered, &bracket));
+        for ancestor in ancestors {
+            examined[0] = examined[0]
+                .saturating_add(1)
+                .saturating_add(u64::from(self.records.contains_key(*ancestor)));
+            examined[1] = examined[1]
+                .saturating_add(1)
+                .saturating_add(u64::from(self.losers.contains_key(*ancestor)));
+            examined[2] = examined[2]
+                .saturating_add(1)
+                .saturating_add(u64::from(self.unknown.contains(*ancestor)));
+            examined[3] = examined[3]
+                .saturating_add(1)
+                .saturating_add(u64::from(self.covered.contains(*ancestor)));
+        }
+        examined
+    }
+
+    /// The counted subtree examination for one row (or comparison
+    /// operand), L-P58 QUERY WORK M-subtree. Every increment is charged
+    /// through `charge`; an `Err` is the running total past the planner's
+    /// limit and propagates before any further enumeration.
+    pub(crate) fn count_subtree_planner(
+        &self,
+        path: &str,
+        include_effects_json: bool,
+        charge: &mut dyn FnMut(u64) -> Result<(), u64>,
+    ) -> Result<PlannerEffectCount, u64> {
+        let ancestors = array_ancestors(path);
+        let examined = self.examined_sets(path, &ancestors);
+        let sizes = [
+            self.records.len() as u64,
+            self.losers.len() as u64,
+            self.unknown.len() as u64,
+            self.covered.len() as u64,
+        ];
+        let path_bytes = (path.len() as u64).saturating_add(2);
+        for index in 0..4 {
+            let probe = probe_units(sizes[index], path_bytes, &ancestors);
+            let increment = examined[index]
+                .saturating_mul(path_bytes)
+                .saturating_add(probe);
+            if increment != 0 {
+                charge(increment)?;
+            }
+        }
+
+        let mut count = PlannerEffectCount {
+            examined,
+            ..PlannerEffectCount::default()
+        };
+        for (_, record) in collect_map_entries(&self.records, path, &ancestors) {
+            for label in record
+                .env
+                .iter()
+                .chain(record.includes.iter())
+                .chain(record.profiles.iter())
+            {
+                let increment = 1u64.saturating_add(label.len() as u64);
+                count.detail_entries = count.detail_entries.saturating_add(1);
+                count.detail_label_bytes = count.detail_label_bytes.saturating_add(increment);
+                count.longest_detail_label = count.longest_detail_label.max(label.len() as u64);
+                charge(increment)?;
+            }
+        }
+        for (_, losers) in collect_map_entries(&self.losers, path, &ancestors) {
+            for loser in losers {
+                let source_bytes = loser.source.label.len() as u64;
+                count.loser_entries = count.loser_entries.saturating_add(1);
+                count.loser_source_label_bytes =
+                    count.loser_source_label_bytes.saturating_add(source_bytes);
+                charge(source_bytes)?;
+                let effects_bytes = loser_effects_json_len(&loser.effects);
+                count.longest_loser_entry_bytes = count
+                    .longest_loser_entry_bytes
+                    .max(source_bytes.saturating_add(effects_bytes));
+                let EffectsView::Known(record) = &loser.effects else {
+                    continue;
+                };
+                if record.details_truncated {
+                    continue;
+                }
+                for label in record
+                    .env
+                    .iter()
+                    .chain(record.includes.iter())
+                    .chain(record.profiles.iter())
+                {
+                    let increment = 1u64.saturating_add(label.len() as u64);
+                    count.detail_entries = count.detail_entries.saturating_add(1);
+                    count.detail_label_bytes = count.detail_label_bytes.saturating_add(increment);
+                    count.longest_detail_label = count.longest_detail_label.max(label.len() as u64);
+                    charge(increment)?;
+                }
+            }
+        }
+        if include_effects_json {
+            let winner = match self.subtree_view(path) {
+                EffectsView::Unknown => 9,
+                EffectsView::Known(record) => record_json_len(&record, false),
+            };
+            let losers = self.subtree_losers_len(path, &ancestors);
+            let increment = winner.saturating_add(losers);
+            count.effects_json_bytes = increment;
+            charge(increment)?;
+        }
+        Ok(count)
+    }
+
+    /// Canonical-JSON byte length of `subtree_losers_json(path)` without
+    /// materialising it; one arithmetic figure per entry.
+    fn subtree_losers_len(&self, path: &str, ancestors: &[&str]) -> u64 {
+        if self.truncated || self.losers_truncated {
+            return 9;
+        }
+        let mut seen: std::collections::HashSet<LoserKey> = std::collections::HashSet::new();
+        let mut lengths = Vec::new();
+        for (record_path, losers) in collect_map_entries(&self.losers, path, ancestors) {
+            if !in_subtree(record_path, path) {
+                continue;
+            }
+            for loser in losers {
+                if seen.insert(LoserKey::new(loser)) {
+                    lengths.push(loser_entry_len(&loser.source, &loser.effects));
+                }
+            }
+        }
+        json_array_len(lengths.into_iter(), seen.len() as u64)
+    }
+
+    /// The full effect-distribution schema, counted length-only
+    /// (L-P58 PLANNER/DISTRIBUTION SEAM). Secret paths are counted in the
+    /// order supplied (the Item 3 preorder walk); the emitted form sorts
+    /// them.
+    pub(crate) fn distribution_json_len(
+        &self,
+        secret_paths: &[Vec<crate::secret::PathSegment>],
+        charge: &mut dyn FnMut(u64) -> Result<(), u64>,
+    ) -> Result<u64, u64> {
+        let mut counter = TokenCounter::new(charge);
+        counter.token(1)?;
+        let keys = [
+            "authoritative",
+            "covered",
+            "effect_map_truncated",
+            "losers",
+            "losers_truncated",
+            "records",
+            "secret_paths",
+            "unknown",
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                counter.token(1)?;
+            }
+            counter.string(key)?;
+            counter.token(1)?;
+            match *key {
+                "authoritative" => counter.string_set(&self.authoritative)?,
+                "covered" => counter.string_set(&self.covered)?,
+                "effect_map_truncated" => counter.boolean(self.truncated)?,
+                "losers" => {
+                    counter.token(1)?;
+                    for (index, (path, losers)) in self.losers.iter().enumerate() {
+                        if index > 0 {
+                            counter.token(1)?;
+                        }
+                        counter.token(1)?;
+                        counter.string(path)?;
+                        counter.token(1)?;
+                        counter.token(1)?;
+                        for (loser_index, loser) in losers.iter().enumerate() {
+                            if loser_index > 0 {
+                                counter.token(1)?;
+                            }
+                            counter.token(1)?;
+                            counter.source_object(&loser.source)?;
+                            counter.token(1)?;
+                            counter.distribution_effects(&loser.effects)?;
+                            counter.token(1)?;
+                        }
+                        counter.token(1)?;
+                        counter.token(1)?;
+                    }
+                    counter.token(1)?;
+                }
+                "losers_truncated" => counter.boolean(self.losers_truncated)?,
+                "records" => {
+                    counter.token(1)?;
+                    for (index, (path, record)) in self.records.iter().enumerate() {
+                        if index > 0 {
+                            counter.token(1)?;
+                        }
+                        counter.token(1)?;
+                        counter.string(path)?;
+                        counter.token(1)?;
+                        counter.distribution_record(record)?;
+                        counter.token(1)?;
+                    }
+                    counter.token(1)?;
+                }
+                "secret_paths" => {
+                    counter.token(1)?;
+                    for (index, segments) in secret_paths.iter().enumerate() {
+                        if index > 0 {
+                            counter.token(1)?;
+                        }
+                        counter.segment_encoding(segments)?;
+                    }
+                    counter.token(1)?;
+                }
+                "unknown" => counter.string_set(&self.unknown)?,
+                _ => {}
+            }
+        }
+        counter.token(1)?;
+        Ok(counter.total)
+    }
+
+    /// The distribution schema materialised. Secret paths are sorted by
+    /// their canonical-JSON encoding bytes; the schema's other arrays are
+    /// already in byte order.
+    pub(crate) fn distribution_json(
+        &self,
+        secret_paths: &[Vec<crate::secret::PathSegment>],
+    ) -> serde_json::Value {
+        let mut encodings: Vec<serde_json::Value> = secret_paths
+            .iter()
+            .map(|segments| segment_encoding_json(segments))
+            .collect();
+        encodings.sort_by(|left, right| {
+            serde_json::to_vec(left)
+                .unwrap_or_default()
+                .cmp(&serde_json::to_vec(right).unwrap_or_default())
+        });
+        let mut object = serde_json::Map::new();
+        object.insert("authoritative".into(), string_set_json(&self.authoritative));
+        object.insert("covered".into(), string_set_json(&self.covered));
+        object.insert(
+            "effect_map_truncated".into(),
+            serde_json::Value::Bool(self.truncated),
+        );
+        let losers = self
+            .losers
+            .iter()
+            .map(|(path, losers)| {
+                let entries = losers
+                    .iter()
+                    .map(|loser| {
+                        serde_json::Value::Array(vec![
+                            loser_source_json(&loser.source),
+                            distribution_loser_effects_json(&loser.effects),
+                        ])
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::Value::Array(vec![
+                    serde_json::Value::String(path.clone()),
+                    serde_json::Value::Array(entries),
+                ])
+            })
+            .collect::<Vec<_>>();
+        object.insert("losers".into(), serde_json::Value::Array(losers));
+        object.insert(
+            "losers_truncated".into(),
+            serde_json::Value::Bool(self.losers_truncated),
+        );
+        let records = self
+            .records
+            .iter()
+            .map(|(path, record)| {
+                serde_json::Value::Array(vec![
+                    serde_json::Value::String(path.clone()),
+                    distribution_record_json(record),
+                ])
+            })
+            .collect::<Vec<_>>();
+        object.insert("records".into(), serde_json::Value::Array(records));
+        object.insert("secret_paths".into(), serde_json::Value::Array(encodings));
+        object.insert("unknown".into(), string_set_json(&self.unknown));
+        serde_json::Value::Object(object)
+    }
+
     /// Drop every record at or below a path a patch rewrote/removed.
     fn prune_subtree(&mut self, path: &str) {
         let dot = format!("{path}.");
@@ -580,6 +989,594 @@ impl EffectMap {
         }
         self.records.insert(key.clone(), record);
         self.mark_authoritative(&key);
+    }
+}
+
+/// One subtree examination figure for the query planner (L-P58 QUERY
+/// WORK). Every field is a count, never a value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PlannerEffectCount {
+    pub examined: [u64; 4],
+    pub detail_entries: u64,
+    pub detail_label_bytes: u64,
+    pub loser_source_label_bytes: u64,
+    pub longest_detail_label: u64,
+    pub loser_entries: u64,
+    pub longest_loser_entry_bytes: u64,
+    pub effects_json_bytes: u64,
+}
+
+/// The subtree predicate of L-P58 SUBTREE UNION COVERAGE: the concrete
+/// row, an array-container ancestor, or a dot/bracket descendant whose
+/// suffix carries no `[]` wildcard. A `[]`-spelled descendant covers
+/// nothing.
+fn in_subtree(entry: &str, row: &str) -> bool {
+    if entry == row || contracts::path_matches(entry, row) {
+        return true;
+    }
+    let Some(rest) = entry.strip_prefix(row) else {
+        return false;
+    };
+    if !(rest.starts_with('.') || rest.starts_with('[')) {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(offset) = entry[from..].find("[]") {
+        let index = from + offset;
+        if index >= row.len() {
+            let preceding = &entry[..index];
+            if preceding.chars().next_back().is_some_and(|ch| ch != '.') {
+                return false;
+            }
+        }
+        from = index + 2;
+    }
+    true
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct LoserKey {
+    priority: MergePriority,
+    file: Option<String>,
+    label: String,
+    line: u32,
+    unknown: bool,
+    set_bits: u8,
+    details_truncated: bool,
+    env: Vec<String>,
+    includes: Vec<String>,
+    profiles: Vec<String>,
+}
+
+impl LoserKey {
+    fn new(loser: &LoserEffects) -> Self {
+        match &loser.effects {
+            EffectsView::Unknown => Self {
+                priority: loser.source.priority,
+                file: loser.source.file.clone(),
+                label: loser.source.label.clone(),
+                line: loser.source.line,
+                unknown: true,
+                set_bits: 0,
+                details_truncated: false,
+                env: Vec::new(),
+                includes: Vec::new(),
+                profiles: Vec::new(),
+            },
+            EffectsView::Known(record) if record.details_truncated => Self {
+                priority: loser.source.priority,
+                file: loser.source.file.clone(),
+                label: loser.source.label.clone(),
+                line: loser.source.line,
+                unknown: true,
+                set_bits: 0,
+                details_truncated: false,
+                env: Vec::new(),
+                includes: Vec::new(),
+                profiles: Vec::new(),
+            },
+            EffectsView::Known(record) => Self {
+                priority: loser.source.priority,
+                file: loser.source.file.clone(),
+                label: loser.source.label.clone(),
+                line: loser.source.line,
+                unknown: false,
+                set_bits: record.set.bits(),
+                details_truncated: record.details_truncated,
+                env: record.env.iter().cloned().collect(),
+                includes: record.includes.iter().cloned().collect(),
+                profiles: record.profiles.iter().cloned().collect(),
+            },
+        }
+    }
+}
+
+/// Every proper prefix cut immediately before a `[`, outermost first.
+fn array_ancestors(path: &str) -> Vec<&str> {
+    let mut ancestors = Vec::new();
+    for (index, byte) in path.bytes().enumerate() {
+        if byte == b'[' && index > 0 {
+            ancestors.push(&path[..index]);
+        }
+    }
+    ancestors
+}
+
+fn ceil_log2(value: u64) -> u64 {
+    if value <= 1 {
+        0
+    } else {
+        64 - (value - 1).leading_zeros() as u64
+    }
+}
+
+fn probe_units(set_len: u64, path_bytes: u64, ancestors: &[&str]) -> u64 {
+    let log = ceil_log2(set_len.saturating_add(1));
+    let mut total = 5u64.saturating_mul(log).saturating_mul(path_bytes);
+    for ancestor in ancestors {
+        total = total.saturating_add(log.saturating_mul((ancestor.len() as u64).saturating_add(2)));
+    }
+    total
+}
+
+/// The successor of a prefix ending in an ASCII separator; every string
+/// that starts with the prefix sorts before it.
+fn prefix_upper(prefix: &str) -> String {
+    let mut upper = prefix.to_string();
+    if let Some(last) = upper.pop() {
+        upper.push(match last {
+            '.' => '/',
+            '[' => '\\',
+            other => other,
+        });
+    }
+    upper
+}
+
+fn map_prefix_len<V>(map: &BTreeMap<String, V>, prefix: &str) -> u64 {
+    let upper = prefix_upper(prefix);
+    map.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Excluded(upper.as_str()),
+    ))
+    .count() as u64
+}
+
+fn set_prefix_len(set: &BTreeSet<String>, prefix: &str) -> u64 {
+    let upper = prefix_upper(prefix);
+    set.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Excluded(upper.as_str()),
+    ))
+    .count() as u64
+}
+
+/// Examined map entries in exact, dot-range, bracket-range,
+/// array-ancestor order.
+fn set_entries<'a>(set: &'a BTreeSet<String>, path: &str, ancestors: &[&str]) -> Vec<&'a str> {
+    let mut entries = Vec::new();
+    if let Some(value) = set.get(path) {
+        entries.push(value.as_str());
+    }
+    for prefix in [format!("{path}."), format!("{path}[")] {
+        let upper = prefix_upper(&prefix);
+        entries.extend(
+            set.range::<str, _>((
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Excluded(upper.as_str()),
+            ))
+            .map(String::as_str),
+        );
+    }
+    for ancestor in ancestors {
+        if let Some(value) = set.get(*ancestor) {
+            entries.push(value.as_str());
+        }
+    }
+    entries
+}
+
+fn collect_map_entries<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    path: &str,
+    ancestors: &[&str],
+) -> Vec<(&'a str, &'a V)> {
+    let mut entries = Vec::new();
+    if let Some((key, value)) = map.get_key_value(path) {
+        entries.push((key.as_str(), value));
+    }
+    let dot = format!("{path}.");
+    let upper = prefix_upper(&dot);
+    entries.extend(
+        map.range::<str, _>((
+            std::ops::Bound::Included(dot.as_str()),
+            std::ops::Bound::Excluded(upper.as_str()),
+        ))
+        .map(|(key, value)| (key.as_str(), value)),
+    );
+    let bracket = format!("{path}[");
+    let upper = prefix_upper(&bracket);
+    entries.extend(
+        map.range::<str, _>((
+            std::ops::Bound::Included(bracket.as_str()),
+            std::ops::Bound::Excluded(upper.as_str()),
+        ))
+        .map(|(key, value)| (key.as_str(), value)),
+    );
+    for ancestor in ancestors {
+        if let Some((key, value)) = map.get_key_value(*ancestor) {
+            entries.push((key.as_str(), value));
+        }
+    }
+    entries
+}
+
+fn json_string_len(text: &str) -> u64 {
+    serde_json::to_string(text)
+        .map(|value| value.len() as u64)
+        .unwrap_or(0)
+}
+
+fn decimal_len(value: u64) -> u64 {
+    value.to_string().len() as u64
+}
+
+fn json_array_len(items: impl Iterator<Item = u64>, count: u64) -> u64 {
+    let item_bytes = items.fold(0u64, u64::saturating_add);
+    2u64.saturating_add(item_bytes)
+        .saturating_add(count.saturating_sub(1))
+}
+
+fn json_object_len(fields: &[(u64, u64)]) -> u64 {
+    let mut total = 2u64;
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            total = total.saturating_add(1);
+        }
+        total = total
+            .saturating_add(*key)
+            .saturating_add(1)
+            .saturating_add(*value);
+    }
+    total
+}
+
+fn string_set_len(set: &BTreeSet<String>) -> u64 {
+    json_array_len(
+        set.iter().map(|item| json_string_len(item)),
+        set.len() as u64,
+    )
+}
+
+fn names_json_len(names: &[&'static str]) -> u64 {
+    json_array_len(
+        names.iter().map(|name| json_string_len(name)),
+        names.len() as u64,
+    )
+}
+
+/// Canonical length of the Item 1 effects object (`distribution` selects
+/// the six-key distribution shape with `details_truncated`).
+fn record_json_len(record: &EffectRecord, distribution: bool) -> u64 {
+    let set = names_json_len(&record.set.names());
+    let env = string_set_len(&record.env);
+    let includes = string_set_len(&record.includes);
+    let profiles = string_set_len(&record.profiles);
+    let contains_secret = 2u64;
+    let mut fields = Vec::new();
+    if distribution {
+        fields.push((json_string_len("came-from-include"), includes));
+        fields.push((json_string_len("came-from-profile"), profiles));
+        fields.push((json_string_len("contains-secret"), contains_secret));
+        fields.push((
+            json_string_len("details_truncated"),
+            if record.details_truncated { 4 } else { 5 },
+        ));
+        fields.push((json_string_len("reads-env"), env));
+        fields.push((json_string_len("set"), set));
+    } else {
+        fields.push((json_string_len("set"), set));
+        fields.push((json_string_len("reads-env"), env));
+        fields.push((json_string_len("contains-secret"), contains_secret));
+        fields.push((json_string_len("came-from-include"), includes));
+        fields.push((json_string_len("came-from-profile"), profiles));
+    }
+    json_object_len(&fields)
+}
+
+fn priority_kind(priority: MergePriority) -> &'static str {
+    match priority {
+        MergePriority::Default => "default",
+        MergePriority::Include => "include",
+        MergePriority::Local => "local",
+        MergePriority::Profile => "profile",
+    }
+}
+
+fn loser_source_json(source: &MergeSource) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "file".into(),
+        source
+            .file
+            .as_ref()
+            .map(|file| serde_json::Value::String(file.clone()))
+            .unwrap_or(serde_json::Value::Null),
+    );
+    object.insert(
+        "kind".into(),
+        serde_json::Value::String(priority_kind(source.priority).to_string()),
+    );
+    object.insert(
+        "label".into(),
+        serde_json::Value::String(source.label.clone()),
+    );
+    object.insert(
+        "line".into(),
+        serde_json::Value::from(u64::from(source.line)),
+    );
+    serde_json::Value::Object(object)
+}
+
+fn source_json_len(source: &MergeSource) -> u64 {
+    let file = match &source.file {
+        None => 4,
+        Some(file) => json_string_len(file),
+    };
+    let fields = [
+        (json_string_len("file"), file),
+        (
+            json_string_len("kind"),
+            json_string_len(priority_kind(source.priority)),
+        ),
+        (json_string_len("label"), json_string_len(&source.label)),
+        (json_string_len("line"), decimal_len(u64::from(source.line))),
+    ];
+    json_object_len(&fields)
+}
+
+fn loser_effects_json(view: &EffectsView) -> serde_json::Value {
+    match view {
+        EffectsView::Unknown => serde_json::Value::String("unknown".to_string()),
+        EffectsView::Known(record) if record.details_truncated => {
+            serde_json::Value::String("unknown".to_string())
+        }
+        EffectsView::Known(record) => record.clone().into_json(),
+    }
+}
+
+/// Distribution-schema loser effects: the same six-field effects object
+/// as `records`, with `"unknown"` for an unknown or truncated view.
+fn distribution_loser_effects_json(view: &EffectsView) -> serde_json::Value {
+    match view {
+        EffectsView::Unknown => serde_json::Value::String("unknown".to_string()),
+        EffectsView::Known(record) if record.details_truncated => {
+            serde_json::Value::String("unknown".to_string())
+        }
+        EffectsView::Known(record) => distribution_effects_json(record),
+    }
+}
+
+fn loser_effects_json_len(view: &EffectsView) -> u64 {
+    match view {
+        EffectsView::Unknown => 9,
+        EffectsView::Known(record) if record.details_truncated => 9,
+        EffectsView::Known(record) => record_json_len(record, false),
+    }
+}
+
+fn loser_entry_len(source: &MergeSource, effects: &EffectsView) -> u64 {
+    let fields = [
+        (json_string_len("effects"), loser_effects_json_len(effects)),
+        (json_string_len("source"), source_json_len(source)),
+    ];
+    json_object_len(&fields)
+}
+
+fn distribution_effects_json(record: &EffectRecord) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "came-from-include".into(),
+        string_set_json(&record.includes),
+    );
+    object.insert(
+        "came-from-profile".into(),
+        string_set_json(&record.profiles),
+    );
+    object.insert(
+        "contains-secret".into(),
+        serde_json::Value::Array(Vec::new()),
+    );
+    object.insert(
+        "details_truncated".into(),
+        serde_json::Value::Bool(record.details_truncated),
+    );
+    object.insert("reads-env".into(), string_set_json(&record.env));
+    object.insert(
+        "set".into(),
+        serde_json::Value::Array(
+            record
+                .set
+                .names()
+                .into_iter()
+                .map(|name| serde_json::Value::String(name.to_string()))
+                .collect(),
+        ),
+    );
+    serde_json::Value::Object(object)
+}
+
+fn distribution_record_json(record: &EffectRecord) -> serde_json::Value {
+    distribution_effects_json(record)
+}
+
+fn string_set_json(set: &BTreeSet<String>) -> serde_json::Value {
+    serde_json::Value::Array(
+        set.iter()
+            .map(|item| serde_json::Value::String(item.clone()))
+            .collect(),
+    )
+}
+
+fn segment_encoding_json(segments: &[crate::secret::PathSegment]) -> serde_json::Value {
+    serde_json::Value::Array(
+        segments
+            .iter()
+            .map(|segment| match segment {
+                crate::secret::PathSegment::Key(key) => serde_json::Value::Array(vec![
+                    serde_json::Value::String("key".into()),
+                    serde_json::Value::String(key.clone()),
+                ]),
+                crate::secret::PathSegment::Index(index) => serde_json::Value::Array(vec![
+                    serde_json::Value::String("index".into()),
+                    serde_json::Value::from(*index as u64),
+                ]),
+            })
+            .collect(),
+    )
+}
+
+/// Charges canonical-JSON tokens in emission order and accumulates their
+/// byte length. Every charge is one token: punctuation one byte, strings
+/// their exact escaped length including quotes, numbers their digit
+/// length, booleans 4/5.
+struct TokenCounter<'a> {
+    total: u64,
+    charge: &'a mut dyn FnMut(u64) -> Result<(), u64>,
+}
+
+impl<'a> TokenCounter<'a> {
+    fn new(charge: &'a mut dyn FnMut(u64) -> Result<(), u64>) -> Self {
+        Self { total: 0, charge }
+    }
+
+    fn token(&mut self, bytes: u64) -> Result<(), u64> {
+        self.total = self.total.saturating_add(bytes);
+        (self.charge)(bytes)
+    }
+
+    fn string(&mut self, text: &str) -> Result<(), u64> {
+        self.token(json_string_len(text))
+    }
+
+    fn boolean(&mut self, value: bool) -> Result<(), u64> {
+        self.token(if value { 4 } else { 5 })
+    }
+
+    fn number(&mut self, value: u64) -> Result<(), u64> {
+        self.token(decimal_len(value))
+    }
+
+    fn string_set(&mut self, set: &BTreeSet<String>) -> Result<(), u64> {
+        self.token(1)?;
+        for (index, item) in set.iter().enumerate() {
+            if index > 0 {
+                self.token(1)?;
+            }
+            self.string(item)?;
+        }
+        self.token(1)
+    }
+
+    fn distribution_effects(&mut self, view: &EffectsView) -> Result<(), u64> {
+        match view {
+            EffectsView::Unknown => self.string("unknown"),
+            EffectsView::Known(record) if record.details_truncated => self.string("unknown"),
+            EffectsView::Known(record) => self.distribution_record(record),
+        }
+    }
+
+    fn distribution_record(&mut self, record: &EffectRecord) -> Result<(), u64> {
+        self.token(1)?;
+        let fields = [
+            ("came-from-include", 1usize),
+            ("came-from-profile", 2),
+            ("contains-secret", 3),
+            ("details_truncated", 4),
+            ("reads-env", 5),
+            ("set", 6),
+        ];
+        for (index, (key, kind)) in fields.iter().enumerate() {
+            if index > 0 {
+                self.token(1)?;
+            }
+            self.string(key)?;
+            self.token(1)?;
+            match *kind {
+                1 | 2 | 5 => {
+                    let set = match *kind {
+                        1 => &record.includes,
+                        2 => &record.profiles,
+                        _ => &record.env,
+                    };
+                    self.string_set(set)?;
+                }
+                3 => {
+                    self.token(1)?;
+                    self.token(1)?;
+                }
+                4 => self.boolean(record.details_truncated)?,
+                _ => {
+                    self.token(1)?;
+                    let names = record.set.names();
+                    for (name_index, name) in names.iter().enumerate() {
+                        if name_index > 0 {
+                            self.token(1)?;
+                        }
+                        self.string(name)?;
+                    }
+                    self.token(1)?;
+                }
+            }
+        }
+        self.token(1)
+    }
+
+    fn source_object(&mut self, source: &MergeSource) -> Result<(), u64> {
+        self.token(1)?;
+        self.string("file")?;
+        self.token(1)?;
+        match &source.file {
+            None => self.token(4)?,
+            Some(file) => self.string(file)?,
+        }
+        self.token(1)?;
+        self.string("kind")?;
+        self.token(1)?;
+        self.string(priority_kind(source.priority))?;
+        self.token(1)?;
+        self.string("label")?;
+        self.token(1)?;
+        self.string(&source.label)?;
+        self.token(1)?;
+        self.string("line")?;
+        self.token(1)?;
+        self.number(u64::from(source.line))?;
+        self.token(1)
+    }
+
+    fn segment_encoding(&mut self, segments: &[crate::secret::PathSegment]) -> Result<(), u64> {
+        self.token(1)?;
+        for (index, segment) in segments.iter().enumerate() {
+            if index > 0 {
+                self.token(1)?;
+            }
+            self.token(1)?;
+            match segment {
+                crate::secret::PathSegment::Key(key) => {
+                    self.string("key")?;
+                    self.token(1)?;
+                    self.string(key)?;
+                }
+                crate::secret::PathSegment::Index(value) => {
+                    self.string("index")?;
+                    self.token(1)?;
+                    self.number(*value as u64)?;
+                }
+            }
+            self.token(1)?;
+        }
+        self.token(1)
     }
 }
 
@@ -825,6 +1822,7 @@ fn cover_value(
     seen: &mut HashSet<(NodeId, String)>,
     deferred: &mut BTreeSet<(String, String)>,
     depth: usize,
+    leaves_only: bool,
 ) {
     if map.truncated {
         return;
@@ -832,70 +1830,104 @@ fn cover_value(
     if depth > 256 || !seen.insert((id, store_path.to_string())) {
         return;
     }
+    // `leaves_only` covers the leaves of a computed union child without
+    // proving the child container itself, so the row union stays Unknown
+    // while a present leaf operand is Known.
+    let leaves_only_container = leaves_only
+        && matches!(
+            module.get(id),
+            Some(Node::Table { .. } | Node::Array { .. } | Node::Binary { .. } | Node::Ref(_))
+        );
+    let leaves_only_leaf = leaves_only && !leaves_only_container;
     let was_covered = map.covered.contains(store_path);
-    map.mark_covered(store_path);
-    if store_path == source_path {
-        // A path the winner-aware pass already covered has an empty
-        // record by definition; do not recompute it from the base node
-        // (that would resurrect a profile-overridden env/secret).
-        if !map.records.contains_key(store_path) && (authoritative || !was_covered) {
+    if !leaves_only_container && !leaves_only_leaf {
+        map.mark_covered(store_path);
+    }
+    if !leaves_only_container {
+        if leaves_only_leaf {
+            // A computed-union leaf is known only when its sources
+            // prove an empty record; any env/secret/include evidence
+            // leaves the path fail-closed unknown.
             let mut record = node_effects(module, id, memo, visiting, profile, map);
-            if profile_source {
-                record.set.insert(EffectSet::CAME_FROM_PROFILE);
+            if let Some(existing) = map.records.get(store_path) {
+                let mut merged = existing.clone();
+                merged.union(&record);
+                record = merged;
             }
-            // A profile winner at this path owns the record; an include
-            // there is a loser and must not taint the winner (L-P45-F1).
-            // The patch-descendant case is a filed residual.
-            // A profile winner at this path owns the record; an include
-            // there is a loser and must not taint the winner (L-P45-F1).
-            // The patch-descendant case is a filed residual.
-            if !profile_source {
-                if let Some(source) = include_source_at(module, source_path) {
-                    record.set.insert(EffectSet::CAME_FROM_INCLUDE);
-                    record.includes.insert(bounded(&redact_label(
-                        profile,
-                        include_label(&source.label),
-                    )));
+            if let Some(source) = include_source_at(module, source_path) {
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                record.includes.insert(bounded(&redact_label(
+                    profile,
+                    include_label(&source.label),
+                )));
+            }
+            if !was_covered {
+                if record.is_empty() {
+                    map.mark_covered(store_path);
+                } else {
+                    map.covered.remove(store_path);
                 }
             }
-            if profile.is_some_and(|profile| profile.path_is_secret(source_path)) {
-                record.set.insert(EffectSet::CONTAINS_SECRET);
+        } else if store_path == source_path {
+            // A path the winner-aware pass already covered has an empty
+            // record by definition; do not recompute it from the base node
+            // (that would resurrect a profile-overridden env/secret).
+            if !map.records.contains_key(store_path) && (authoritative || !was_covered) {
+                let mut record = node_effects(module, id, memo, visiting, profile, map);
+                if profile_source {
+                    record.set.insert(EffectSet::CAME_FROM_PROFILE);
+                }
+                // A profile winner at this path owns the record; an include
+                // there is a loser and must not taint the winner (L-P45-F1).
+                // The patch-descendant case is a filed residual.
+                if !profile_source {
+                    if let Some(source) = include_source_at(module, source_path) {
+                        record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                        record.includes.insert(bounded(&redact_label(
+                            profile,
+                            include_label(&source.label),
+                        )));
+                    }
+                }
+                if profile.is_some_and(|profile| profile.path_is_secret(source_path)) {
+                    record.set.insert(EffectSet::CONTAINS_SECRET);
+                }
+                if authoritative {
+                    // A patch/profile subtree owns these paths, including
+                    // paths whose effect set is empty (a positive claim).
+                    map.insert_force(store_path, record);
+                } else if !record.is_empty() {
+                    map.insert(store_path, record);
+                }
             }
-            if authoritative {
-                // A patch/profile subtree owns these paths, including
-                // paths whose effect set is empty (a positive claim).
-                map.insert_force(store_path, record);
+        } else if !map.is_authoritative(store_path) {
+            // An alias's effects are its base target's effects. Never copy
+            // the target's winner-aware record: a profile winner at the
+            // target is post-evaluation and does not re-resolve the alias.
+            // The base record is reused when present, otherwise derived from
+            // the base node. Include provenance comes from the base identity
+            // (the longest covering key) and attaches even to an empty base
+            // (Bud round 4, option a).
+            let mut record = match map.records.get(store_path) {
+                Some(existing) => existing.clone(),
+                None => node_effects(module, id, memo, visiting, profile, map),
+            };
+            let base_empty = record.is_empty();
+            let source = include_source_at(module, source_path);
+            if let Some(source) = source {
+                record.set.insert(EffectSet::CAME_FROM_INCLUDE);
+                record.includes.insert(bounded(&redact_label(
+                    profile,
+                    include_label(&source.label),
+                )));
+            }
+            if base_empty && source.is_some() {
+                // An include-only record is deferred so the resolver inserts
+                // it after every base record exists; never a winner copy.
+                deferred.insert((store_path.to_string(), source_path.to_string()));
             } else if !record.is_empty() {
                 map.insert(store_path, record);
             }
-        }
-    } else if !map.is_authoritative(store_path) {
-        // An alias's effects are its base target's effects. Never copy
-        // the target's winner-aware record: a profile winner at the
-        // target is post-evaluation and does not re-resolve the alias.
-        // The base record is reused when present, otherwise derived from
-        // the base node. Include provenance comes from the base identity
-        // (the longest covering key) and attaches even to an empty base
-        // (Bud round 4, option a).
-        let mut record = match map.records.get(store_path) {
-            Some(existing) => existing.clone(),
-            None => node_effects(module, id, memo, visiting, profile, map),
-        };
-        let base_empty = record.is_empty();
-        let source = include_source_at(module, source_path);
-        if let Some(source) = source {
-            record.set.insert(EffectSet::CAME_FROM_INCLUDE);
-            record.includes.insert(bounded(&redact_label(
-                profile,
-                include_label(&source.label),
-            )));
-        }
-        if base_empty && source.is_some() {
-            // An include-only record is deferred so the resolver inserts
-            // it after every base record exists; never a winner copy.
-            deferred.insert((store_path.to_string(), source_path.to_string()));
-        } else if !record.is_empty() {
-            map.insert(store_path, record);
         }
     }
     match module.get(id) {
@@ -931,6 +1963,7 @@ fn cover_value(
                 seen,
                 deferred,
                 depth + 1,
+                false,
             );
         }
         Some(Node::Table { fields }) => {
@@ -961,6 +1994,7 @@ fn cover_value(
                     seen,
                     deferred,
                     depth + 1,
+                    false,
                 );
             }
         }
@@ -984,7 +2018,60 @@ fn cover_value(
                     seen,
                     deferred,
                     depth + 1,
+                    false,
                 );
+            }
+        }
+        Some(Node::Binary {
+            op: crate::ir::BinOp::Add,
+            lhs,
+            rhs,
+        }) => {
+            // A table union's children are the union of both operands'
+            // table children at the computed path; each operand keeps its
+            // own source path for include attribution.
+            for operand in [*lhs, *rhs] {
+                let operand_source = node_paths
+                    .get(&operand)
+                    .map(String::as_str)
+                    .unwrap_or(source_path);
+                let Some(fields) = table_fields(module, operand) else {
+                    continue;
+                };
+                for (key, child) in fields {
+                    let child_store = if store_path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{store_path}.{key}")
+                    };
+                    let child_source = if operand_source.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{operand_source}.{key}")
+                    };
+                    // Cover the operand's leaves at the computed path
+                    // without proving the child container itself: the
+                    // row union stays Unknown while a leaf operand is
+                    // Known.
+                    cover_value(
+                        module,
+                        *child,
+                        &child_store,
+                        &child_source,
+                        profile_source,
+                        authoritative,
+                        map,
+                        memo,
+                        visiting,
+                        profile,
+                        node_paths,
+                        winner_nodes,
+                        seen,
+                        deferred,
+                        depth + 1,
+                        true,
+                    );
+                }
             }
         }
         _ => {}
@@ -1261,6 +2348,7 @@ fn effect_map_inner(
             &mut seen,
             &mut deferred,
             0,
+            false,
         );
     }
 
@@ -1327,6 +2415,7 @@ fn effect_map_inner(
             &mut seen,
             &mut deferred,
             0,
+            false,
         );
     }
 
@@ -1387,6 +2476,7 @@ fn effect_map_inner(
             &mut seen,
             &mut deferred,
             0,
+            false,
         );
     }
 
@@ -1433,6 +2523,7 @@ fn effect_map_inner(
             &mut seen,
             &mut deferred,
             0,
+            false,
         );
     }
     for path in &patched_paths {
@@ -1469,6 +2560,7 @@ fn effect_map_inner(
             &mut seen,
             &mut deferred,
             0,
+            false,
         );
     }
 
@@ -2206,5 +3298,266 @@ mod tests {
         // Unknown refuses both ways: the boundary cannot represent it.
         assert!(check_secret_boundary(&EffectsView::Unknown, false).is_err());
         assert!(check_secret_boundary(&EffectsView::Unknown, true).is_err());
+    }
+
+    fn record(bits: u8, env: &[&str]) -> EffectRecord {
+        EffectRecord {
+            set: EffectSet(bits),
+            env: env.iter().map(|name| name.to_string()).collect(),
+            includes: BTreeSet::new(),
+            profiles: BTreeSet::new(),
+            details_truncated: false,
+        }
+    }
+
+    fn loser(path: &str, bits: u8) -> LoserEffects {
+        LoserEffects {
+            source: MergeSource::new(MergePriority::Local, None, 1, path),
+            effects: EffectsView::Known(record(bits, &[])),
+        }
+    }
+
+    fn map_with(entries: &[(&str, EffectRecord)]) -> EffectMap {
+        let mut map = EffectMap::new();
+        for (path, record) in entries {
+            map.insert(path, record.clone());
+            map.mark_covered(path);
+        }
+        map
+    }
+
+    #[test]
+    fn distribution_loser_effects_use_the_six_field_shape() {
+        let mut map = map_with(&[("base", record(0, &[]))]);
+        map.losers.insert(
+            "base".into(),
+            vec![
+                loser("p", EffectSet::CONTAINS_SECRET),
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 2, "unknown"),
+                    effects: EffectsView::Unknown,
+                },
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 3, "trunc"),
+                    effects: EffectsView::Known(EffectRecord {
+                        details_truncated: true,
+                        ..record(0, &[])
+                    }),
+                },
+            ],
+        );
+        let secret_paths = Vec::new();
+        let distribution = map.distribution_json(&secret_paths);
+        let entries = distribution["losers"][0][1]
+            .as_array()
+            .expect("loser entries");
+        let known = &entries[0][1];
+        assert_eq!(
+            known["details_truncated"], false,
+            "distribution losers use the six-field shape: {known}"
+        );
+        assert_eq!(entries[1][1], serde_json::Value::String("unknown".into()));
+        assert_eq!(entries[2][1], serde_json::Value::String("unknown".into()));
+        let mut charged = 0u64;
+        let len = map
+            .distribution_json_len(&secret_paths, &mut |increment| {
+                charged = charged.saturating_add(increment);
+                Ok::<(), u64>(())
+            })
+            .expect("counts");
+        assert_eq!(
+            len,
+            crate::envelope::canonical_json(&distribution).len() as u64,
+            "the counted distribution equals the emitted bytes with losers"
+        );
+        assert_eq!(charged, len);
+
+        // Unknown and truncated-Known map to the same emitted "unknown"
+        // and must collide in the counted length too.
+        let mut duplicate = map_with(&[("p", record(0, &[]))]);
+        duplicate.losers.insert(
+            "p.q".into(),
+            vec![
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 1, "same"),
+                    effects: EffectsView::Unknown,
+                },
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 1, "same"),
+                    effects: EffectsView::Known(EffectRecord {
+                        details_truncated: true,
+                        ..record(0, &[])
+                    }),
+                },
+            ],
+        );
+        let emitted = duplicate.subtree_losers_json("p.q");
+        assert_eq!(
+            emitted.as_array().map(Vec::len),
+            Some(1),
+            "Unknown and truncated Known emit one entry"
+        );
+        let ancestors = array_ancestors("p.q");
+        assert_eq!(
+            duplicate.subtree_losers_len("p.q", &ancestors),
+            crate::envelope::canonical_json(&emitted).len() as u64,
+            "the counted length matches the emitted list"
+        );
+    }
+
+    #[test]
+    fn query_subtree_union_ancestor_array_losers() {
+        // An array-container ancestor record covers its elements and
+        // their dotted children.
+        let mut map = map_with(&[
+            ("items", record(EffectSet::CAME_FROM_INCLUDE, &[])),
+            ("items[0].password", record(EffectSet::CONTAINS_SECRET, &[])),
+            ("items[].password", record(EffectSet::READS_ENV, &["WILD"])),
+        ]);
+        let view = map.subtree_view("items[0]");
+        let EffectsView::Known(union) = view else {
+            panic!("array ancestor must prove coverage");
+        };
+        assert!(union.set.contains(EffectSet::CONTAINS_SECRET));
+        assert!(union.set.contains(EffectSet::CAME_FROM_INCLUDE));
+        // A []-spelled record covers nothing.
+        assert!(!union.set.contains(EffectSet::READS_ENV));
+        assert_eq!(union.env.len(), 0);
+
+        // Descendant-only records without coverage are Unknown.
+        let mut bare = EffectMap::new();
+        bare.insert("a.b", record(EffectSet::CONTAINS_SECRET, &[]));
+        assert!(matches!(bare.subtree_view("a"), EffectsView::Unknown));
+
+        // Losers travel separately and never taint the winner.
+        map.losers.insert(
+            "items[0].password".into(),
+            vec![loser("base", EffectSet::CONTAINS_SECRET)],
+        );
+        let view = map.subtree_view("items[0]");
+        let EffectsView::Known(union) = view else {
+            panic!("covered");
+        };
+        assert!(union.set.contains(EffectSet::CONTAINS_SECRET));
+        let losers = map.subtree_losers_json("items[0]");
+        assert!(losers.is_array());
+        let entry = &losers[0];
+        assert!(entry.get("source").is_some());
+        assert!(entry.get("effects").is_some());
+
+        // A `[]`-spelled loser covers nothing and leaks into no row.
+        map.losers.insert(
+            "items[].password".into(),
+            vec![loser("wild", EffectSet::CONTAINS_SECRET)],
+        );
+        let wild = map.subtree_losers_json("items");
+        assert!(
+            wild.as_array()
+                .expect("loser array")
+                .iter()
+                .all(|entry| entry["source"]["label"] != "wild"),
+            "a []-spelled loser must not leak into the container row: {wild}"
+        );
+        let ancestors = array_ancestors("items");
+        assert_eq!(
+            map.subtree_losers_len("items", &ancestors),
+            crate::envelope::canonical_json(&wild).len() as u64,
+            "the counted loser length must match the emitted JSON"
+        );
+
+        // Loser entries from one source are ordered by canonical effect
+        // bytes, never by the JSON insertion order.
+        let mut ordered = map_with(&[("same", record(0, &[]))]);
+        ordered.losers.insert(
+            "same.q".into(),
+            vec![
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 1, "one"),
+                    effects: EffectsView::Known(record(EffectSet::READS_ENV, &["E"])),
+                },
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 1, "one"),
+                    effects: EffectsView::Known(record(EffectSet::CONTAINS_SECRET, &[])),
+                },
+            ],
+        );
+        let emitted = ordered.subtree_losers_json("same.q");
+        let entries = emitted.as_array().expect("loser array");
+        let keys: Vec<(String, String)> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    crate::envelope::canonical_json(&entry["source"]),
+                    crate::envelope::canonical_json(&entry["effects"]),
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "loser order uses canonical bytes");
+
+        // Loser-only isolation: a clean winner stays clean while a
+        // secret loser and an Unknown loser coexist on the same subtree.
+        let mut isolated = map_with(&[("clean", record(0, &[]))]);
+        isolated.losers.insert(
+            "clean".into(),
+            vec![
+                loser("base", EffectSet::CONTAINS_SECRET),
+                LoserEffects {
+                    source: MergeSource::new(MergePriority::Local, None, 2, "included"),
+                    effects: EffectsView::Unknown,
+                },
+            ],
+        );
+        let view = isolated.subtree_view("clean");
+        assert!(
+            matches!(view, EffectsView::Known(ref record) if record.is_empty()),
+            "a loser-only secret must not taint the winner"
+        );
+        let losers = isolated.subtree_losers_json("clean");
+        let entries = losers.as_array().expect("loser array");
+        assert_eq!(entries.len(), 2);
+        let secret_entry = entries
+            .iter()
+            .find(|entry| entry["source"]["label"] == "base")
+            .expect("secret loser");
+        assert!(secret_entry["effects"]["set"]
+            .as_array()
+            .expect("set array")
+            .iter()
+            .any(|name| name == "contains-secret"));
+        let unknown_entry = entries
+            .iter()
+            .find(|entry| entry["source"]["label"] == "included")
+            .expect("unknown loser");
+        assert_eq!(
+            unknown_entry["effects"],
+            serde_json::Value::String("unknown".into())
+        );
+
+        // A clean covered row is the Known empty object.
+        let clean = map_with(&[("x", record(0, &[]))]);
+        let view = clean.subtree_view("x");
+        assert!(matches!(view, EffectsView::Known(ref record) if record.is_empty()));
+
+        // Detail lists over two Known rows overflow the live per-record
+        // bound: each row alone is Known, the cross-path union is unknown.
+        let left: BTreeSet<String> = (0..40).map(|index| format!("L{index}")).collect();
+        let right: BTreeSet<String> = (0..40).map(|index| format!("R{index}")).collect();
+        let mut overflow = EffectMap::new();
+        let mut left_record = EffectRecord::empty();
+        left_record.env = left;
+        let mut right_record = EffectRecord::empty();
+        right_record.env = right;
+        overflow.insert("a", left_record);
+        overflow.insert("b", right_record);
+        overflow.mark_covered("a");
+        overflow.mark_covered("b");
+        assert!(matches!(overflow.subtree_view("a"), EffectsView::Known(_)));
+        assert!(matches!(overflow.subtree_view("b"), EffectsView::Known(_)));
+        assert_eq!(
+            overflow.union_json_for(&["a".to_string(), "b".to_string()]),
+            serde_json::Value::String("unknown".into())
+        );
     }
 }

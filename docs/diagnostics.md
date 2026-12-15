@@ -224,6 +224,16 @@ data (use an explicit value or a schema default instead).
 | X007 | `X007: trace size budget (limit N); the trace was not emitted` (record) / `...; the trace exceeds this receiver's bound` (replay) | none (global condition) | A recorded trace's cumulative serialised step array passes `max_trace_bytes` (L-P51, spec/debug.md §7.5, spec/budgets.md §2c). Recording refuses and emits no trace; a replay refuses a trace over the receiver's profile bound. The bound is a budget-profile safety invariant, not a `--max-trace-bytes` flag |
 | X008 | `X008: marshalled <surface> output exceeds the <surface> byte ceiling (limit N bytes)` (lineage instance: `X008: marshalled lineage output exceeds the lineage byte ceiling (limit 1048576 bytes)`) | none (global condition) | Final marshalled output over its surface ceiling (lineage MAX_LINEAGE_BYTES 1048576; view max_view_bytes, Item 7 reuses verbatim with its surface named) refuses before any byte is emitted, no partial output, exit 1. The ceiling is a surface safety invariant, not a budget-profile field and not a --max-* flag; retained-chain truncation is not X008 |
 
+`active query` (`spec/query.md`) reuses X001 for its own planner work
+ceiling: `X001: query planner estimate <n> exceeds query_work_limit <n>
+(resolve <n> + materialise <n>)`, followed by a `receipt:` line. It is
+not an evaluation-budget trip and carries no budget-profile field; the
+planner's own preset (100000 / 1000000 / 10000000) is the limit. X002
+remains the evaluator's wall channel; the planner never reports X002.
+Query adds no diagnostic code: document and sidecar E codes, E048/E027
+for truncated material and material selectors, and the X001-X006 budget
+channel cover it.
+
 ## Repair policy and confidence
 
 Every diagnostic may carry a `Repair { original, suggested, kind, safe }` and a

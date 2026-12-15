@@ -1,0 +1,30 @@
+let internal = {
+  hidden = 1
+}
+notes = internal
+active_profile = "prod"
+schema = {
+  services = Table {
+    web = Table { timeout = Duration(default = 3s) },
+    api = Table { timeout = Duration(default = 4s) },
+    added = Table { timeout = Duration(default = 2s) },
+    arr = Array<Int>
+  }
+}
+base = {
+  web = {
+    timeout = 3s
+  }
+}
+extra = {
+  api = {
+    timeout = 4s
+  }
+}
+services = base + extra
+profile "prod" {
+  [services]
+  arr = [1, 2]
+  [services.added]
+  timeout = 2s
+}

@@ -34,6 +34,8 @@ libc = "0.2"
 # The L-P62 conformance vector manifest is TOML and deserialized with
 # derive; tests are the only consumer in this crate.
 serde = { workspace = true }
+# The query runner extracts stderr with the pinned anchored grammar.
+regex = { workspace = true }
 
 
 [lints]

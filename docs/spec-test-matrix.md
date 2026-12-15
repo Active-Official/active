@@ -1,6 +1,6 @@
 # Spec → test matrix (test-supremacy goal)
 
-Every `spec/*.md` chapter (all 44 files) is mapped below to the test targets
+Every `spec/*.md` chapter (all 45 files) is mapped below to the test targets
 that pin it. `★` marks coverage added by this goal. `readiness-1.0.md` is a
 meta record, so its row names the full gate instead of a test target. A new
 chapter lands with its row in the same change. Oracles (`conformance.rs`
@@ -21,6 +21,7 @@ changes.
 | `formatter.md` | `format_roundtrip.rs`, `redaction_paths.rs` (locator fidelity), `active-fmt/tests/cli.rs` |
 | `linter.md` (L001–L004+) | `lint.rs` incl. ★ chained/nested-use guard for the flat scan |
 | `index.md` (L-P42) | `active-core/src/secret.rs` index/visible unit tests, `index_conformance.rs` (three bundles, selected-profile case, manifest differential, charge), bench `value_path_index` |
+| `query.md` (L-P58) | `active-core/src/query.rs` grammar/type-matrix/planner/memo unit tests, `query_conformance.rs` (seven bundles, differential, premise), `active-cli/tests/query_cli.rs` (0124, fresh CLI, invalid bundles) |
 | `lineage.md` (L-P65) | `active-core/src/lineage.rs` unit tests, `lineage_conformance.rs`, `active-cli/tests/lineage_cli.rs`, `convert/explain.rs` (X008) |
 | `simulation.md` (L-P61) | `active-core/src/simulate.rs` unit tests, `simulation_conformance.rs` (seven bundles + subcases + honesty proptest), `active-cli/tests/simulation_cli.rs`, `convert/explain.rs` (E060 guidance) |
 | `row-types.md` (row semantics for closed tables) | `validation.rs` (T005 closed-table enforcement) |

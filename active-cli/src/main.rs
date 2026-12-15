@@ -1518,6 +1518,30 @@ enum Commands {
         #[arg(long, value_name = "DATE")]
         today: Option<std::ffi::OsString>,
     },
+    /// Run an active-query/v1 query, or materialise a named view
+    Query {
+        /// Query text followed by the file, or the file with --materialise
+        #[arg(value_name = "QUERY_OR_FILE [FILE]", num_args = 1..=2)]
+        positional: Vec<std::ffi::OsString>,
+        /// Output format: text (default) or json
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<std::ffi::OsString>,
+        /// Maximum results (1-10000; default 100)
+        #[arg(long, value_name = "N")]
+        limit: Option<std::ffi::OsString>,
+        /// Select a profile by name
+        #[arg(long, value_name = "NAME")]
+        profile: Option<std::ffi::OsString>,
+        /// Budget profile: strict (default), interactive or trusted
+        #[arg(long, value_name = "PROFILE")]
+        budget_profile: Option<std::ffi::OsString>,
+        /// Resolve this named view from --views and evaluate it
+        #[arg(long, value_name = "VIEW")]
+        materialise: Option<std::ffi::OsString>,
+        /// Views sidecar file (required with --materialise)
+        #[arg(long, value_name = "PATH")]
+        views: Option<std::ffi::OsString>,
+    },
     /// Show the provenance lineage of one value path
     Lineage {
         /// Dotted/index path to explain (same syntax as inspect --path)
@@ -6353,6 +6377,8 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         // document reads env or secrets).
         Commands::Why { .. } => Some(Capability::Evaluate),
         Commands::Simulate { .. } => None,
+        // L-P58: query checks evaluate then inspect itself, in that order.
+        Commands::Query { .. } => None,
         Commands::Fmt { write: true, .. } => Some(Capability::Apply),
         // L-P51: `--trace FILE` is a workspace write (apply). A
         // source-backed query evaluates the document (evaluate); only a
@@ -6482,6 +6508,31 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     }
+    // L-P58: query's manual validation is exit 2 and must beat the
+    // capability name parse; it runs before the held set is built.
+    if let Commands::Query {
+        positional,
+        format,
+        limit,
+        profile,
+        budget_profile,
+        materialise,
+        views,
+    } = &cli.command
+    {
+        if let Err(line) = validate_query_manual(QueryManualInput {
+            positional,
+            format: format.as_ref(),
+            limit: limit.as_ref(),
+            profile: profile.as_ref(),
+            budget_profile: budget_profile.as_ref(),
+            materialise: materialise.as_ref(),
+            views: views.as_ref(),
+        }) {
+            eprintln!("{line}");
+            std::process::exit(2);
+        }
+    }
     let held = if cli.capability.is_empty() {
         active_core::CapabilitySet::all()
     } else {
@@ -6490,7 +6541,10 @@ fn main() -> anyhow::Result<()> {
         ) {
             Ok(set) => set,
             Err(error) => {
-                if matches!(cli.command, Commands::Simulate { .. }) {
+                if matches!(
+                    cli.command,
+                    Commands::Simulate { .. } | Commands::Query { .. }
+                ) {
                     anyhow::bail!("invalid --capability: {}", escape_capability_echo(&error));
                 }
                 anyhow::bail!("invalid --capability: {error}")
@@ -6498,6 +6552,18 @@ fn main() -> anyhow::Result<()> {
         }
     };
     HELD_CAPABILITIES.set(held).ok();
+    // L-P58: query requires evaluate, then inspect, before validation,
+    // parsing or any file read. The core re-checks the same order.
+    if matches!(cli.command, Commands::Query { .. }) {
+        for required in [
+            active_core::Capability::Evaluate,
+            active_core::Capability::Inspect,
+        ] {
+            if !held.contains(required) {
+                anyhow::bail!("E049: capability '{}' is not granted", required.as_str());
+            }
+        }
+    }
     // L-P51 round 4: `--trace` is evaluate + inspect + apply, and all three
     // are checked here, before parsing or any output work. Apply alone (the
     // workspace write) does not imply the inspect authority the trace
@@ -6579,6 +6645,29 @@ fn main() -> anyhow::Result<()> {
                 ("--today", today.is_some()),
                 ("--format", format.is_some()),
                 ("--out", out.is_some()),
+            ] {
+                if present {
+                    anyhow::bail!(
+                        "--sandbox-closure does not silently drop `{flag}`; configure it in the closure/engine or remove it"
+                    );
+                }
+            }
+            anyhow::bail!(
+                "--sandbox-closure is not closure-wired for this command yet; use eval, check, convert, graph, impact, why, or inspect"
+            );
+        }
+        // L-P58: query inspects parsed fields only; --format/--limit/
+        // --materialise/--views are exempt and fall through to
+        // not-closure-wired.
+        if let Commands::Query {
+            profile,
+            budget_profile,
+            ..
+        } = &cli.command
+        {
+            for (flag, present) in [
+                ("--profile", profile.is_some()),
+                ("--budget-profile", budget_profile.is_some()),
             ] {
                 if present {
                     anyhow::bail!(
@@ -11090,6 +11179,27 @@ fn main() -> anyhow::Result<()> {
                 parse_ms,
             })?;
         }
+        Commands::Query {
+            positional,
+            format,
+            limit,
+            profile,
+            budget_profile,
+            materialise,
+            views,
+        } => {
+            run_query_command(QueryInvocation {
+                positional,
+                format,
+                limit,
+                profile,
+                budget_profile,
+                materialise,
+                views,
+                parse_bytes,
+                parse_ms,
+            })?;
+        }
         Commands::Doctor { path, format } => {
             let explicit = path.is_some();
             let root = match path {
@@ -11555,6 +11665,14 @@ fn read_bounded_reader<R: std::io::Read>(
     BoundedBytes::Bytes(bytes)
 }
 
+fn bounded_pre_read_len(opened_len: u64, limit: usize, unlimited: bool) -> u64 {
+    if unlimited {
+        opened_len
+    } else {
+        opened_len.min(limit as u64)
+    }
+}
+
 fn read_bounded_utf8(path: &Path, limit: usize) -> BoundedRead {
     let unlimited = limit == active_core::parser::UNLIMITED_PARSE_BYTES;
     let metadata = match std::fs::metadata(path) {
@@ -11586,7 +11704,11 @@ fn read_bounded_utf8(path: &Path, limit: usize) -> BoundedRead {
     if !opened.is_file() {
         return BoundedRead::Reason("not a regular file".into());
     }
-    match read_bounded_reader(file, opened.len(), limit) {
+    // A file that grew between the initial metadata and the open is
+    // caught by the read stage and reported as limit + 1, never as its
+    // true length.
+    let pre_read = bounded_pre_read_len(opened.len(), limit, unlimited);
+    match read_bounded_reader(file, pre_read, limit) {
         BoundedBytes::Bytes(bytes) => match String::from_utf8(bytes) {
             Ok(text) => BoundedRead::Source(text),
             Err(_) => BoundedRead::Reason("not valid UTF-8".into()),
@@ -11840,6 +11962,382 @@ fn print_simulate_failure(failure: &active_core::SimulateFailure, fallback: &str
     }
 }
 
+// ---------------------------------------------------------------------
+// L-P58: `active query`
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryManual {
+    format: SimulateFormat,
+    limit: usize,
+    profile: Option<String>,
+    budget_profile: active_core::BudgetProfileName,
+    materialise: Option<String>,
+}
+
+fn query_view_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    let mut after_hyphen = false;
+    for ch in chars {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            after_hyphen = false;
+            continue;
+        }
+        if ch == '-' && !after_hyphen {
+            after_hyphen = true;
+            continue;
+        }
+        return false;
+    }
+    !after_hyphen
+}
+
+fn query_limit_value(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    let value: u32 = text.parse().ok()?;
+    (1..=10000).contains(&value).then_some(value as usize)
+}
+
+struct QueryManualInput<'a> {
+    positional: &'a [std::ffi::OsString],
+    format: Option<&'a std::ffi::OsString>,
+    limit: Option<&'a std::ffi::OsString>,
+    profile: Option<&'a std::ffi::OsString>,
+    budget_profile: Option<&'a std::ffi::OsString>,
+    materialise: Option<&'a std::ffi::OsString>,
+    views: Option<&'a std::ffi::OsString>,
+}
+
+fn validate_query_manual(input: QueryManualInput<'_>) -> Result<QueryManual, String> {
+    let QueryManualInput {
+        positional,
+        format,
+        limit,
+        profile,
+        budget_profile,
+        materialise,
+        views,
+    } = input;
+    let format = match format {
+        None => SimulateFormat::Text,
+        Some(value) => {
+            let text = value.to_str().ok_or_else(|| {
+                "error: invalid value for '--format': expected json|text".to_string()
+            })?;
+            match text {
+                "json" => SimulateFormat::Json,
+                "text" => SimulateFormat::Text,
+                _ => {
+                    return Err(
+                        "error: invalid value for '--format': expected json|text".to_string()
+                    )
+                }
+            }
+        }
+    };
+    let limit = match limit {
+        None => active_core::query::DEFAULT_LIMIT,
+        Some(value) => {
+            let text = value.to_str().ok_or_else(|| {
+                "error: invalid value for '--limit': expected an integer in 1..=10000".to_string()
+            })?;
+            query_limit_value(text).ok_or_else(|| {
+                "error: invalid value for '--limit': expected an integer in 1..=10000".to_string()
+            })?
+        }
+    };
+    let profile = match profile {
+        None => None,
+        Some(value) => {
+            let text = value.to_str().ok_or_else(|| {
+                "error: invalid value for '--profile': expected a non-empty name".to_string()
+            })?;
+            if text.is_empty() {
+                return Err(
+                    "error: invalid value for '--profile': expected a non-empty name".to_string(),
+                );
+            }
+            Some(text.to_string())
+        }
+    };
+    let budget_profile = match budget_profile {
+        None => active_core::BudgetProfileName::Strict,
+        Some(value) => {
+            let text = value.to_str().ok_or_else(|| {
+                "error: invalid value for '--budget-profile': expected strict|interactive|trusted"
+                    .to_string()
+            })?;
+            match text {
+                "strict" => active_core::BudgetProfileName::Strict,
+                "interactive" => active_core::BudgetProfileName::Interactive,
+                "trusted" => active_core::BudgetProfileName::Trusted,
+                _ => {
+                    return Err(
+                        "error: invalid value for '--budget-profile': expected strict|interactive|trusted"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+    };
+    let materialise = match materialise {
+        None => None,
+        Some(value) => {
+            let text = value.to_str().ok_or_else(|| {
+                "error: invalid value for '--materialise': expected a view name".to_string()
+            })?;
+            if !query_view_ident(text) {
+                return Err(
+                    "error: invalid value for '--materialise': expected a view name".to_string(),
+                );
+            }
+            Some(text.to_string())
+        }
+    };
+    if views.is_some_and(|value| value.as_os_str().is_empty()) {
+        return Err("error: invalid value for '--views': path must not be empty".to_string());
+    }
+    match (&materialise, views) {
+        (None, Some(_)) => return Err("error: '--views' requires '--materialise'".into()),
+        (Some(_), None) => return Err("error: '--materialise' requires '--views'".into()),
+        _ => {}
+    }
+    if materialise.is_some() {
+        if positional.len() != 1 {
+            return Err(
+                "error: expected <query> <file> or --materialise <view> --views <path> <file>"
+                    .into(),
+            );
+        }
+    } else if positional.len() != 2 {
+        return Err(
+            "error: expected <query> <file> or --materialise <view> --views <path> <file>".into(),
+        );
+    }
+    if materialise.is_none() && positional[0].to_str().is_none() {
+        return Err("error: invalid value for '<query>': expected valid UTF-8".into());
+    }
+    Ok(QueryManual {
+        format,
+        limit,
+        profile,
+        budget_profile,
+        materialise,
+    })
+}
+
+struct QueryInvocation {
+    positional: Vec<std::ffi::OsString>,
+    format: Option<std::ffi::OsString>,
+    limit: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+    budget_profile: Option<std::ffi::OsString>,
+    materialise: Option<std::ffi::OsString>,
+    views: Option<std::ffi::OsString>,
+    parse_bytes: usize,
+    parse_ms: u64,
+}
+
+fn query_base_name(path: &Path) -> anyhow::Result<String> {
+    simulate_base_name(path)
+        .map_err(|reason| anyhow::anyhow!("cannot read {}: {reason}", escape_operator_path(path)))
+}
+
+fn run_query_command(invocation: QueryInvocation) -> anyhow::Result<()> {
+    let QueryInvocation {
+        positional,
+        format,
+        limit,
+        profile,
+        budget_profile,
+        materialise,
+        views,
+        parse_bytes,
+        parse_ms,
+    } = invocation;
+    let manual = validate_query_manual(QueryManualInput {
+        positional: &positional,
+        format: format.as_ref(),
+        limit: limit.as_ref(),
+        profile: profile.as_ref(),
+        budget_profile: budget_profile.as_ref(),
+        materialise: materialise.as_ref(),
+        views: views.as_ref(),
+    })
+    .unwrap_or_else(|line| {
+        eprintln!("{line}");
+        std::process::exit(2);
+    });
+
+    let materialise = manual.materialise.clone();
+    let (query, views_path, document_path) = match &materialise {
+        Some(_) => {
+            let views = views.expect("validated --views");
+            (
+                None,
+                Some(PathBuf::from(views)),
+                PathBuf::from(positional[0].clone()),
+            )
+        }
+        None => {
+            let text = positional[0]
+                .to_str()
+                .expect("validated query text is UTF-8");
+            let query = match active_core::Query::parse(text) {
+                Ok(query) => query,
+                Err(error) => {
+                    eprintln!("Error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            (Some(query), None, PathBuf::from(positional[1].clone()))
+        }
+    };
+
+    let views_name = match &views_path {
+        Some(path) => Some(query_base_name(path)?),
+        None => None,
+    };
+    let document_name = query_base_name(&document_path)?;
+    let views_source = match &views_path {
+        Some(path) => match read_bounded_utf8(path, parse_bytes) {
+            BoundedRead::Source(source) => Some(source),
+            BoundedRead::Oversize(n) => anyhow::bail!(
+                "E029: parse budget exceeded: input is {n} bytes; the limit is {parse_bytes}"
+            ),
+            BoundedRead::Reason(reason) => {
+                anyhow::bail!("cannot read {}: {reason}", escape_operator_path(path))
+            }
+        },
+        None => None,
+    };
+    let document_source = match read_bounded_utf8(&document_path, parse_bytes) {
+        BoundedRead::Source(source) => source,
+        BoundedRead::Oversize(n) => anyhow::bail!(
+            "E029: parse budget exceeded: input is {n} bytes; the limit is {parse_bytes}"
+        ),
+        BoundedRead::Reason(reason) => anyhow::bail!(
+            "cannot read {}: {reason}",
+            escape_operator_path(&document_path)
+        ),
+    };
+    let request = active_core::QueryRequest {
+        query,
+        view_name: materialise,
+        views_source,
+        views_name,
+        document_source,
+        document_name,
+        document_path: Some(document_path),
+        include_loader: None,
+        parse_limits: active_core::ParseLimits {
+            max_input_bytes: parse_bytes,
+            max_wall_ms: parse_ms,
+            max_nodes: active_core::parser::DEFAULT_MAX_PARSE_NODES,
+        },
+        capabilities: held_authority(),
+        profile: manual.profile,
+        budget_profile: manual.budget_profile,
+        max_nodes: None,
+        query_work_limit: None,
+        limit: manual.limit,
+        env: ambient_snapshot(),
+    };
+    match active_core::run_query(&request) {
+        Ok(query_report) => {
+            for diagnostic in query_report.diagnostics() {
+                report(diagnostic, "document");
+            }
+            let rendered = match manual.format {
+                SimulateFormat::Json => query_report.render_json(),
+                SimulateFormat::Text => query_report.render_text(),
+            };
+            let mut stdout = std::io::stdout().lock();
+            std::io::Write::write_all(&mut stdout, rendered.as_bytes())?;
+            let _ = std::io::Write::flush(&mut stdout);
+            Ok(())
+        }
+        Err(failure) => {
+            print_query_failure(&failure);
+            std::process::exit(1);
+        }
+    }
+}
+
+const QUERY_TRUNCATED_MATERIAL: &str = "secret analysis truncated; refusing to emit the report";
+const QUERY_MATERIAL_SELECTOR: &str =
+    "profile or schema selector is material; refusing to emit the report";
+
+fn print_query_failure(failure: &active_core::QueryFailure) {
+    use active_core::QueryError;
+    let sidecar_stage = matches!(
+        failure.error,
+        QueryError::Sidecar { .. } | QueryError::SidecarDiagnostics(_) | QueryError::UnknownView
+    );
+    // A sidecar-stage Evaluation/Budget wrapper diagnostic is finalized
+    // pre-document (the stage is not in the error variant); its suppressed
+    // message identifies the stage for the fallback word.
+    let sidecar_pre_document = matches!(
+        failure.error,
+        QueryError::Evaluation(_) | QueryError::Budget { .. }
+    ) && failure.diagnostics.iter().any(|diagnostic| {
+        diagnostic
+            .message
+            .starts_with("diagnostic suppressed: document profile unavailable")
+    });
+    let fallback = if sidecar_stage || sidecar_pre_document {
+        "views"
+    } else {
+        "document"
+    };
+    for diagnostic in &failure.diagnostics {
+        report(diagnostic, fallback);
+    }
+    match &failure.error {
+        QueryError::SidecarDiagnostics(diagnostics) => {
+            for diagnostic in diagnostics {
+                report(diagnostic, "views");
+            }
+            eprintln!("Error: {}", failure.error);
+        }
+        QueryError::DocumentDiagnostics(diagnostics) => {
+            for diagnostic in diagnostics {
+                report(diagnostic, "document");
+            }
+            eprintln!("Error: {}", failure.error);
+        }
+        QueryError::Evaluation(error) => {
+            let pinned = (error.code() == "E048" && error.to_string() == QUERY_TRUNCATED_MATERIAL)
+                || (error.code() == "E027" && error.to_string() == QUERY_MATERIAL_SELECTOR);
+            if pinned {
+                eprintln!("Error: {}: {}", error.code(), error);
+            } else {
+                let file = error.file().unwrap_or(fallback);
+                match error.span() {
+                    Some(span) => eprintln!(
+                        "{file}:{}:{}: [Error] {}: {error}",
+                        span.line,
+                        span.column,
+                        error.code()
+                    ),
+                    None => eprintln!("[Error] {}: {error}", error.code()),
+                }
+            }
+        }
+        other => eprintln!("Error: {other}"),
+    }
+}
+
 #[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -12059,6 +12557,41 @@ mod simulate_identity_tests {
         match read_bounded_reader(&under[..], 64, active_core::parser::UNLIMITED_PARSE_BYTES) {
             BoundedBytes::Bytes(bytes) => assert_eq!(bytes.len(), 64),
             _ => panic!("the unlimited sentinel reads the whole file"),
+        }
+    }
+
+    #[test]
+    fn query_bounded_metadata_reads_unit() {
+        // The query command reads its views sidecar and document through
+        // the same helper; the injected pair proves metadata-over-cap
+        // refuses before the reader is touched and a grown file is caught
+        // by take(limit + 1).
+        struct Unreadable;
+        impl std::io::Read for Unreadable {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the reader must not be touched when metadata is over the cap")
+            }
+        }
+        match read_bounded_reader(Unreadable, 65, 64) {
+            BoundedBytes::Oversize(65) => {}
+            _ => panic!("metadata over the cap refuses before read"),
+        }
+        let grown = [b'a'; 65];
+        match read_bounded_reader(&grown[..], 64, 64) {
+            BoundedBytes::Oversize(65) => {}
+            _ => panic!("a grown file is caught by take(limit + 1)"),
+        }
+        let under = [b'a'; 64];
+        match read_bounded_reader(&under[..], 64, 64) {
+            BoundedBytes::Bytes(bytes) => assert_eq!(bytes, under),
+            _ => panic!("a file exactly at the cap is accepted"),
+        }
+        // The opened-handle length is clamped before the read so growth
+        // is reported as limit + 1, never as the true length.
+        assert_eq!(bounded_pre_read_len(200, 64, false), 64);
+        match read_bounded_reader(std::io::Cursor::new(vec![b'x'; 65]), 64, 64) {
+            BoundedBytes::Oversize(65) => {}
+            _ => panic!("clamped pre-read reports limit + 1"),
         }
     }
 
@@ -12525,5 +13058,57 @@ mod lp41_unix_tests {
         assert_eq!(mode, 0o640, "the target's mode is restored");
         assert_eq!(std::fs::read(&path).expect("read"), b"new");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod query_bounded_tests {
+    use super::*;
+
+    #[test]
+    fn query_bounded_metadata_reads() {
+        let directory =
+            std::env::temp_dir().join(format!("active-query-reads-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let dir_path = directory.join("a-directory");
+        std::fs::create_dir_all(&dir_path).expect("directory");
+        assert!(matches!(
+            read_bounded_utf8(&dir_path, 1024),
+            BoundedRead::Reason(reason) if reason == "not a regular file"
+        ));
+
+        let invalid = directory.join("invalid.active");
+        std::fs::write(&invalid, [0xFF, 0xFE]).expect("invalid");
+        assert!(matches!(
+            read_bounded_utf8(&invalid, 1024),
+            BoundedRead::Reason(reason) if reason == "not valid UTF-8"
+        ));
+
+        let oversize = directory.join("oversize.active");
+        std::fs::write(&oversize, b"0123456789").expect("oversize");
+        assert!(matches!(
+            read_bounded_utf8(&oversize, 8),
+            BoundedRead::Oversize(10)
+        ));
+
+        // A file grown after the metadata check is caught by take(limit+1).
+        let grown = read_bounded_reader(std::io::Cursor::new(vec![b'x'; 9]), 8, 8);
+        assert!(matches!(grown, BoundedBytes::Oversize(9)));
+
+        // Two roots each under the cap both parse even when their sum is
+        // over it: the limit is per root, never aggregate.
+        let left = directory.join("left.active");
+        let right = directory.join("right.active");
+        std::fs::write(&left, b"a = 1\n").expect("left");
+        std::fs::write(&right, b"b = 2\n").expect("right");
+        assert!(matches!(
+            read_bounded_utf8(&left, 8),
+            BoundedRead::Source(_)
+        ));
+        assert!(matches!(
+            read_bounded_utf8(&right, 8),
+            BoundedRead::Source(_)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

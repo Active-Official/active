@@ -14,6 +14,8 @@ registry   L-P31 registry protocol via `cargo test -p active-cli --test registry
   effects-cli L-P45 inspect/why/receipt surfaces via `cargo test -p active-cli --test cli effects_`
   gas        L-P64 gas reading/bill via `cargo test -p active-cli --test cli gas_`
   index      L-P42 sorted value-path index via `cargo test -p active-core --test index_conformance`
+  query      L-P58 query bundles via `cargo test -p active-core --test query_conformance`
+  query-cli  L-P58 real CLI on the 0124 subset via `cargo test -p active-cli --test query_cli`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -310,6 +312,40 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^test result: ok\. 1 passed",
     ),
     (
+        # L-P58: seven query bundles through the core runner.
+        "query",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-core",
+            "--test",
+            "query_conformance",
+            "query_bundles_execute_exactly_seven",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
+        # L-P58: the real CLI on the 0124 subset.
+        "query-cli",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-cli",
+            "--test",
+            "query_cli",
+            "query_cli_bundle_0124_exactly_one",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\. 1 passed",
+    ),
+    (
         # Cross-implementation differential: identical codes, spans, and
         # redacted JSON across the C ABI, Python, and JS embeddings on
         # every hermetic manifest case (pins honored). This is what makes
@@ -488,6 +524,7 @@ TIER1 = frozenset(
         "go-native",
         "differential",
         "index",
+        "query",
     }
 )
 

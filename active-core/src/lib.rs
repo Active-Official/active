@@ -24,6 +24,7 @@ pub mod lineage;
 pub mod lint;
 pub mod parser;
 pub mod provenance;
+pub mod query;
 pub mod receipt;
 pub mod registry;
 pub mod sandbox;
@@ -60,6 +61,11 @@ pub use parser::{
     parse, parse_file, parse_file_with_trust, parse_recovering, parse_text_recovering_with_file,
     parse_text_with_file, parse_text_with_trust, parse_with, validate_patch_path, IncludeLoader,
     Lexed, ParseOptions, PathSeg,
+};
+pub use query::{
+    run_query, run_query_cached, Query, QueryError, QueryFailure, QueryOutcome, QueryReport,
+    QueryRequest, QueryRow, ViewCache, ViewIdentity, MAX_VIEW_CACHE_ACCOUNTED_BYTES,
+    MAX_VIEW_CACHE_ENTRIES,
 };
 pub use receipt::{BudgetProfileName, ReportReceipt};
 pub use simulate::{

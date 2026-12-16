@@ -324,6 +324,14 @@ KINDS_BY_SURFACE = {
     "state": {"clean", "refused"},
     "negotiate": {"clean", "refused"},
 }
+VIEW_TUPLES = {
+    "0132-view-budget-refusal": (
+        "view",
+        "errors/0132-view-budget-refusal.json",
+        "refused",
+        "view",
+    ),
+}
 INDEX_TUPLES = {
     "0118-point-lookup": ("index", "index/0118-point-lookup", "clean", "index"),
     "0119-prefix-order": ("index", "index/0119-prefix-order", "clean", "index"),
@@ -492,6 +500,7 @@ def validate_manifest(
     simulation_seen: dict[str, tuple[str, str, str, str]] = {}
     index_seen: dict[str, tuple[str, str, str, str]] = {}
     query_seen: dict[str, tuple[str, str, str, str]] = {}
+    view_seen: dict[str, tuple[str, str, str, str]] = {}
     for bundle in bundles:
         fields = set(bundle.keys())
         if fields != BUNDLE_FIELDS:
@@ -537,6 +546,8 @@ def validate_manifest(
                 errors.append(f"{bid}: view harness must not name a PATHS entry")
         elif harness not in paths_names:
             errors.append(f"{bid}: harness {harness} has no PATHS entry")
+        if surface == "view":
+            view_seen[bid] = (surface, file, kind, harness)
         if surface == "lineage":
             lineage_seen[bid] = (surface, file, kind, harness)
         if surface == "simulation":
@@ -584,6 +595,13 @@ def validate_manifest(
             if query_seen.get(bid) != expected:
                 errors.append(
                     f"query tuple mismatch {bid}: {query_seen.get(bid)} != {expected}"
+                )
+        if set(view_seen) != set(VIEW_TUPLES):
+            errors.append(f"view id set mismatch: {sorted(view_seen)}")
+        for bid, expected in VIEW_TUPLES.items():
+            if view_seen.get(bid) != expected:
+                errors.append(
+                    f"view tuple mismatch {bid}: {view_seen.get(bid)} != {expected}"
                 )
     return errors
 

@@ -275,6 +275,56 @@ active query --materialise short_services svc.active --views views.active
   is not a query flag: it would move the evaluation budget, not the
   planner.
 
+## Multi-modal views (`active-view`, L-P56)
+
+`active-view` renders one source as one of three projections:
+
+```sh
+active-view human   <file> [--style brace|indent|preserve] [--check] [--out <file>]
+active-view agent   <file> [--payload|--hash] [--expect-hash <sha256>] [--out <file>]
+active-view machine <file> [--out <file>] [--expect-hash <sha256>]
+# common: --profile, --budget-profile, --max-*, --env KEY=VALUE, --pure
+```
+
+The human view formats the strict parse with `try_format` (default
+`--style preserve`), keeps comments and include statements, never
+evaluates, and refuses a healed source. `--check` renders nothing and
+exits 0 only when the input bytes already equal the rendered bytes; any
+other result is exit 1 with empty stdout. `--payload` and `--hash` are
+agent-only projections of the one render; `--expect-hash` is legal on
+agent and machine and compares the `content_hash`.
+
+`--budget-profile strict|interactive|trusted` selects the fixed
+`max_view_bytes` (16/64/256 MiB; machine effective
+`min(ceiling, 32 MiB)`); `--max-*` never moves it. An explicit profile
+wins over `--max-*` with one stderr warning. `--env` snapshots caller
+pairs only (uppercase-folded); `--env` with `--pure` is usage exit 2, and
+`--profile` with `--pure` refuses E047. The agent and machine views
+evaluate strictly, redact once, and print diagnostics on stderr.
+
+Streams and exits: stdout carries only the view (binary for machine,
+with Windows stdout in binary mode and no CRLF translation); stderr
+carries usage, the budget-profile warning, diagnostics, and one terminal
+line. Exit 0 renders, 1 refuses, 2 is usage. Every usage reason is a
+fixed `error: ...` line that never echoes an argv value, env name/value
+or path.
+
+`--out <file>` writes the fully rendered bytes atomically: render and
+every refusal class decide first, then a temporary file in the target
+directory is written, synced and renamed. An existing target is
+byte-unchanged on any refusal. The final component must not be a
+symlink/junction; `--out` may not be the input, an include, or a
+multiple-hardlink target; an unprovable identity refuses. A write
+failure is exit 1 with `error: cannot write --out file`. `--out -` is
+stdout.
+
+A rendered view over its ceiling refuses before any byte with
+`X008: marshalled <surface> output exceeds the <surface> byte ceiling
+(limit <N> bytes)` (`spec/budgets.md` §2f). Parse diagnostics are
+recovered from the one parse and redacted before emission; an
+error-severity parse or evaluation diagnostic refuses with no view, and
+warning-only diagnostics render.
+
 ## Lineage
 
 `active lineage <path> <file>` shows the provenance of one value path:

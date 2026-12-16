@@ -86,6 +86,22 @@ media/payload, and a budget trip.
   Value paths are redacted segment by segment, so a short material key is
   hidden inside a dotted path too. Envelope taint verification counts a
   material key as payload material.
+- **Views (L-P56).** The human view carries authored source only: an
+  authored `secret(...)` locator stays as the user wrote it, and no
+  evaluated value is rendered or claimed. Diagnostic file and message
+  text at the command boundary is identity text and is redacted with the
+  rule below; the human view's own bytes are never redacted.
+  The agent and machine views carry the redacted value and are redacted
+  exactly once, from the same evaluation that produced their hash. A
+  secret is the bare marker `"***SECRET***"` in the agent `value` member
+  and the marker `Inode::Secret` in the machine image; the agent hash
+  input renders it as `{"$active.secret": "***SECRET***"}`. A tainted
+  blob collapses to the marker with its hash, size and media type
+  withheld; an untainted blob keeps its identity and loses its payload.
+  Metadata carries no env name or value, and the schema form carries
+  `T_REDACTED`/`V_REDACTED` markers in place of material. A textual
+  profile or schema selector that is material refuses E027 before any
+  view byte, metadata or hash exists. Markers are opaque and never nest.
 - **Identity text (diagnostics, lint reports, traces).** A diagnostic
   message or structured path is identity text, not document data. It is
   redacted with the same segment rule: `.`, `/`, and `#` delimit path

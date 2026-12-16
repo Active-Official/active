@@ -41,6 +41,48 @@ from the value tree with the same shapes:
   media type and bytes (`blob::verified_identity`), not a
   caller-supplied hash beside bytes it does not describe.
 
+### 1.1 Agent view wrapper (L-P56)
+
+The agent view is a projection of one redacted evaluated value, never a
+second source. Its canonical JSON wrapper has exactly four members in
+sorted key order:
+
+```json
+{"content_hash": "...", "metadata": {...}, "value": {...}, "view": "agent"}
+```
+
+`value` is the redacted evaluated value through the mapping above; a
+secret is the bare string `"***SECRET***"` there. `metadata` carries the
+resolved budget's seven limits (`array_len`, `depth`, `keys`, `nodes`,
+`total_size`, `value_size`, `wall_ms`), `capability` (the budget-profile
+string `strict`, `interactive`, or `trusted`; `interactive` is never
+written as `agent`), `mode` (`config` or `data`), `profile` (the effective
+document or explicit selector, never an env value), `schema` when the
+document declares a schema, `schema_version` when the document declares
+one, and `tainted`. Optional members are omitted, never `null`.
+
+`schema` has exactly three members: `bytes_b64` (the standard RFC 4648
+base64 alphabet `A-Za-z0-9+/`, `=` padding to a multiple of 4, no line
+breaks, of the complete `extract_schema_form` bytes), `format`
+(`active-live-schema`, the form's eight-bit magic without its trailing
+NUL), and `version` (the form version, 2 today). A schema-free document
+omits `schema` entirely; an unencodable form is a refusal, never a
+dropped member.
+
+`capability` here is the budget-profile string as L-P56 rules it. It is
+deliberately not the envelope/receipt capability label: the envelope
+vocabulary renders `Interactive` as `agent` (`receipt::capability_label`),
+while a view renders and hashes `interactive`. The `strict` and `trusted`
+spellings coincide across the two vocabularies; only the interactive
+spelling diverges, by design, so a view implementation must not route this
+slot through `capability_label()`.
+
+`content_hash` is `bound_content_hash` over the redacted value, schema
+version, profile, resolved budget, mode, capability and taint. The schema
+block, comments, source text, authored order, environment names and
+values, paths and clocks are not hash inputs. A receiver can therefore
+regenerate the hash from the wrapper's `value` and `metadata` alone.
+
 The JSON export is **layer-flattened by design**: profile overlays and
 patches are merged into one tree (Profile priority wins; no W003 on a
 type change under L-P09),
@@ -103,6 +145,20 @@ guess.
 **Non-finite floats never cross a converter.** `inf`, `-inf`, and `NaN` are rejected at parse (E023 for an overflowing literal), at arithmetic (T001), and at resilient coercion (the T002 stands). No exporter maps a number to `null`; the JSON model's inf→null behaviour is never used (LANG-B-009). Should a host ever hold one (the exporter arm is defense in depth), the JSON export tags it as `{"$active.float": "inf"|"-inf"|"nan"}` - an object, so it cannot collide with `null` or with the string `"inf"` - and `content_hash` hashes that tagged form (LANG-F-003). Import recognises the tag and records W010 (no Active literal exists).
 
 Typed values (durations and quantities) are exported with `$active.*` wrappers and recognised on import. A blob identity (`$active.blob`) is export-only: an identity-only blob has no Active source spelling, so the importer treats the wrapper as an ordinary table (with W007 key sanitization) rather than claiming a lossless round-trip (P38-F1). A bare `{"ms": N}`-shaped object imported as a table emits a loud diagnostic (W016) naming the ambiguity (LANG-F-001/F-002).
+
+**Agent-view inverse (L-P56).** The inverse consumes the wrapper's
+`value` member only. `metadata.schema` is never passed to the importer
+and never restores defaults: the evaluated value already carries them. A
+schema-bearing document's schema block is proved separately by decoding
+`bytes_b64` (`module_from_schema_form`) and comparing the schema closure
+semantically - root and named tables, schema metadata and check
+name/source sets, redacted slots - never by asserting byte equality of a
+re-extraction, because a redacted node rebuilds as a marker literal and
+collection order can renumber nodes. A `"***SECRET***"` string imports as
+an ordinary string, not a secret; a tainted blob collapses to the marker
+and an untainted blob is export-only; a non-finite `$active.float`
+imports as `null` with W010. Those are the stated P2 exceptions, not
+losses hidden by the original JSON.
 
 **Duplicate keys on import.** YAML rejects duplicate mapping keys (the YAML specification makes them an error); the failure names the rule. JSON keeps the last value, because the JSON document model has no duplicate concept to report (LANG-B-012). Neither format silently drops data in the other's way.
 

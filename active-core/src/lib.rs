@@ -58,9 +58,9 @@ pub use lineage::{
 };
 pub use lint::{lint, lint_with, LintOptions};
 pub use parser::{
-    parse, parse_file, parse_file_with_trust, parse_recovering, parse_text_recovering_with_file,
-    parse_text_with_file, parse_text_with_trust, parse_with, validate_patch_path, IncludeLoader,
-    Lexed, ParseOptions, PathSeg,
+    parse, parse_file, parse_file_recovering, parse_file_with_trust, parse_recovering,
+    parse_text_recovering_with_file, parse_text_with_file, parse_text_with_trust, parse_with,
+    validate_patch_path, IncludeLoader, Lexed, ParseOptions, PathSeg,
 };
 pub use query::{
     run_query, run_query_cached, Query, QueryError, QueryFailure, QueryOutcome, QueryReport,

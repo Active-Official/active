@@ -155,6 +155,29 @@ another result, receipt, sender, or key fails. A malformed sender block
 is **E043**; an invalid signature is a receiver-policy refusal, not a
 syntax error.
 
+### 1.3 Machine view image (L-P56)
+
+The machine view is one canonical Active Infinity image of a root table
+with exactly four members in canonical order: `content_hash`, `metadata`,
+`value`, and `view` (`"machine"`). `value` is the redacted evaluated value
+after `strip_blob_payloads`: a secret and a tainted blob are the marker
+`***SECRET***`, an untainted blob keeps its identity with no payload, and
+no secret payload or untainted payload bytes enter the image. `metadata`
+is the same identity tuple as the agent view: the resolved budget's seven
+limits, the budget-profile `capability`, `mode`, the effective `profile`,
+`schema` when declared, `schema_version` when declared, and `tainted`;
+optional members are omitted.
+
+The image is produced and consumed only through the public
+`active_rpc::document::value_to_canonical_bytes` and
+`value_from_canonical_bytes` pair, which validates canonical form before
+decoding and caps an image at 32 MiB. The machine view therefore has no
+streaming form and no second codec. It is a view artifact, not a call
+result and not an envelope version: it has no `receipt` or `gas` member,
+and it changes no ARP1 wire shape. Its rendered length is checked against
+`min(max_view_bytes, 32 MiB)` (`spec/budgets.md` §2f) before a byte is
+emitted; an overrun is X008 with `machine` named.
+
 ## 2. Rules
 
 1. **No raw secrets.** The envelope never carries secret material on any

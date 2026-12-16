@@ -1009,3 +1009,46 @@ kind = "refused"
 [[pins]]
 id = "0175-comprehension-output-capped"
 reason = "differential, WASM and shim embeddings do not honour manifest budget (L-P40 §2.4); reference, oracle and active test run it"
+
+[[cases]]
+id = "0128-view-human-roundtrip"
+file = "cases/0128-view-human-roundtrip.active"
+kind = "clean"
+
+[[cases]]
+id = "0129-view-agent-canonical"
+file = "cases/0129-view-agent-canonical.active"
+kind = "clean"
+
+[[cases]]
+id = "0130-view-machine-canonical"
+file = "cases/0130-view-machine-canonical.active"
+kind = "clean"
+
+[[cases]]
+id = "0131-view-secret-redaction"
+file = "cases/0131-view-secret-redaction.active"
+kind = "clean"
+
+[[bundles]]
+id = "0132-view-budget-refusal"
+surface = "view"
+file = "errors/0132-view-budget-refusal.json"
+kind = "refused"
+harness = "view"
+
+[[pins]]
+id = "0128-view-human-roundtrip"
+reason = "view surface: differential, WASM and shim embeddings do not render views; active-view tests and the reference suite run it"
+
+[[pins]]
+id = "0129-view-agent-canonical"
+reason = "view surface: differential, WASM and shim embeddings do not render views; active-view tests and the reference suite run it"
+
+[[pins]]
+id = "0130-view-machine-canonical"
+reason = "view surface: differential, WASM and shim embeddings do not render views; active-view tests and the reference suite run it"
+
+[[pins]]
+id = "0131-view-secret-redaction"
+reason = "view surface: differential, WASM and shim embeddings do not render views; active-view tests and the reference suite run it"

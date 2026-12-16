@@ -10,6 +10,20 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P56: the multi-modal view surface lands. `active-view
+  human|agent|machine` renders one source as a formatter projection, a
+  canonical JSON wrapper with metadata and `content_hash`, or a canonical
+  Active Infinity image; all three are projections of one evaluation and
+  never change the value. The agent/machine pipeline redacts once, the
+  machine image strips payloads and collapses tainted blobs, `--check`
+  compares exact bytes, and `--out` publishes atomically with identity,
+  link and hardlink protection. `max_view_bytes` is a fixed per-profile
+  ceiling (strict 16 MiB, interactive 64 MiB, trusted 256 MiB) refusing
+  X008 before a byte. The SOLID leg adds the additive
+  `active_core::parse_file_recovering` (the recovering twin of
+  `parse_file`, sharing one read/options/include path), vectors 0128-0132,
+  the view spec sections, and the `active-view` tooling entry.
+
 - L-P15: comprehensions now carry the bounded-iteration discipline.
   The materialised tree stays charged against the parse node cap, and a
   new static check refuses direct or indirect comprehension recursion

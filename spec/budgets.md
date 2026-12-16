@@ -333,6 +333,32 @@ ceiling measure/X008.
 
 The L-P56 view ceiling is §2f immediately after this section.
 
+## 2f. View marshalled-output ceiling (L-P56)
+
+`max_view_bytes` bounds the **fully rendered** view bytes before any
+`--payload` or `--hash` projection, including the final LF that the human
+and agent views emit. It is a surface safety invariant, not a `Budget`
+field and not a `--max-*` flag. Its values are fixed per budget profile:
+`strict` 16 MiB (16,777,216 bytes), `interactive` 64 MiB (67,108,864
+bytes), `trusted` 256 MiB (268,435,456 bytes). An omitted
+`--budget-profile` uses the strict value; `--max-*` values never change
+it. The machine view's effective ceiling is
+`min(max_view_bytes, 32 MiB)` because the Active-RPC document pair caps a
+canonical image at 32 MiB.
+
+Every view - human, agent and machine - measures its rendered bytes
+against the ceiling before emitting a byte. `--check` measures the
+rendered canonical form. A render at or below the ceiling is emitted; one
+byte over refuses `X008` with no partial view and exit 1. The refusal
+names the invoked surface:
+
+`X008: marshalled <surface> output exceeds the <surface> byte ceiling (limit <N> bytes)`
+
+with `<surface>` exactly `human`, `agent` or `machine` and `<N>` the
+ceiling in decimal (the machine form uses the `min` above). No view flag
+raises `max_view_bytes`, and the ceiling is never a budget-profile
+evaluation limit.
+
 ## 3. Why wall-clock is special
 
 Counts are deterministic: same input always trips (or clears) the

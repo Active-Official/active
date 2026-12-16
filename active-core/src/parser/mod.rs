@@ -495,20 +495,34 @@ fn read_document_file(
     Ok(src)
 }
 
-pub fn parse_file(
+pub fn parse_file_recovering(
     path: &std::path::Path,
     options: ParseOptions,
-) -> Result<Module, Vec<Diagnostic>> {
+) -> Result<(Module, Vec<Diagnostic>), Vec<Diagnostic>> {
     let src = read_document_file(path, options.max_input_bytes)?;
     let mut options = options;
     options.enable_includes = true;
     options.root_dir = root_dir_of(path, options.include_loader.is_some());
-    let (module, errors) =
+    let (module, diagnostics) =
         parse_recovering_impl(&src, &path.to_string_lossy(), options, Some(path), None);
-    if errors.is_empty() {
+    Ok((module, diagnostics))
+}
+
+/// Parse a file strictly, discarding the partial module on any diagnostic.
+///
+/// The recovering twin above keeps that module for callers that must redact
+/// diagnostics from the partial tree; this function is the one historical
+/// entry point and delegates to it so the read/options/root/include path is
+/// shared, never duplicated.
+pub fn parse_file(
+    path: &std::path::Path,
+    options: ParseOptions,
+) -> Result<Module, Vec<Diagnostic>> {
+    let (module, diagnostics) = parse_file_recovering(path, options)?;
+    if diagnostics.is_empty() {
         Ok(module)
     } else {
-        Err(errors)
+        Err(diagnostics)
     }
 }
 
@@ -9452,5 +9466,128 @@ mod solid003_tests {
                     || attachment.contains("Trailing")),
             "{rendered:?}"
         );
+    }
+
+    fn recover_case(name: &str, source: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("active-recover-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("{name}.active"));
+        std::fs::write(&path, source).expect("fixture");
+        path
+    }
+
+    type DiagnosticFact = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<(u32, u32, u32, u32)>,
+    );
+
+    fn diagnostic_facts(diagnostics: &[Diagnostic]) -> Vec<DiagnosticFact> {
+        diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{:?}", d.severity),
+                    d.code.clone(),
+                    d.message.clone(),
+                    d.file.clone(),
+                    d.span
+                        .as_ref()
+                        .map(|s| (s.line, s.column, s.end_line, s.end_column)),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parse_file_recovering_shares_parse_file_facts() {
+        let clean = recover_case("clean", "host = \"db\"\nport = 5432\n");
+        let (module, diagnostics) =
+            parse_file_recovering(&clean, ParseOptions::default()).expect("clean file reads");
+        assert!(diagnostics.is_empty());
+        let strict = parse_file(&clean, ParseOptions::default()).expect("strict clean");
+        assert!(module.root.is_some());
+        assert!(module.healing.is_empty());
+        let paths = module.value_paths();
+        assert!(paths.values().any(|path| path == "host"));
+        assert!(paths.values().any(|path| path == "port"));
+        assert_eq!(module.root, strict.root);
+
+        // An independent pinned-include fixture proves the shared path keeps
+        // pins, rather than comparing the delegating function to itself.
+        let child = recover_case("child", "x = 1\n");
+        let child_hash =
+            crate::provenance::sha256_hex(std::fs::read(&child).expect("child bytes").as_slice());
+        let parent = child.with_file_name("parent.active");
+        std::fs::write(
+            &parent,
+            format!("include \"child.active\" sha256:{child_hash}\nx = 1\n"),
+        )
+        .expect("parent fixture");
+        let (module, diagnostics) =
+            parse_file_recovering(&parent, ParseOptions::default()).expect("pinned include");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(!module.include_pins.is_empty(), "the pin survives recovery");
+        let strict = parse_file(&parent, ParseOptions::default()).expect("strict pinned");
+        assert_eq!(module.include_pins, strict.include_pins);
+        assert_eq!(module.root, strict.root);
+
+        let broken = recover_case("broken", "x = [1,\n");
+        let (partial, errors) = parse_file_recovering(&broken, ParseOptions::default())
+            .expect("a syntax error still returns the partial module");
+        assert!(!partial.arena.is_empty());
+        assert!(errors.iter().any(|d| d.severity == Severity::Error));
+        assert!(errors.iter().any(|d| d.code == "E001"), "{errors:?}");
+        let strict_errors = parse_file(&broken, ParseOptions::default()).expect_err("strict Err");
+        assert_eq!(diagnostic_facts(&errors), diagnostic_facts(&strict_errors));
+
+        let include = recover_case("include", "include \"missing.active\"\nx = 1\n");
+        let (partial, errors) = parse_file_recovering(&include, ParseOptions::default())
+            .expect("an include failure still returns the partial module");
+        assert!(!partial.arena.is_empty());
+        assert!(errors.iter().any(|d| d.severity == Severity::Error));
+        assert!(
+            errors
+                .iter()
+                .any(|d| matches!(d.code.as_str(), "E015" | "E016" | "E017")),
+            "{errors:?}"
+        );
+        let strict_errors =
+            parse_file(&include, ParseOptions::default()).expect_err("strict include Err");
+        assert_eq!(diagnostic_facts(&errors), diagnostic_facts(&strict_errors));
+    }
+
+    #[test]
+    fn parse_file_recovering_redacts_the_partial_module_path() {
+        let path = recover_case("xabc", "s = secret(\"abc\")\nx = [1,\n");
+        let (module, errors) =
+            parse_file_recovering(&path, ParseOptions::default()).expect("partial module");
+        assert!(errors.iter().any(|d| d.severity == Severity::Error));
+        let profile = crate::secret::SecretProfile::analyze(&module);
+        assert_eq!(
+            profile.redact_authored_text("xabc.active").as_deref(),
+            Some("x***SECRET***.active")
+        );
+    }
+
+    #[test]
+    fn parse_file_recovering_read_failures_have_no_module() {
+        let missing = std::env::temp_dir().join("active-recover-missing-file.active");
+        let error =
+            parse_file_recovering(&missing, ParseOptions::default()).expect_err("missing input");
+        assert!(error.iter().any(|d| d.code == "E017"));
+
+        let oversize = recover_case("oversize", "x = 1234567890\n");
+        let options = ParseOptions {
+            max_input_bytes: 1,
+            ..ParseOptions::default()
+        };
+        let error = parse_file_recovering(&oversize, options.clone()).expect_err("oversize input");
+        assert!(error.iter().any(|d| d.code == "E029"));
+        let strict = parse_file(&oversize, options).expect_err("strict oversize");
+        assert_eq!(diagnostic_facts(&error), diagnostic_facts(&strict));
     }
 }

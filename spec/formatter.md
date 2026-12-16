@@ -147,3 +147,33 @@ emitting a block would turn data into metadata on the next parse. Only an
 alias is possible there, and the alias name re-parses as data. This rule
 keeps the formatter's fixed point honest: formatting a schema-bearing
 document twice is a no-op and evaluation before and after is byte-identical.
+
+## 6. Views (L-P56)
+
+The **human view** is the formatter projection of the source and nothing
+else: a strict parse followed by `try_format(module, style)`. The default
+style is `Preserve`, which re-emits the source's predominant style; `brace`
+and `indent` request that style explicitly. Comments, trivia, authored
+order and inline tables are preserved as the formatter preserves them, and
+include statements stay unresolved - a human view never reads an included
+file and never merges one.
+
+The human view does not evaluate. It carries no evaluated value, no
+metadata and no redaction of its rendered source; an authored
+`secret(...)` locator is source text and remains as written. Diagnostic
+file and message text is redacted at the command boundary, never inside
+the view bytes.
+
+A source whose parse applied healing is refused. `try_format` returns
+`HealingRequired` and the command exits 1 with the healing diagnostics;
+the repair is never silently baked into human output. Human rendering is
+therefore fail-closed.
+
+The three views (human here, the agent wrapper in
+`spec/converters.md` §1/§4, and the machine image in
+`spec/tool-result-envelope.md`) are projections of one source and never
+change evaluation. Every rendered view counts against `max_view_bytes`
+(`spec/budgets.md` §2f), and a human `--check` compares the exact input
+bytes with the rendered bytes, final LF included, with no newline, BOM or
+trailing-whitespace normalisation: exit 0 only when they are already
+byte-identical.

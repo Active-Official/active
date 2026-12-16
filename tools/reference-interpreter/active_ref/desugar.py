@@ -43,8 +43,10 @@ def expand_comprehensions(module: Module) -> None:
     """Expand every comprehension in a fixed point, innermost first.
 
     Raises `ComprehensionRefusal` when a source is dynamic (E050) or its
-    `let` chain cycles (E051).
+    `let` chain cycles (E051). L-P15 (spec/grammar.md 2.6): the static
+    recursion check runs first and refuses E061.
     """
+    _check_no_comprehension_recursion(module)
     while True:
         parents = _comprehension_parents(module)
         if not parents:
@@ -107,6 +109,187 @@ def _has_comprehension(module: Module, root: int) -> bool:
         stack.extend(node.children)
         stack.extend(node.fields.values())
         stack.extend(part for kind, part in node.parts if kind == "expr")
+
+
+def _value_children(node: Node) -> list[int]:
+    out = list(node.children)
+    out.extend(node.fields.values())
+    out.extend(part for kind, part in node.parts if kind == "expr")
+    return out
+
+
+def _check_no_comprehension_recursion(module: Module) -> None:
+    """Refuse direct or indirect comprehension recursion with E061.
+
+    Static and before expansion (spec/grammar.md 2.6). The oracle covers
+    parser-produced comprehensions only: host-built Ref shapes, the
+    dead-check exemption, and owner-search parent edges the model does not
+    represent are out of scope and are never claimed here.
+    """
+    comps = [
+        index for index, node in enumerate(module.nodes) if node.kind == "comprehension"
+    ]
+    if not comps:
+        return
+
+    parents: dict[int, list[tuple[int, str]]] = {}
+
+    def add_parent(parent: int, child: int, label: str) -> None:
+        if 0 <= child < len(module.nodes):
+            parents.setdefault(child, []).append((parent, label))
+
+    for index, node in enumerate(module.nodes):
+        if node.kind == "comprehension" and len(node.children) >= 2:
+            add_parent(index, node.children[0], "element")
+            add_parent(index, node.children[1], "source")
+        else:
+            for child in _value_children(node):
+                add_parent(index, child, "other")
+    for entries in parents.values():
+        entries.sort()
+
+    reverse_bindings: dict[int, list[str]] = {}
+    for name, value in module.bindings.items():
+        reverse_bindings.setdefault(value, []).append(name)
+    for names in reverse_bindings.values():
+        names.sort()
+
+    field_owners: dict[int, list[tuple[str, str]]] = {}
+    if 0 <= module.root < len(module.nodes):
+        stack = [(module.root, "")]
+        seen: set[int] = set()
+        while stack:
+            node_id, path = stack.pop()
+            if node_id in seen or not 0 <= node_id < len(module.nodes):
+                continue
+            seen.add(node_id)
+            node = module.nodes[node_id]
+            if node.kind == "table":
+                for key, child in node.fields.items():
+                    child_path = f"{path}.{key}" if path else key
+                    field_owners.setdefault(child, []).append((key, child_path))
+                    stack.append((child, child_path))
+    for owners in field_owners.values():
+        owners.sort()
+
+    ident_target = getattr(module, "ident_target", {})
+    binder_marked = getattr(module, "binder_occurrences", set())
+    visiting: set[str] = set()
+
+    def closure(name: str) -> set[int]:
+        root = module.bindings.get(name)
+        if root is None:
+            return set()
+        if name in visiting:
+            return set()
+        visiting.add(name)
+        out: set[int] = set()
+        stack: list[tuple[int, frozenset[str]]] = [(root, frozenset())]
+        seen: set[tuple[int, frozenset[str]]] = set()
+        while stack:
+            node_id, binders = stack.pop()
+            if not 0 <= node_id < len(module.nodes):
+                continue
+            if (node_id, binders) in seen:
+                continue
+            seen.add((node_id, binders))
+            node = module.nodes[node_id]
+            if node.kind == "ident":
+                name_text = node.name or ""
+                head = name_text.split(".")[0]
+                if node_id not in binder_marked and head not in binders:
+                    target = ident_target.get(node_id)
+                    if target is None:
+                        target = module.bindings.get(name_text)
+                    if target is not None:
+                        out.add(target)
+                        for target_name in reverse_bindings.get(target, ()):
+                            out.update(closure(target_name))
+                continue
+            if node.kind == "comprehension" and len(node.children) >= 2:
+                stack.append((node.children[0], binders | {node.name or ""}))
+                stack.append((node.children[1], binders))
+                continue
+            for child in _value_children(node):
+                stack.append((child, binders))
+        visiting.discard(name)
+        return out
+
+    def scan(root: int, seed: frozenset[str]) -> set[int]:
+        out: set[int] = set()
+        stack: list[tuple[int, frozenset[str]]] = [(root, seed)]
+        seen: set[tuple[int, frozenset[str]]] = set()
+        while stack:
+            node_id, binders = stack.pop()
+            if not 0 <= node_id < len(module.nodes):
+                continue
+            if (node_id, binders) in seen:
+                continue
+            seen.add((node_id, binders))
+            node = module.nodes[node_id]
+            if node.kind == "ident":
+                name_text = node.name or ""
+                head = name_text.split(".")[0]
+                if node_id not in binder_marked and head not in binders:
+                    target = ident_target.get(node_id)
+                    if target is None:
+                        target = module.bindings.get(name_text)
+                    if target is not None:
+                        out.add(target)
+                        for target_name in reverse_bindings.get(target, ()):
+                            out.update(closure(target_name))
+                continue
+            if node.kind == "comprehension" and len(node.children) >= 2:
+                stack.append((node.children[0], binders | {node.name or ""}))
+                stack.append((node.children[1], binders))
+                continue
+            for child in _value_children(node):
+                stack.append((child, binders))
+        return out
+
+    for comp in comps:
+        node = module.nodes[comp]
+        if len(node.children) < 2:
+            continue
+        element, source = node.children[0], node.children[1]
+        binder = node.name or ""
+        best: tuple[int, int, str] | None = None
+        queue: list[tuple[int, frozenset[str], int]] = [(comp, frozenset(), 0)]
+        seen: set[tuple[int, frozenset[str]]] = set()
+        index = 0
+        while index < len(queue):
+            current, binders, distance = queue[index]
+            index += 1
+            if best is not None and distance > best[0]:
+                break
+            if (current, binders) in seen:
+                continue
+            seen.add((current, binders))
+            names = list(reverse_bindings.get(current, ()))
+            names.extend(key for key, _ in field_owners.get(current, ()))
+            names = sorted(set(names))
+            if names:
+                targets = scan(element, binders | {binder})
+                targets.update(scan(source, binders))
+                if current in targets:
+                    for name in names:
+                        candidate = (distance, current, name)
+                        if best is None or candidate < best:
+                            best = candidate
+            for parent, label in parents.get(current, ()):
+                next_binders = binders
+                if label == "element":
+                    parent_node = module.nodes[parent]
+                    if parent_node.kind == "comprehension":
+                        next_binders = binders | {parent_node.name or ""}
+                queue.append((parent, next_binders, distance + 1))
+        if best is not None:
+            raise ComprehensionRefusal(
+                "E061",
+                "comprehension recursion through binding "
+                f"'{best[2]}' is forbidden (E061)",
+                node.span,
+            )
 
 
 def _closed(module: Module, root: int) -> bool:

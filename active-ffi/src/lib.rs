@@ -1068,7 +1068,7 @@ fn error_code_for(code: &str) -> i32 {
         // expansion pass charges its emitted nodes against that same arena
         // cap, so it must not be filed as a schema failure (the handle-eval
         // path already reports E029/E050/E051 as PARSE through its catch-all).
-        "E029" | "E046" | "E050" | "E051" => ACTIVE_ERR_PARSE,
+        "E029" | "E046" | "E050" | "E051" | "E061" => ACTIVE_ERR_PARSE,
         // L-P05: a pure refusal keeps its own class through check and
         // validate too (eval maps the error variant directly).
         "E047" => ACTIVE_ERR_PURE_REFUSED,
@@ -1823,6 +1823,9 @@ mod tests {
         assert_eq!(error_code_for("E046"), ACTIVE_ERR_PARSE);
         assert_eq!(error_code_for("E050"), ACTIVE_ERR_PARSE);
         assert_eq!(error_code_for("E051"), ACTIVE_ERR_PARSE);
+        // L-P15: the static comprehension-recursion refusal is the same
+        // fail-closed source layer, never the schema default.
+        assert_eq!(error_code_for("E061"), ACTIVE_ERR_PARSE);
     }
 
     #[test]

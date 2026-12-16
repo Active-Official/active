@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use active_core::{
-    parse, parse_with, Budget, Demand, Diagnostic, Engine, Module, Node, Origin, ParseOptions,
-    Severity, Style, Value,
+    parse, parse_with, Budget, BudgetKind, Demand, Diagnostic, Engine, EvalError, Module, Node,
+    Origin, ParseOptions, Severity, Style, Value,
 };
 
 fn value_json(src: &str) -> serde_json::Value {
@@ -1587,5 +1587,560 @@ fn a_table_merge_costs_more_than_reading_one_table() {
     assert_eq!(
         json["out"],
         serde_json::json!({ "x": "x".repeat(41), "y": 2 })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// L-P15: bounded iteration (spec/grammar.md §2.6, spec/budgets.md §1c)
+// ---------------------------------------------------------------------------
+
+fn nested_hundred_source() -> String {
+    let nums = (0..100)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("let nums = [{nums}]\nout = [ [x + y for y in nums] for x in nums ]\n")
+}
+
+fn redacted_json(src: &str) -> serde_json::Value {
+    let module = parse(src, "comp").unwrap_or_else(|d| panic!("parse failed: {d:?}"));
+    let (value, diags) = Engine::hermetic()
+        .evaluate(&module)
+        .unwrap_or_else(|e| panic!("evaluation failed: {e}"));
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    active_core::convert::value_to_json(&value)
+}
+
+#[test]
+fn comprehension_output_capped_by_budget() {
+    let source = nested_hundred_source();
+    let module = parse(&source, "0175").expect("parse");
+
+    // The shipped 100 ms wall budget is a host-dependent backstop; lift it so
+    // only the node cap can decide this fixture (ONE CODE ruling).
+    let mut engine = Engine::hermetic();
+    engine.budget.max_nodes = 1_000;
+    engine.budget.max_wall_ms = 60_000;
+    let error = engine
+        .evaluate(&module)
+        .expect_err("the 100x100 expansion exceeds 1000 nodes");
+    assert_eq!(error.code(), "X001");
+    match &error {
+        EvalError::BudgetExceeded { kind, limit, .. } => {
+            assert_eq!(*kind, BudgetKind::Nodes);
+            assert_eq!(*limit, 1_000);
+        }
+        other => panic!("expected the node budget, got {other}"),
+    }
+    let text = error.to_string();
+    assert!(
+        text.contains("1000"),
+        "the diagnostic names the limit: {text}"
+    );
+
+    // Materialised size: the authored arena is small; the expansion is what
+    // the budget sees. Measured: 111 authored nodes, 30,511 expanded nodes.
+    let expanded = active_core::desugar::expand_if_needed(&module, &Budget::default(), None)
+        .expect("the default parse cap admits the expansion");
+    assert_eq!(expanded.arena.len(), 30_511);
+
+    // The same fixture under a generous budget yields the 100x100 value, so
+    // the refusal above is the cap and not a malformed shape.
+    let mut generous = Engine::hermetic();
+    generous.budget.max_wall_ms = 60_000;
+    let (value, diags) = generous.evaluate(&module).expect("generous evaluation");
+    assert!(diags.is_empty(), "{diags:?}");
+    let json = active_core::convert::value_to_json(&value);
+    let out = json["out"].as_array().expect("out is an array");
+    assert_eq!(out.len(), 100);
+    assert!(out
+        .iter()
+        .all(|row| row.as_array().is_some_and(|r| r.len() == 100)));
+}
+
+#[test]
+fn comprehension_small_output_passes() {
+    let nums = (0..10)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("let nums = [{nums}]\nout = [ [x + y for y in nums] for x in nums ]\n");
+    let module = parse(&source, "0175-small").expect("parse");
+    let mut engine = Engine::hermetic();
+    engine.budget.max_nodes = 1_000;
+    engine.budget.max_wall_ms = 60_000;
+    let (value, diags) = engine.evaluate(&module).expect("small output passes");
+    assert!(diags.is_empty(), "{diags:?}");
+    let expected: Vec<Vec<i64>> = (0..10)
+        .map(|x| (0..10).map(|y| i64::from(x + y)).collect())
+        .collect();
+    assert_eq!(
+        active_core::convert::value_to_json(&value),
+        serde_json::json!({ "out": expected })
+    );
+}
+
+#[test]
+fn comprehension_direct_recursion_refuses_statically() {
+    let source = "let xs = [xs for x in [1]]\n";
+    let module = parse(source, "direct").expect("parse");
+    let authored = module.arena.len();
+
+    // The static check refuses before expansion and names the owner.
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("direct recursion refuses");
+    assert_eq!(error.code(), "E061");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'xs' is forbidden (E061)"
+    );
+    assert_eq!(
+        module.arena.len(),
+        authored,
+        "the authored arena is untouched"
+    );
+
+    // `expand_if_needed` refuses identically, so no expanded module exists.
+    let error = active_core::desugar::expand_if_needed(&module, &Budget::default(), None)
+        .expect_err("expansion refuses");
+    assert_eq!(error.code(), "E061");
+    assert_eq!(module.arena.len(), authored);
+
+    // No value and no charge report: the evaluation seam refuses before the
+    // walk, so it returns no expanded module either.
+    let error = Engine::hermetic()
+        .evaluate(&module)
+        .expect_err("evaluation refuses");
+    assert_eq!(error.code(), "E061");
+    assert!(
+        Engine::hermetic()
+            .evaluate_seeded_expanded(&module, &Demand::All)
+            .is_err(),
+        "a refused comprehension produces no expanded module and no charge report"
+    );
+}
+
+#[test]
+fn comprehension_indirect_recursion_refuses_statically() {
+    let source = "let ys = xs\nlet xs = [ys for x in [1]]\n";
+    let module = parse(source, "indirect").expect("parse");
+    let authored = module.arena.len();
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("indirect recursion refuses");
+    assert_eq!(error.code(), "E061");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'xs' is forbidden (E061)"
+    );
+    assert_eq!(module.arena.len(), authored);
+    let error = Engine::hermetic()
+        .evaluate(&module)
+        .expect_err("evaluation refuses");
+    assert_eq!(error.code(), "E061");
+    assert!(Engine::hermetic()
+        .evaluate_seeded_expanded(&module, &Demand::All)
+        .is_err());
+}
+
+#[test]
+fn comprehension_nested_without_recursion_passes() {
+    // Spec example (4): the inner element reads the outer binder.
+    let value = redacted_json("out = [[x + y for y in [10]] for x in [1, 2]]\n");
+    assert_eq!(value["out"], serde_json::json!([[11], [12]]));
+
+    // Nested-binder seeding: the outer binder is in scope in the inner
+    // element, and the inner source is read in the enclosing scope.
+    let value = redacted_json("let x = [[x + y for y in [10]] for x in [1]]\nout = x\n");
+    assert_eq!(value["out"], serde_json::json!([[11]]));
+}
+
+#[test]
+fn comprehension_budget_charge_is_materialised_not_source() {
+    use active_core::eval::cost::gas_model;
+    use active_core::secret::SecretProfile;
+
+    let source = nested_hundred_source();
+    let module = parse(&source, "0175-gas").expect("parse");
+    let budget = Budget::default();
+    let expanded = active_core::desugar::expand_if_needed(&module, &budget, None)
+        .expect("the default parse cap admits the expansion");
+    let gas = gas_model(
+        &expanded,
+        &budget,
+        &Demand::All,
+        &SecretProfile::default(),
+        None,
+    );
+    // Computed from the fixture: 30,511 expanded arena nodes; parse 448
+    // (source bytes), resolve 30,511, materialise 141,012, total 171,971.
+    assert_eq!(expanded.arena.len(), 30_511);
+    assert_eq!(gas.parse_units, 448);
+    assert_eq!(gas.resolve_units, 30_511);
+    assert_eq!(gas.materialise_units, 141_012);
+    assert_eq!(gas.total, 171_971);
+
+    // Leg (b), the NC-F1a control: the same fixture at max_nodes=1000 with
+    // the wall clock lifted refuses exactly X001.
+    let mut engine = Engine::hermetic();
+    engine.budget.max_nodes = 1_000;
+    engine.budget.max_wall_ms = 60_000;
+    let error = engine.evaluate(&module).expect_err("over the node cap");
+    assert_eq!(error.code(), "X001");
+    assert!(matches!(
+        error,
+        EvalError::BudgetExceeded {
+            kind: BudgetKind::Nodes,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn comprehension_recursion_diagnostic_names_the_binding() {
+    // Clean-name branch: the module carries no material and no Node::Secret,
+    // the profile is not truncated, and `xs` is not material.
+    let source = "let xs = [xs for x in [1]]\n";
+    let module = parse(source, "name").expect("parse");
+    let profile = active_core::secret::SecretProfile::analyze(&module);
+    assert!(!profile.truncated());
+    assert!(profile.redact_authored_text("xs").is_none());
+    assert!(
+        !module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Secret { .. })),
+        "the clean-name main case carries no Node::Secret"
+    );
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("direct recursion refuses");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'xs' is forbidden (E061)"
+    );
+
+    // The Node::Secret sibling sub-case is the only T-F7 shape carrying a
+    // secret node; the whole name is replaced fail-closed.
+    let source = "let xs = [xs for x in [1]]\nsibling = secret(\"abc\")\n";
+    let module = parse(source, "name-secret").expect("parse");
+    assert!(
+        module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Secret { .. })),
+        "the sub-case carries one Node::Secret"
+    );
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("direct recursion refuses");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding '***SECRET***' is forbidden (E061)"
+    );
+
+    // Literal-redaction isolation at profile level (Bud's authorized
+    // construction, 2026-12-15): a secret("abc") sibling makes analyze
+    // collect "abc" as structural literal material, so the containment
+    // clause alone redacts an exact copy and a copy embedded in a name,
+    // separately from the Node::Secret clause. No construction can yield
+    // analyze literal material WITHOUT a Node::Secret node: analyze seeds
+    // literals only from Node::Secret locator subtrees (secret.rs:2534-2537,
+    // :2611-2621), and schema-default, selected/unselected-profile,
+    // Secret-typed-default, blob and benign-literal probes all yield zero
+    // literals with zero Node::Secret. The STOP-ITEM was accepted as a
+    // prompt defect; secret.rs and SecretProfile::analyze are unchanged.
+    let source = "let xs = [xs for x in [1]]\nsibling = secret(\"abc\")\n";
+    let module = parse(source, "name-literal").expect("parse");
+    let profile = active_core::secret::SecretProfile::analyze(&module);
+    assert!(
+        profile.redact_authored_text("abc").is_some(),
+        "the exact literal is material"
+    );
+    assert!(
+        profile.redact_authored_text("xabc").is_some(),
+        "a name embedding the literal is material"
+    );
+}
+
+#[test]
+fn comprehension_e061_precedes_e051_and_s001() {
+    // E051 shape: the source let chain cycles, while the element directly
+    // recurses. The static E061 check runs first.
+    let source = "let loop = loop\nlet xs = [xs for x in loop]\n";
+    let module = parse(source, "precedence-e051").expect("parse");
+    let error = Engine::hermetic().evaluate(&module).expect_err("E061 wins");
+    assert_eq!(error.code(), "E061");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'xs' is forbidden (E061)"
+    );
+
+    // S001 shape: an unrelated dependency cycle plus direct recursion.
+    let source = "let a = b\nlet b = a\nlet xs = [xs for x in [1]]\nout = xs\n";
+    let module = parse(source, "precedence-s001").expect("parse");
+    let error = Engine::hermetic().evaluate(&module).expect_err("E061 wins");
+    assert_eq!(error.code(), "E061");
+    assert!(!error
+        .to_string()
+        .contains("cycle detected in dependency graph"));
+}
+
+#[test]
+fn comprehension_dead_check_predicate_not_refused() {
+    // A rejected nested check leaves its predicate nodes in the arena but
+    // out of the walk. The desugar dead set skips them, so the non-static
+    // source is not resolved as E050 and no E061 is invented.
+    let dead = "server { schema { check { bad = [ x for x in missing ] } } }\n";
+    let (module, errors) = active_core::parse_recovering(dead, "dead", ParseOptions::default());
+    assert!(errors.iter().any(|d| d.code == "E020"), "{errors:?}");
+    active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect("the dead predicate is skipped");
+    let (_, diagnostics) = Engine::hermetic()
+        .evaluate(&module)
+        .expect("resilient evaluation");
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.code == "E050" || d.code == "E051" || d.code == "E061"),
+        "{diagnostics:?}"
+    );
+
+    // A live check predicate is checked and expands normally: no owner means
+    // no E061, and the predicate evaluates.
+    let live = "schema { check { ok = [1 for q in [1]] == [1] } }\n";
+    let module = parse(live, "live").expect("parse");
+    active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect("a live check predicate has no enclosing owner");
+    let (value, diagnostics) = Engine::hermetic()
+        .evaluate(&module)
+        .expect("the live predicate evaluates");
+    // The live predicate reaches the check phase (its array comparison is
+    // T009), and the comprehension is not refused E061/E050/E051.
+    assert!(
+        diagnostics.iter().any(|d| d.code == "T009"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.code == "E050" || d.code == "E051" || d.code == "E061"),
+        "{diagnostics:?}"
+    );
+    assert_eq!(
+        active_core::convert::value_to_json(&value),
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn comprehension_source_reading_outer_binder_is_e050() {
+    for source in [
+        "let x = [[y for y in x] for x in [1]]\n",
+        "let x = [[y for y in x.a] for x in [1]]\n",
+    ] {
+        let module = parse(source, "outer-binder").expect("parse");
+        active_core::desugar::check_no_comprehension_recursion(&module)
+            .expect("the E061 check does not claim an outer-binder source read");
+        let error = Engine::hermetic()
+            .evaluate(&module)
+            .expect_err("the source rule refuses");
+        assert_eq!(error.code(), "E050", "{source:?}");
+        assert_ne!(error.code(), "E061");
+    }
+}
+
+#[test]
+fn comprehension_owner_all_enclosing_bindings() {
+    // An outer let past an inner field is still an owner.
+    let source = "let x = { inner = [x for q in [1]] }\n";
+    let module = parse(source, "outer-past-field").expect("parse");
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("the outer let is an owner");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'x' is forbidden (E061)"
+    );
+
+    // A field's own spelling is not a resolution: the bare name is W001 and
+    // never E061. The inner field alone is a legal shape.
+    let source = "t = { inner = [inner for q in [1]] }\n";
+    let module = parse(source, "field-spelling").expect("parse");
+    active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect("field spelling alone is not an owner");
+    let value = value_json_resilient(source);
+    assert_eq!(value["t"]["inner"], serde_json::json!([null]));
+
+    // A dotted reference resolves to the field's value node; that is an
+    // owner and E061 names the field.
+    let source = "t = { inner = [t.inner for q in [1]] }\n";
+    let module = parse(source, "dotted-field").expect("parse");
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("the dotted field reference is an owner");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'inner' is forbidden (E061)"
+    );
+
+    // Nested source reads the outer result: E061 names the outer let.
+    let source = "let xs = [[y for y in xs] for x in [1]]\n";
+    let module = parse(source, "nested-source").expect("parse");
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("the nested source reads the outer result");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'xs' is forbidden (E061)"
+    );
+
+    // Indirect through a let whose inner binder shadows the owner name is
+    // legal; its inner source reading the owner refuses.
+    let legal = "let xs = [ys for x in [1]]\nlet ys = [xs for xs in [1]]\nout = xs\n";
+    let module = parse(legal, "indirect-shadow").expect("parse");
+    active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect("the inner binder shadows the owner name");
+    let value = redacted_json(legal);
+    assert_eq!(value["out"], serde_json::json!([[1]]));
+
+    let refusing = "let xs = [ys for x in [1]]\nlet ys = [xs for xs in xs]\n";
+    let module = parse(refusing, "indirect-source").expect("parse");
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("the inner source reads the owner");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'xs' is forbidden (E061)"
+    );
+
+    // No-owner contexts: profile, patch, live check, annotation, schema
+    // slot, named schema and repeated body. A let cycle reached from the
+    // comprehension is E051/S001 territory, never E061.
+    for source in [
+        "let a = b\nlet b = a\nprofile \"p\" { v = [a for q in [1]] }\n",
+        "let a = 1\n@patch(\"x\", [a for q in [1]])\nx = 0\n",
+        "schema { check { ok = [1 for q in [1]] == [1] } }\n",
+        "# @constraint: value >= 1\nlet a = 1\nt = { v = [a for q in [1]] }\n",
+        "# @constraint: [value for q in [1]] == [1]\nt = 1\n",
+        "schema { t = Table { v = Int(default = [1 for q in [1]]) } }\n",
+        "schema { named = Table { v = Int(default = [1 for q in [1]]) } }\n",
+        "t { a = [1 for q in [1]] }\nt { a = 2 }\n",
+    ] {
+        let module = parse(source, "no-owner").expect("parse");
+        active_core::desugar::check_no_comprehension_recursion(&module)
+            .unwrap_or_else(|error| panic!("no owner must not refuse: {source:?}: {error}"));
+    }
+
+    // The comprehension inside the let's definition refuses with the let as
+    // its owner.
+    let source = "let a = [a for q in [1]]\n";
+    let module = parse(source, "let-owner").expect("parse");
+    let error = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("the let is the owner");
+    assert_eq!(
+        error.to_string(),
+        "comprehension recursion through binding 'a' is forbidden (E061)"
+    );
+}
+
+fn hand_module(nodes: Vec<Node>, bindings: &[(&str, u32)], root: Option<u32>) -> Module {
+    let mut module = parse("out = 1\n", "hand").expect("parse");
+    module.arena.clear();
+    module.graph.clear();
+    module.node_to_graph.clear();
+    for node in nodes {
+        module.add_node(node);
+    }
+    module.bindings = bindings
+        .iter()
+        .map(|(name, id)| ((*name).to_string(), active_core::NodeId(*id)))
+        .collect();
+    module.root = root.map(active_core::NodeId);
+    module.node_spans.clear();
+    module.node_files.clear();
+    module
+}
+
+#[test]
+fn comprehension_shared_node_tie_break() {
+    // One array is the value of two fields and two lets. Every name is an
+    // owner at distance 1; the tie-break is name byte order, so 'a' wins
+    // (fields and bindings are both considered on the shared node).
+    let table = Node::Table {
+        fields: Default::default(),
+    };
+    let comp = Node::Comprehension {
+        element: active_core::NodeId(0),
+        binder: "q".to_string(),
+        source: active_core::NodeId(0),
+    };
+    let array = Node::Array {
+        elements: vec![active_core::NodeId(1)],
+    };
+    let literal = Node::Literal(Value::Int(1));
+    let reference = Node::Ref(active_core::NodeId(2));
+    let mut module = hand_module(
+        vec![table, comp, array, literal, reference],
+        &[("x", 2), ("y", 2)],
+        Some(0),
+    );
+    // Root table fields a and b both point at node 2.
+    if let Some(Node::Table { fields }) = module.get_mut(active_core::NodeId(0)) {
+        fields.insert("a".to_string(), active_core::NodeId(2));
+        fields.insert("b".to_string(), active_core::NodeId(2));
+    }
+    // Comprehension element -> Ref(2); source -> Array(literal).
+    if let Some(Node::Comprehension {
+        element, source, ..
+    }) = module.get_mut(active_core::NodeId(1))
+    {
+        *element = active_core::NodeId(4);
+        *source = active_core::NodeId(5);
+    }
+    // Node 5 is a static source array; append it after the five nodes.
+    module.add_node(Node::Array {
+        elements: vec![active_core::NodeId(3)],
+    });
+    let first = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("shared-node recursion refuses")
+        .to_string();
+    assert_eq!(
+        first,
+        "comprehension recursion through binding 'a' is forbidden (E061)"
+    );
+    let second = active_core::desugar::check_no_comprehension_recursion(&module)
+        .expect_err("shared-node recursion refuses")
+        .to_string();
+    assert_eq!(
+        first, second,
+        "the named owner is byte-identical across runs"
+    );
+}
+
+#[test]
+fn comprehension_expansion_over_parse_cap_refuses_e029() {
+    use std::time::Instant;
+
+    // n = floor(sqrt(10,000)) + 1 = 101, so 101x101 element copies exceed
+    // the explicit 10,000-node parse cap. The authored arena stays far
+    // below it. No committed fixture: the test generates the document.
+    let nums = (0..101)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("let nums = [{nums}]\nout = [ [x + y for y in nums] for x in nums ]\n");
+    let options = ParseOptions {
+        max_nodes: 10_000,
+        ..ParseOptions::default()
+    };
+    let module = parse_with(&source, "nc-f1b", options).expect("the authored arena fits");
+    assert!(
+        module.arena.len() < 10_000,
+        "authored arena {}",
+        module.arena.len()
+    );
+    let started = Instant::now();
+    let error = active_core::desugar::expand_if_needed(&module, &Budget::default(), None)
+        .expect_err("the expansion crosses the parse cap");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code(), "E029");
+    assert_ne!(error.code(), "X001");
+    assert!(
+        elapsed.as_secs() < 60,
+        "the bounded break run finished in {elapsed:?}"
     );
 }

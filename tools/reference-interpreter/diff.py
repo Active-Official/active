@@ -226,12 +226,26 @@ def scan_material(case_id: str, outcome) -> list[str]:
     return found
 
 
-def engine_for(case: dict) -> Engine:
+SIDECAR_BUDGET_CASE = "0175-comprehension-output-capped"
+
+
+def engine_for(case: dict, honour_sidecar_budget: bool = False) -> Engine:
     flags: dict = {}
     if case.get("profile"):
         flags["profile_override"] = case["profile"]
     if case.get("pure"):
         flags["pure"] = True
+    budget = case.get("budget")
+    # L-P15: exactly one id, sidecar mode only, exactly max_nodes. Corpus-dump
+    # mode applies no budget patch (the Rust dump ignores per-case budget).
+    if (
+        honour_sidecar_budget
+        and case.get("id") == SIDECAR_BUDGET_CASE
+        and isinstance(budget, dict)
+        and set(budget) == {"max_nodes"}
+        and isinstance(budget["max_nodes"], int)
+    ):
+        flags["budget"] = Budget(max_nodes=budget["max_nodes"])
     return Engine(**flags)
 
 
@@ -268,18 +282,32 @@ def run_corpus(
             else None
         )
         total += 1
-        if corpus_dump is None and (
-            case.get("path") is not None or case.get("budget") is not None
+        allowed_budget = (
+            case_id == SIDECAR_BUDGET_CASE
+            and case.get("path") is None
+            and isinstance(case.get("budget"), dict)
+            and set(case["budget"]) == {"max_nodes"}
+            and isinstance(case["budget"]["max_nodes"], int)
+        )
+        if (
+            corpus_dump is None
+            and not allowed_budget
+            and (case.get("path") is not None or case.get("budget") is not None)
         ):
             # The sidecar fallback cannot execute a manifest demand/budget
             # case (only the reference core test does); require the dump
             # rather than certify a whole-tree run as if it were the cone
-            # (round-19 review).
+            # (round-19 review). L-P15's 0175 max_nodes case is the sole
+            # exception, handled by engine_for above.
             failures.append(
                 f"{case_id}: requires --corpus-dump (manifest demand/budget)"
             )
             continue
-        outcome = evaluate_file(str(path), engine_for(case))
+        # The 0175 patch is sidecar-only; corpus-dump mode stays default-budget
+        # and matches the Rust dump's deliberate budget/path ignore.
+        outcome = evaluate_file(
+            str(path), engine_for(case, honour_sidecar_budget=corpus_dump is None)
+        )
         failures.extend(scan_leaks(case_id, outcome))
         failures.extend(scan_material(case_id, outcome))
         if corpus_dump is not None:

@@ -22,7 +22,7 @@
 //!   author wrote, never one of the `N` copies it became.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::diag::Span;
@@ -62,9 +62,695 @@ pub fn expand_if_needed<'a>(
     if !has_comprehension(module) {
         return Ok(Cow::Borrowed(module));
     }
+    run_recursion_check(
+        module,
+        None,
+        recursion_state_cap(module),
+        deadline,
+        budget.max_wall_ms,
+    )?;
     let mut work = module.clone();
     expand_all(&mut work, budget, deadline)?;
     Ok(Cow::Owned(work))
+}
+
+/// L-P15: refuse comprehension recursion before expansion and evaluation.
+///
+/// Runs once per [`expand_if_needed`] call on the authored module, before
+/// any copy is emitted. Every authored comprehension is checked in arena
+/// order; a dead check predicate is skipped (the same set [`expand_all`]
+/// neutralises). The owner search is a bounded breadth-first walk over a
+/// parent map built from the value edges plus the module-level edges
+/// [`secret::node_children`] deliberately omits. Each refusal is E061,
+/// except a work-bound trip, which is X001 with no gas charge.
+pub fn check_no_comprehension_recursion(module: &Module) -> Result<(), EvalError> {
+    check_no_comprehension_recursion_with_cap(module, recursion_state_cap(module))
+}
+
+/// The cap-parameterised entry the desugar unit sub-case drives. Production
+/// always passes [`recursion_state_cap`]; no public API accepts a cap.
+pub(crate) fn check_no_comprehension_recursion_with_cap(
+    module: &Module,
+    cap: u64,
+) -> Result<(), EvalError> {
+    run_recursion_check(module, None, cap, None, 0)
+}
+
+/// The checked-set instrumentation: every comprehension the owner search
+/// examined, in arena order. Production never consults it; a crate-private
+/// unit test asserts reachability, so a missed subtree cannot hide behind a
+/// clean verdict.
+#[cfg(test)]
+pub(crate) fn checked_comprehensions(module: &Module) -> Vec<NodeId> {
+    let mut checked = Vec::new();
+    let _ = run_recursion_check(
+        module,
+        Some(&mut checked),
+        recursion_state_cap(module),
+        None,
+        0,
+    );
+    checked
+}
+
+/// Work bound for the owner search: 64 states per arena node plus a fixed
+/// allowance. States are (node, binder-set) pairs for both the upward walk
+/// and every reference scan; the bound is deterministic, load-independent,
+/// and never a gas charge.
+fn recursion_state_cap(module: &Module) -> u64 {
+    RECURSION_STATES_PER_NODE * module.arena.len() as u64 + RECURSION_STATES_BASE
+}
+
+const RECURSION_STATES_PER_NODE: u64 = 64;
+const RECURSION_STATES_BASE: u64 = 1024;
+/// Sample the wall clock once per this many check states. The state cap is the
+/// load-independent bound; this is the host-dependent backstop the desugar pass
+/// shares with expansion.
+const CHECK_CLOCK_SAMPLE_EVERY: u64 = 1024;
+
+/// Which work bound tripped the static check. The state cap is X001; the clock
+/// is the desugar pass's X002 backstop.
+#[derive(Clone, Copy)]
+enum CheckTrip {
+    StateCap,
+    Clock,
+}
+
+/// The synthetic root is a terminal BFS node: not an arena node, never an
+/// owner, never expanded, and its edge never counts toward a distance.
+const SYNTHETIC_ROOT: u32 = u32::MAX;
+
+/// How a child sits under its parent. Only `Element` crosses a binder into
+/// the upward walk; `Source` deliberately does not, because a source is
+/// read in the enclosing scope.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum EdgeKind {
+    Element,
+    Source,
+    Arm,
+    Other,
+    Binding(String),
+    Annotation(u32),
+}
+
+fn add_parent(
+    parents: &mut [Vec<(NodeId, EdgeKind)>],
+    parent: NodeId,
+    child: NodeId,
+    kind: EdgeKind,
+) {
+    // Host-built modules can key module-level collections by an id outside
+    // the arena; such an edge is not a parent path and must never index.
+    if (parent.0 as usize) >= parents.len() {
+        return;
+    }
+    if let Some(list) = parents.get_mut(child.0 as usize) {
+        list.push((parent, kind));
+    }
+}
+
+/// Schema constraint slots and disjunction branches are value edges the
+/// ordinary child walk cannot see.
+fn schema_field_edges(field: &crate::ir::SchemaField) -> Vec<(NodeId, bool)> {
+    let mut out = Vec::new();
+    for child in [
+        field.min,
+        field.max,
+        field.min_len,
+        field.max_len,
+        field.pattern,
+        field.format,
+        field.description,
+        field.enum_descriptions,
+        field.requires,
+        field.default,
+        field.blob_media_type,
+        field.blob_max_size,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push((child, false));
+    }
+    for branch in &field.one_of {
+        out.push((*branch, true));
+    }
+    out
+}
+
+/// Build the multi-parent map once per check invocation. Edges are
+/// `child -> (parent, kind)`; every list is sorted and deduplicated so the
+/// walk order is deterministic regardless of map iteration order.
+fn build_parent_map(module: &Module) -> (Vec<Vec<(NodeId, EdgeKind)>>, HashSet<NodeId>) {
+    let len = module.arena.len();
+    let mut parents: Vec<Vec<(NodeId, EdgeKind)>> = vec![Vec::new(); len];
+    let mut root_edges: Vec<(NodeId, EdgeKind)> = Vec::new();
+    for index in 0..len {
+        let id = NodeId(index as u32);
+        let Some(node) = module.get(id) else {
+            continue;
+        };
+        match node {
+            Node::Comprehension {
+                element, source, ..
+            } => {
+                add_parent(&mut parents, id, *element, EdgeKind::Element);
+                add_parent(&mut parents, id, *source, EdgeKind::Source);
+            }
+            Node::SchemaTable { fields, .. } => {
+                for child in fields.values() {
+                    add_parent(&mut parents, id, *child, EdgeKind::Other);
+                }
+            }
+            Node::SchemaArray { element } => {
+                add_parent(&mut parents, id, *element, EdgeKind::Other);
+            }
+            Node::SchemaField { field } => {
+                for (child, arm) in schema_field_edges(field) {
+                    add_parent(
+                        &mut parents,
+                        id,
+                        child,
+                        if arm { EdgeKind::Arm } else { EdgeKind::Other },
+                    );
+                }
+            }
+            Node::PatchDirective {
+                op: crate::ir::PatchOp::Set { value, .. },
+            } => {
+                add_parent(&mut parents, id, *value, EdgeKind::Other);
+            }
+            _ => {
+                for child in secret::node_children(node) {
+                    add_parent(&mut parents, id, child, EdgeKind::Other);
+                }
+            }
+        }
+    }
+    // Module-level collections: the synthetic root reaches everything the
+    // root table cannot, and repeated/merge/body/annotation edges keep the
+    // owner paths through their owning table.
+    for (name, value) in &module.bindings {
+        root_edges.push((*value, EdgeKind::Binding(name.clone())));
+    }
+    if let Some(root) = module.root {
+        root_edges.push((root, EdgeKind::Other));
+    }
+    if let Some(schema) = module.schema {
+        root_edges.push((schema, EdgeKind::Other));
+    }
+    for value in module.schemas.values() {
+        root_edges.push((*value, EdgeKind::Other));
+    }
+    for rules in module.schema_checks.values() {
+        for rule in rules {
+            root_edges.push((rule.expr, EdgeKind::Other));
+        }
+    }
+    for body in module.profiles.values() {
+        root_edges.push((*body, EdgeKind::Other));
+        if let Some(Node::Table { fields }) = module.get(*body) {
+            for child in fields.values() {
+                add_parent(&mut parents, *body, *child, EdgeKind::Other);
+            }
+        }
+    }
+    for patch in &module.patches {
+        root_edges.push((*patch, EdgeKind::Other));
+    }
+    for (key, bodies) in &module.repeated_tables {
+        for body in bodies {
+            root_edges.push((*body, EdgeKind::Other));
+            add_parent(&mut parents, *key, *body, EdgeKind::Other);
+        }
+    }
+    for (key, fields) in &module.body_fields {
+        for value in fields.values() {
+            root_edges.push((*value, EdgeKind::Other));
+            add_parent(&mut parents, *key, *value, EdgeKind::Other);
+        }
+    }
+    for (key, merges) in &module.merge_pending {
+        for merge in merges {
+            for candidate in &merge.candidates {
+                root_edges.push((candidate.node, EdgeKind::Other));
+                add_parent(&mut parents, *key, candidate.node, EdgeKind::Other);
+            }
+        }
+    }
+    for (annotated, annotations) in &module.annotations {
+        for annotation in annotations {
+            if let crate::ir::AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                // A constraint predicate is a CONSUMER of the annotated value
+                // (spec/annotations.md), never part of its definition, so the
+                // annotated node is not a parent/owner of the expression. The
+                // labelled root edge keeps the expression reachable and the
+                // comprehension checked, with no owner path.
+                root_edges.push((*expr, EdgeKind::Annotation(annotated.0)));
+            }
+        }
+    }
+    for list in &mut parents {
+        list.sort_by(|left, right| {
+            left.0
+                 .0
+                .cmp(&right.0 .0)
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        list.dedup();
+    }
+    root_edges.sort_by(|left, right| {
+        left.0
+             .0
+            .cmp(&right.0 .0)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    root_edges.dedup();
+    let root_children: HashSet<NodeId> = root_edges
+        .into_iter()
+        .filter(|(child, _)| (child.0 as usize) < len)
+        .map(|(child, _)| child)
+        .collect();
+    (parents, root_children)
+}
+
+/// One scan step, extracted before any mutable borrow so the walk can call
+/// back into the closure memo without holding a node reference.
+enum ScanStep {
+    Target(NodeId),
+    Name(String),
+    Comprehension {
+        element: NodeId,
+        source: NodeId,
+        binder: String,
+    },
+    Children(Vec<NodeId>),
+    None,
+}
+
+struct RecursionCheck<'a> {
+    module: &'a Module,
+    parents: Vec<Vec<(NodeId, EdgeKind)>>,
+    root_children: HashSet<NodeId>,
+    /// Binding value node -> sorted binding names (tie-break input).
+    reverse_bindings: HashMap<NodeId, Vec<String>>,
+    /// Root/nested value-table field value -> sorted (key, path) pairs.
+    field_owners: HashMap<NodeId, Vec<(String, String)>>,
+    sets: Vec<BTreeSet<String>>,
+    set_ids: HashMap<BTreeSet<String>, usize>,
+    states: u64,
+    cap: u64,
+    deadline: Option<Instant>,
+    wall_limit: u64,
+    /// Binding name -> resolved target arena indices (NodeId.0). NodeId
+    /// itself has no `Ord`, so the set is keyed by its arena index.
+    memo: HashMap<String, BTreeSet<u32>>,
+    visiting: HashSet<String>,
+    cycle_seen: bool,
+}
+
+impl<'a> RecursionCheck<'a> {
+    fn new(module: &'a Module, cap: u64, deadline: Option<Instant>, wall_limit: u64) -> Self {
+        let (parents, root_children) = build_parent_map(module);
+        let mut reverse_bindings: HashMap<NodeId, Vec<String>> = HashMap::new();
+        for (name, value) in &module.bindings {
+            reverse_bindings
+                .entry(*value)
+                .or_default()
+                .push(name.clone());
+        }
+        for names in reverse_bindings.values_mut() {
+            names.sort();
+        }
+        let mut field_owners: HashMap<NodeId, Vec<(String, String)>> = HashMap::new();
+        if let Some(root) = module.root {
+            let mut stack = vec![(root, String::new())];
+            let mut seen = HashSet::new();
+            while let Some((id, path)) = stack.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(Node::Table { fields }) = module.get(id) {
+                    for (key, child) in fields {
+                        let child_path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        field_owners
+                            .entry(*child)
+                            .or_default()
+                            .push((key.clone(), child_path.clone()));
+                        stack.push((*child, child_path));
+                    }
+                }
+            }
+        }
+        for list in field_owners.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        Self {
+            module,
+            parents,
+            root_children,
+            reverse_bindings,
+            field_owners,
+            sets: Vec::new(),
+            set_ids: HashMap::new(),
+            states: 0,
+            cap,
+            deadline,
+            wall_limit,
+            memo: HashMap::new(),
+            visiting: HashSet::new(),
+            cycle_seen: false,
+        }
+    }
+
+    fn intern(&mut self, set: BTreeSet<String>) -> usize {
+        if let Some(id) = self.set_ids.get(&set) {
+            return *id;
+        }
+        let id = self.sets.len();
+        self.sets.push(set.clone());
+        self.set_ids.insert(set, id);
+        id
+    }
+
+    fn charge(&mut self) -> Result<(), CheckTrip> {
+        self.states += 1;
+        if self.states > self.cap {
+            return Err(CheckTrip::StateCap);
+        }
+        if self.states.is_multiple_of(CHECK_CLOCK_SAMPLE_EVERY) {
+            if let Some(deadline) = self.deadline {
+                if Instant::now() >= deadline {
+                    return Err(CheckTrip::Clock);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolved target nodes of every free reference reachable from `root`,
+    /// scanned with `seed` binders in scope. Ref targets are inserted but
+    /// never traversed; let definitions are followed through the memo.
+    fn scan_targets(
+        &mut self,
+        root: NodeId,
+        seed: &BTreeSet<String>,
+    ) -> Result<BTreeSet<u32>, CheckTrip> {
+        let seed_id = self.intern(seed.clone());
+        let mut out = BTreeSet::new();
+        let mut visited: HashSet<(u32, usize)> = HashSet::new();
+        let mut work = vec![(root, seed_id)];
+        while let Some((id, set_id)) = work.pop() {
+            if !visited.insert((id.0, set_id)) {
+                continue;
+            }
+            self.charge()?;
+            let step = match self.module.get(id) {
+                Some(Node::Ref(target)) => ScanStep::Target(*target),
+                Some(Node::Ident(name)) => ScanStep::Name(name.clone()),
+                Some(Node::Comprehension {
+                    element,
+                    source,
+                    binder,
+                }) => ScanStep::Comprehension {
+                    element: *element,
+                    source: *source,
+                    binder: binder.clone(),
+                },
+                Some(node) => ScanStep::Children(secret::node_children(node)),
+                None => ScanStep::None,
+            };
+            match step {
+                ScanStep::Target(target) => self.resolve_target(target, &mut out)?,
+                ScanStep::Name(name) => {
+                    let binders = self.sets[set_id].clone();
+                    let head = name.split('.').next().unwrap_or(name.as_str());
+                    if !binders.contains(head) && !binders.contains(name.as_str()) {
+                        self.resolve_name(&name, &mut out)?;
+                    }
+                }
+                ScanStep::Comprehension {
+                    element,
+                    source,
+                    binder,
+                } => {
+                    let mut element_binders = self.sets[set_id].clone();
+                    element_binders.insert(binder);
+                    let element_set = self.intern(element_binders);
+                    work.push((element, element_set));
+                    work.push((source, set_id));
+                }
+                ScanStep::Children(children) => {
+                    for child in children {
+                        work.push((child, set_id));
+                    }
+                }
+                ScanStep::None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve_target(&mut self, target: NodeId, out: &mut BTreeSet<u32>) -> Result<(), CheckTrip> {
+        out.insert(target.0);
+        let names = self
+            .reverse_bindings
+            .get(&target)
+            .cloned()
+            .unwrap_or_default();
+        for name in names {
+            out.extend(self.let_closure(&name)?);
+        }
+        Ok(())
+    }
+
+    fn resolve_name(&mut self, name: &str, out: &mut BTreeSet<u32>) -> Result<(), CheckTrip> {
+        let Some(target) = self.module.bindings.get(name).copied() else {
+            return Ok(());
+        };
+        out.insert(target.0);
+        out.extend(self.let_closure(name)?);
+        Ok(())
+    }
+
+    /// Transitive targets of a let binding's definition, scanned from an
+    /// empty binder stack. Only a completed closure is memoised; a visit
+    /// that meets an in-progress binding is never stored as final.
+    fn let_closure(&mut self, name: &str) -> Result<BTreeSet<u32>, CheckTrip> {
+        if let Some(closure) = self.memo.get(name) {
+            return Ok(closure.clone());
+        }
+        let Some(root) = self.module.bindings.get(name).copied() else {
+            return Ok(BTreeSet::new());
+        };
+        if !self.visiting.insert(name.to_string()) {
+            self.cycle_seen = true;
+            return Ok(BTreeSet::new());
+        }
+        let cycle_before = self.cycle_seen;
+        let result = self.scan_targets(root, &BTreeSet::new());
+        self.visiting.remove(name);
+        let closure = result?;
+        if self.cycle_seen == cycle_before {
+            self.memo.insert(name.to_string(), closure.clone());
+        }
+        Ok(closure)
+    }
+
+    fn owner_names(&self, node: NodeId) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(list) = self.reverse_bindings.get(&node) {
+            names.extend(list.iter().cloned());
+        }
+        if let Some(list) = self.field_owners.get(&node) {
+            names.extend(list.iter().map(|(key, _)| key.clone()));
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// One comprehension's owner search. Returns the nearest matching owner
+    /// with the tie-break applied, or `None` when no enclosing owner is
+    /// referenced. `Err` is the state-cap or wall-clock trip.
+    fn check_comprehension(
+        &mut self,
+        comp: NodeId,
+    ) -> Result<Option<(u32, NodeId, String)>, CheckTrip> {
+        let (element, source, binder) = match self.module.get(comp) {
+            Some(Node::Comprehension {
+                element,
+                source,
+                binder,
+            }) => (*element, *source, binder.clone()),
+            _ => return Ok(None),
+        };
+        let mut best: Option<(u32, NodeId, String)> = None;
+        // The element/source scans depend only on the binder-set state, not on
+        // the owner node being visited. Many aliases share one set, so cache
+        // per state and keep the work bound a distinct-state measure.
+        let mut scan_cache: HashMap<usize, (BTreeSet<u32>, BTreeSet<u32>)> = HashMap::new();
+        let start = self.intern(BTreeSet::new());
+        let mut visited: HashSet<(u32, usize)> = HashSet::new();
+        let mut queue: VecDeque<(NodeId, usize, u32)> = VecDeque::new();
+        queue.push_back((comp, start, 0));
+        while let Some((node, set_id, distance)) = queue.pop_front() {
+            if let Some(found) = &best {
+                if distance > found.0 {
+                    break;
+                }
+            }
+            if !visited.insert((node.0, set_id)) {
+                continue;
+            }
+            self.charge()?;
+            if node.0 != SYNTHETIC_ROOT {
+                let names = self.owner_names(node);
+                if !names.is_empty() {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        scan_cache.entry(set_id)
+                    {
+                        let binders = self.sets[set_id].clone();
+                        let mut element_binders = binders.clone();
+                        element_binders.insert(binder.clone());
+                        let element_targets = self.scan_targets(element, &element_binders)?;
+                        let source_targets = self.scan_targets(source, &binders)?;
+                        entry.insert((element_targets, source_targets));
+                    }
+                    let (element_targets, source_targets) =
+                        scan_cache.get(&set_id).expect("inserted above");
+                    if element_targets.contains(&node.0) || source_targets.contains(&node.0) {
+                        for name in names {
+                            let better = match &best {
+                                None => true,
+                                Some(found) => {
+                                    distance < found.0
+                                        || (distance == found.0
+                                            && (node.0 < found.1 .0
+                                                || (node.0 == found.1 .0
+                                                    && name.as_bytes() < found.2.as_bytes())))
+                                }
+                            };
+                            if better {
+                                best = Some((distance, node, name));
+                            }
+                        }
+                    }
+                }
+                let parent_count = self
+                    .parents
+                    .get(node.0 as usize)
+                    .map(|list| list.len())
+                    .unwrap_or(0);
+                for index in 0..parent_count {
+                    let (parent, kind) = self.parents[node.0 as usize][index].clone();
+                    if (parent.0 as usize) >= self.parents.len() {
+                        continue;
+                    }
+                    let mut next = self.sets[set_id].clone();
+                    if kind == EdgeKind::Element {
+                        if let Some(Node::Comprehension { binder, .. }) = self.module.get(parent) {
+                            next.insert(binder.clone());
+                        }
+                    }
+                    let next_id = self.intern(next);
+                    queue.push_back((parent, next_id, distance + 1));
+                }
+                if self.root_children.contains(&node) {
+                    queue.push_back((NodeId(SYNTHETIC_ROOT), set_id, distance));
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn run_recursion_check(
+    module: &Module,
+    mut checked: Option<&mut Vec<NodeId>>,
+    cap: u64,
+    deadline: Option<Instant>,
+    wall_limit: u64,
+) -> Result<(), EvalError> {
+    let dead: HashSet<NodeId> = dead_check_comprehension_ids(module).into_iter().collect();
+    let mut check = RecursionCheck::new(module, cap, deadline, wall_limit);
+    for index in 0..module.arena.len() {
+        let id = NodeId(index as u32);
+        if !matches!(module.get(id), Some(Node::Comprehension { .. })) || dead.contains(&id) {
+            continue;
+        }
+        if let Some(seen) = checked.as_deref_mut() {
+            seen.push(id);
+        }
+        match check.check_comprehension(id) {
+            Err(CheckTrip::StateCap) => {
+                return Err(EvalError::expansion_refused(
+                    "X001",
+                    format!(
+                        "comprehension recursion check exceeded the state limit ({} states)",
+                        check.cap
+                    ),
+                    module,
+                    id,
+                ));
+            }
+            Err(CheckTrip::Clock) => {
+                return Err(EvalError::BudgetExceeded {
+                    kind: BudgetKind::WallClock,
+                    limit: check.wall_limit,
+                    warnings: Vec::new(),
+                    span: module.node_spans.get(&id).cloned(),
+                    file: module.node_files.get(&id).cloned(),
+                });
+            }
+            Ok(Some((_, _, name))) => {
+                let name = safe_owner_name(module, &name);
+                return Err(EvalError::expansion_refused(
+                    "E061",
+                    format!("comprehension recursion through binding '{name}' is forbidden (E061)"),
+                    module,
+                    id,
+                ));
+            }
+            Ok(None) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The refusal names the nearest authored owner, unless static literal
+/// material, a truncated profile, or an untrusted secret node makes any
+/// part of the name potentially material; then the whole name is replaced.
+fn safe_owner_name(module: &Module, name: &str) -> String {
+    let profile = secret::SecretProfile::analyze(module);
+    let unsafe_name = profile.redact_authored_text(name).is_some()
+        || profile.truncated()
+        || module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Secret { .. }));
+    if unsafe_name {
+        "***SECRET***".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// The dead check-predicate comprehensions, in `comprehension_parents`
+/// order. One computation is shared by `expand_all`'s neutralisation and the
+/// recursion check's skip set; neither site re-derives it.
+pub(crate) fn dead_check_comprehension_ids(module: &Module) -> Vec<NodeId> {
+    let live = live_check_nodes(module);
+    comprehension_parents(module)
+        .into_iter()
+        .map(|(comp_id, _)| comp_id)
+        .filter(|comp_id| module.check_nodes.contains(comp_id) && !live.contains(comp_id))
+        .collect()
 }
 
 /// Mutable state shared by every expansion in one pass. The clock counter is
@@ -137,13 +823,7 @@ fn expand_all(
     // before the fixed point, so its source is never resolved (E050/E051)
     // and the round cannot stall on it. Its nodes are already in
     // `check_nodes`, so the walk skips whatever remains.
-    let live = live_check_nodes(work);
-    let dead: Vec<NodeId> = comprehension_parents(work)
-        .into_iter()
-        .map(|(comp_id, _)| comp_id)
-        .filter(|comp_id| work.check_nodes.contains(comp_id) && !live.contains(comp_id))
-        .collect();
-    for comp_id in dead {
+    for comp_id in dead_check_comprehension_ids(work) {
         if let Some(slot) = work.get_mut(comp_id) {
             *slot = Node::Literal(Value::Null);
         }
@@ -872,5 +1552,407 @@ mod tests {
 
         expand_all(&mut module, &Budget::default(), None).expect("terminates");
         assert!(!has_comprehension(&module));
+    }
+
+    fn hand(nodes: Vec<Node>, bindings: &[(&str, u32)], root: Option<u32>) -> Module {
+        let mut module = crate::parse("out = 1\n", "hand").expect("parses");
+        module.arena.clear();
+        module.graph.clear();
+        module.node_to_graph.clear();
+        for node in nodes {
+            module.add_node(node);
+        }
+        module.bindings = bindings
+            .iter()
+            .map(|(name, id)| ((*name).to_string(), NodeId(*id)))
+            .collect();
+        module.root = root.map(NodeId);
+        module.node_spans.clear();
+        module.node_files.clear();
+        module
+    }
+
+    fn set_comp(module: &mut Module, comp: NodeId, element: NodeId, source: NodeId) {
+        match module.get_mut(comp) {
+            Some(Node::Comprehension {
+                element: slot_element,
+                source: slot_source,
+                ..
+            }) => {
+                *slot_element = element;
+                *slot_source = source;
+            }
+            _ => unreachable!("set_comp on a comprehension"),
+        }
+    }
+
+    #[test]
+    fn recursion_check_host_built_refs_cycles_and_edges() {
+        // Host-built Ref to the owner let inside the element is a free
+        // reference (never a binder occurrence) and refuses E061.
+        let mut module = hand(Vec::new(), &[], None);
+        let literal = module.add_node(Node::Literal(Value::Int(1)));
+        let source = module.add_node(Node::Array {
+            elements: vec![literal],
+        });
+        let comp = module.add_node(Node::Comprehension {
+            element: NodeId(0),
+            binder: "x".to_string(),
+            source: NodeId(0),
+        });
+        let owner = module.add_node(Node::Array {
+            elements: vec![comp],
+        });
+        let reference = module.add_node(Node::Ref(owner));
+        set_comp(&mut module, comp, reference, source);
+        module.bindings.insert("x".to_string(), owner);
+        let error = check_no_comprehension_recursion(&module)
+            .expect_err("a host-built Ref to the owner let is free");
+        assert_eq!(error.code(), "E061");
+
+        // A host-built Ref to a non-owner let is judged indirect: y's
+        // definition reaches the owner x.
+        let mut module = hand(Vec::new(), &[], None);
+        let literal = module.add_node(Node::Literal(Value::Int(1)));
+        let source = module.add_node(Node::Array {
+            elements: vec![literal],
+        });
+        let comp = module.add_node(Node::Comprehension {
+            element: NodeId(0),
+            binder: "q".to_string(),
+            source: NodeId(0),
+        });
+        let owner = module.add_node(Node::Array {
+            elements: vec![comp],
+        });
+        let y_definition = module.add_node(Node::Array {
+            elements: Vec::new(),
+        });
+        let reaches_owner = module.add_node(Node::Ref(owner));
+        let reference_y = module.add_node(Node::Ref(y_definition));
+        set_comp(&mut module, comp, reference_y, source);
+        if let Some(Node::Array { elements }) = module.get_mut(y_definition) {
+            elements.push(reaches_owner);
+        }
+        module.bindings.insert("x".to_string(), owner);
+        module.bindings.insert("y".to_string(), y_definition);
+        let error = check_no_comprehension_recursion(&module)
+            .expect_err("the non-owner let reaches the owner indirectly");
+        assert_eq!(error.code(), "E061");
+
+        // A host-built parent cycle terminates; the nearest MATCHING owner
+        // wins (field a at distance 1 does not match, binding b at 2 does).
+        let mut module = hand(Vec::new(), &[], Some(0));
+        let table = module.add_node(Node::Table {
+            fields: Default::default(),
+        });
+        let array = module.add_node(Node::Array {
+            elements: Vec::new(),
+        });
+        let literal = module.add_node(Node::Literal(Value::Int(1)));
+        let source = module.add_node(Node::Array {
+            elements: vec![literal],
+        });
+        let comp = module.add_node(Node::Comprehension {
+            element: NodeId(0),
+            binder: "q".to_string(),
+            source: NodeId(0),
+        });
+        let reaches_table = module.add_node(Node::Ref(table));
+        set_comp(&mut module, comp, reaches_table, source);
+        if let Some(Node::Array { elements }) = module.get_mut(array) {
+            *elements = vec![table, comp];
+        }
+        if let Some(Node::Table { fields }) = module.get_mut(table) {
+            fields.insert("a".to_string(), array);
+        }
+        module.root = Some(table);
+        module.bindings.insert("b".to_string(), table);
+        let error = check_no_comprehension_recursion(&module)
+            .expect_err("the cycle terminates and finds the matching owner");
+        assert_eq!(error.code(), "E061");
+
+        // The annotation Constraint edge reaches an owner: the comprehension
+        // is in the constraint expression, annotated on a field of the let.
+        let mut module = hand(Vec::new(), &[], Some(0));
+        let table = module.add_node(Node::Table {
+            fields: Default::default(),
+        });
+        let field_value = module.add_node(Node::Literal(Value::Int(1)));
+        let source = module.add_node(Node::Array {
+            elements: vec![field_value],
+        });
+        let comp = module.add_node(Node::Comprehension {
+            element: NodeId(0),
+            binder: "q".to_string(),
+            source: NodeId(0),
+        });
+        let reaches_table = module.add_node(Node::Ref(table));
+        set_comp(&mut module, comp, reaches_table, source);
+        if let Some(Node::Table { fields }) = module.get_mut(table) {
+            fields.insert("v".to_string(), field_value);
+        }
+        module.annotations.insert(
+            field_value,
+            vec![crate::ir::Annotation {
+                kind: crate::ir::AnnotationKind::Constraint {
+                    source: "value >= 0".to_string(),
+                    expr: comp,
+                },
+                path: "v".to_string(),
+                span: crate::diag::Span {
+                    line: 1,
+                    column: 1,
+                    end_line: 1,
+                    end_column: 1,
+                },
+            }],
+        );
+        module.bindings.insert("x".to_string(), table);
+        // The annotation predicate is a consumer: the comprehension is checked
+        // but has no owner path, so it must not refuse.
+        assert!(checked_comprehensions(&module).contains(&comp));
+        check_no_comprehension_recursion(&module)
+            .expect("an annotation predicate is a consumer, not an owner");
+
+        // The repeated-body, body_fields and merge-candidate edges reach the
+        // surviving table (and through it the binding owner).
+        for edge in ["repeated", "body_fields", "merge"] {
+            let mut module = hand(Vec::new(), &[], None);
+            let table = module.add_node(Node::Table {
+                fields: Default::default(),
+            });
+            let literal = module.add_node(Node::Literal(Value::Int(1)));
+            let source = module.add_node(Node::Array {
+                elements: vec![literal],
+            });
+            let comp = module.add_node(Node::Comprehension {
+                element: NodeId(0),
+                binder: "q".to_string(),
+                source: NodeId(0),
+            });
+            let reaches_table = module.add_node(Node::Ref(table));
+            set_comp(&mut module, comp, reaches_table, source);
+            match edge {
+                "repeated" => {
+                    let body = module.add_node(Node::Table {
+                        fields: Default::default(),
+                    });
+                    if let Some(Node::Table { fields }) = module.get_mut(body) {
+                        fields.insert("a".to_string(), comp);
+                    }
+                    module.repeated_tables.insert(table, vec![body]);
+                }
+                "body_fields" => {
+                    let mut fields = indexmap::IndexMap::new();
+                    fields.insert("a".to_string(), comp);
+                    module.body_fields.insert(table, fields);
+                }
+                "merge" => {
+                    module.merge_pending.insert(
+                        table,
+                        vec![crate::unify::PendingMerge {
+                            path: "a".to_string(),
+                            local: "a".to_string(),
+                            candidates: vec![crate::unify::MergeCandidate {
+                                node: comp,
+                                source: crate::unify::MergeSource::new(
+                                    crate::unify::MergePriority::Local,
+                                    None,
+                                    1,
+                                    "hand",
+                                ),
+                            }],
+                        }],
+                    );
+                }
+                _ => unreachable!(),
+            }
+            module.bindings.insert("x".to_string(), table);
+            let error = match check_no_comprehension_recursion(&module) {
+                Ok(()) => panic!("{edge} edge missed"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), "E061", "{edge}");
+        }
+    }
+
+    #[test]
+    fn recursion_check_checked_set_covers_module_collections() {
+        for source in [
+            "profile \"p\" { v = [1 for q in [1]] }\n",
+            "@patch(\"x\", [1 for q in [1]])\nx = 0\n",
+            "schema { check { ok = [1 for q in [1]] == [1] } }\n",
+            "# @constraint: value >= 1\nlet a = 1\nt = { v = [a for q in [1]] }\n",
+            "schema { t = Table { v = Int(default = [1 for q in [1]]) } }\n",
+            "schema { named = Table { v = Int(default = [1 for q in [1]]) } }\n",
+            "schema { t = OneOf(Table { v = Int(default = [1 for q in [1]]) }, Int) }\n",
+            "t { a = [1 for q in [1]] }\nt { a = 2 }\n",
+        ] {
+            let module = crate::parse(source, "checked").expect("parses");
+            let comps: Vec<NodeId> = module
+                .arena
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| matches!(node, Node::Comprehension { .. }))
+                .map(|(index, _)| NodeId(index as u32))
+                .collect();
+            assert!(!comps.is_empty(), "{source:?}");
+            let checked = checked_comprehensions(&module);
+            for comp in comps {
+                assert!(checked.contains(&comp), "{source:?} missed {comp:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn recursion_check_large_target_set_is_linear() {
+        // 32,000 distinct element targets and 3,000 aliases: membership is
+        // tested against the borrowed cache sets, never a per-owner
+        // clone/union (which would copy ~96M target entries).
+        let mut module = hand(Vec::new(), &[], None);
+        let mut references = Vec::new();
+        for index in 0..32_000 {
+            let target = module.add_node(Node::Literal(Value::Int(index)));
+            references.push(module.add_node(Node::Ref(target)));
+        }
+        let element = module.add_node(Node::Array {
+            elements: references,
+        });
+        let literal = module.add_node(Node::Literal(Value::Int(0)));
+        let source = module.add_node(Node::Array {
+            elements: vec![literal],
+        });
+        let comp = module.add_node(Node::Comprehension {
+            element,
+            binder: "q".to_string(),
+            source,
+        });
+        let owner = module.add_node(Node::Array {
+            elements: vec![comp],
+        });
+        module.bindings.insert("x".to_string(), owner);
+        for index in 0..3_000 {
+            let alias = module.add_node(Node::Ref(owner));
+            module.bindings.insert(format!("b{index}"), alias);
+        }
+        let started = std::time::Instant::now();
+        check_no_comprehension_recursion(&module).expect("targets and aliases are not recursion");
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "the check stayed linear: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn recursion_check_samples_the_wall_clock() {
+        // A deadline already in the past trips the shared X002 backstop once
+        // the state sample crosses CHECK_CLOCK_SAMPLE_EVERY.
+        let mut module = hand(Vec::new(), &[], None);
+        let mut references = Vec::new();
+        for index in 0..2_000 {
+            let target = module.add_node(Node::Literal(Value::Int(index)));
+            references.push(module.add_node(Node::Ref(target)));
+        }
+        let element = module.add_node(Node::Array {
+            elements: references,
+        });
+        let literal = module.add_node(Node::Literal(Value::Int(0)));
+        let source = module.add_node(Node::Array {
+            elements: vec![literal],
+        });
+        let comp = module.add_node(Node::Comprehension {
+            element,
+            binder: "q".to_string(),
+            source,
+        });
+        let owner = module.add_node(Node::Array {
+            elements: vec![comp],
+        });
+        module.bindings.insert("x".to_string(), owner);
+        let error = run_recursion_check(
+            &module,
+            None,
+            recursion_state_cap(&module),
+            Some(Instant::now()),
+            1,
+        )
+        .expect_err("the clock samples");
+        assert_eq!(error.code(), "X002");
+        assert!(matches!(
+            error,
+            EvalError::BudgetExceeded {
+                kind: BudgetKind::WallClock,
+                limit: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn recursion_check_out_of_range_parent_ids_do_not_panic() {
+        let module = crate::parse("out = [1 for q in [1]]\n", "range").expect("parses");
+        let comp = first_comprehension(&module).expect("one comprehension");
+        let mut module = module;
+        module.repeated_tables.insert(NodeId(999), vec![comp]);
+        module.body_fields.insert(NodeId(998), Default::default());
+        module.profiles.insert("p".to_string(), NodeId(996));
+        module.merge_pending.insert(
+            NodeId(997),
+            vec![crate::unify::PendingMerge {
+                path: "a".to_string(),
+                local: "a".to_string(),
+                candidates: vec![crate::unify::MergeCandidate {
+                    node: comp,
+                    source: crate::unify::MergeSource::new(
+                        crate::unify::MergePriority::Local,
+                        None,
+                        1,
+                        "hand",
+                    ),
+                }],
+            }],
+        );
+        assert!(checked_comprehensions(&module).contains(&comp));
+        check_no_comprehension_recursion(&module)
+            .expect("out-of-range collection keys are not parent paths");
+    }
+
+    #[test]
+    fn recursion_check_alias_heavy_legal_document_stays_under_cap() {
+        // 300 aliases make 300 owner states that share one binder set; the
+        // element scan must be cached per state, or the legal document trips
+        // the state cap (the round-1 High finding).
+        let ones = (0..100).map(|_| "1").collect::<Vec<_>>().join(", ");
+        let mut source = format!("base = [ [{ones}] for x in [1] ]\n");
+        for index in 0..300 {
+            source.push_str(&format!("let b{index} = base\n"));
+        }
+        let module = crate::parse(&source, "aliases").expect("parses");
+        let comp = first_comprehension(&module).expect("one comprehension");
+        assert!(checked_comprehensions(&module).contains(&comp));
+        check_no_comprehension_recursion(&module).expect("aliases are not comprehension recursion");
+    }
+
+    #[test]
+    fn recursion_check_state_cap_is_x001() {
+        let module = crate::parse("let xs = [xs for x in [1]]\n", "cap").expect("parses");
+        let comp = first_comprehension(&module).expect("one comprehension");
+        let error =
+            check_no_comprehension_recursion_with_cap(&module, 1).expect_err("the small cap trips");
+        assert_eq!(error.code(), "X001");
+        assert_eq!(
+            error.to_string(),
+            "comprehension recursion check exceeded the state limit (1 states)"
+        );
+        let span = error.span().expect("the trip carries a span");
+        let want = module.node_spans.get(&comp).expect("the clause has a span");
+        assert_eq!(
+            (span.line, span.column, span.end_line, span.end_column),
+            (want.line, want.column, want.end_line, want.end_column),
+            "the trip names the comprehension clause being checked"
+        );
+        assert_ne!(error.code(), "E061", "the cap never proves recursion");
     }
 }

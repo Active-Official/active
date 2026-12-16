@@ -543,6 +543,18 @@ fn run_conformance(manifest: &Path, report: &mut Report) {
         }
     }
     let root = manifest.parent().unwrap_or_else(|| Path::new("."));
+    // L-P15: the scoped budget teaching below is the only place this runner
+    // reads pins. Every other case keeps the structural ignore behaviour.
+    let pins: std::collections::HashSet<String> = doc
+        .get("pins")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|pin| pin.get("id").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(list) = doc.get("cases").and_then(|v| v.as_array()) else {
         report
             .failures
@@ -582,7 +594,7 @@ fn run_conformance(manifest: &Path, report: &mut Report) {
                 }
             }
         };
-        if let Err(e) = check_case(&path, kind, case, &want_codes, root, id) {
+        if let Err(e) = check_case(&path, kind, case, &want_codes, root, id, &pins) {
             failed += 1;
             report.failures.push(format!("conformance {id}: {e}"));
         }
@@ -624,6 +636,7 @@ fn check_case(
     want_codes: &[String],
     root: &Path,
     id: &str,
+    pins: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     let mut options = crate::with_parse_limits(ParseOptions::default());
     options.enable_includes = true;
@@ -644,6 +657,38 @@ fn check_case(
     };
     let mut engine = Engine::new().with_env(HashMap::new());
     engine.capabilities = held_authority();
+    // L-P15: the ONE scoped budget teaching. For 0175 and for a case that is
+    // unpinned, carries no path and carries a budget table, max_nodes sets the
+    // engine cap and the wall clock is lifted so expansion's deadline sample
+    // cannot pre-empt the node refusal (reference-runner parity). Any other
+    // budget field is loud. Every other case - pinned or path-carrying,
+    // including 0075/0076 - keeps today's structural ignore: no budget field
+    // and no path is honoured, with no failure.
+    let scoped_budget = id == "0175-comprehension-output-capped"
+        || (!pins.contains(id) && case.get("path").is_none());
+    if scoped_budget {
+        if let Some(budget) = case.get("budget").and_then(|value| value.as_table()) {
+            for (field, value) in budget {
+                match field.as_str() {
+                    "max_nodes" => {
+                        let nodes = value
+                            .as_integer()
+                            .ok_or_else(|| "budget.max_nodes is not an integer".to_string())?;
+                        if nodes < 0 {
+                            return Err("budget.max_nodes is negative".to_string());
+                        }
+                        engine.budget.max_nodes = nodes as u64;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported budget field `{other}`: only max_nodes is honoured for this case"
+                        ));
+                    }
+                }
+            }
+            engine.budget.max_wall_ms = 60_000;
+        }
+    }
     engine.profile_override = case
         .get("profile")
         .and_then(|v| v.as_str())

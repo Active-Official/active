@@ -10,6 +10,17 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P15: comprehensions now carry the bounded-iteration discipline.
+  The materialised tree stays charged against the parse node cap, and a
+  new static check refuses direct or indirect comprehension recursion
+  with E061 before expansion and evaluation, consuming zero evaluation
+  gas; the message names the nearest authored binding, replacing the
+  name with `***SECRET***` when material or an untrusted secret node
+  makes it unsafe. Vectors 0175 (X001 output cap) and 0176 (E061) travel
+  with the check, the oracle implements the rule, and spec §2.6,
+  spec/budgets.md §1c, the diagnostics catalog and the FFI parse class
+  are updated.
+
 - L-P58: `active query` reads an evaluated document with the bounded
   `active-query/v1` predicate language, two forms (positional and
   `--materialise <view> --views <path>`), a closed sidecar schema and

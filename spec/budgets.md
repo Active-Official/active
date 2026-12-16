@@ -150,7 +150,11 @@ otherwise a document that fits on the page could still exhaust the process.
 
 Expansion is skipped for a document with no comprehension. The check is one
 linear scan of the arena, so existing documents pay that scan and nothing
-else — no clone, and no new nodes.
+else — no clone, and no new nodes. The static recursion rule in
+`spec/grammar.md` §2.6 runs before this expansion: a recursive comprehension
+refuses E061 and consumes zero evaluation gas, while the parse cost already
+spent stays parse cost. The check samples the same wall-clock backstop as
+expansion, so a host deadline bounds it; a clock trip is X002, never E061.
 
 ## 2. The seven runtime limits
 

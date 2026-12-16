@@ -710,8 +710,71 @@ through itself is **E051**. Because the source is read before evaluation it
 must be closed, so a source that reads an enclosing binder is **E050**. The
 materialised array is charged against the parse node cap (see
 `spec/budgets.md` §1c). Out of scope for this alpha: dynamic sources, multiple
-`for` clauses, `if` filters, a comprehension body written without brackets,
-and recursion through a comprehension.
+`for` clauses, `if` filters, a comprehension body written without brackets.
+
+<!-- L-P15 proposal entry (audit-pack/INNOVATIONS.md line 69, verbatim):
+- **L-P15 - PROPOSAL (adapt): Starlark's "no recursion, bounded loops" discipline for any future comprehension/iteration feature.** If L-P12 lands, cap comprehension output by the same budget that caps everything else, and forbid recursion in comprehension bodies. Starlark proves a useful language can exist without general recursion. *Value: medium (defence in depth for L-P12). Effort: low (a rule, not code). Order: with L-P12.*
+-->
+
+> **L-P15 - Bounded iteration (Starlark discipline).** (1) Every
+> comprehension's output is capped by the same budget that caps
+> everything else: the desugared (materialised) tree is what the
+> size accountant sees (L-P12 rule); a comprehension whose
+> materialised output would exceed the budget refuses with the
+> budget overrun diagnostic (L-P64 semantics: receipt, not
+> timeout), never with a wall-clock timeout. (2) No comprehension
+> may refer, directly or indirectly, to a binding whose definition
+> contains that comprehension; such recursion refuses E061.
+> (3) Comprehension bodies may not call themselves, may not nest a
+> comprehension that refers to the outer comprehension's output
+> variable, and may not use `let` bindings that close over the
+> comprehension's own result. Each prohibition has one example
+> below (a minimal document that refuses, with the diagnostic
+> quoted verbatim).
+
+Direct recursion is a free reference, in a comprehension's element or source,
+to ANY enclosing named binding whose definition owns the comprehension (every
+enclosing owner is checked, not only the nearest). Indirect recursion is a
+free reference to a let binding whose definition transitively contains such a
+reference to any enclosing owner. A field is an owner only when a reference
+resolves to that field's value node; a same-spelled name that resolves to a
+let, or to nothing, is not recursion through the field. The diagnostic names
+only the nearest matching owner (ties by the OWNER SEARCH tie-break); nearest
+is a naming rule, never the scope of the check. The binder shadows any
+same-named let or sibling key inside the element only; it does not shadow
+anything in the source, where a same-named reference reads the outer binding.
+An enclosing comprehension's binder is in scope in a nested comprehension's
+source: an identifier there spelling that binder (or dotted name headed by it)
+is a binder occurrence for this check, never a free reference; the E050 source
+rule governs it (sub-case in
+`comprehension_source_reading_outer_binder_is_e050`:
+`let x = [[y for y in x] for x in [1]]` refuses E050 not E061,
+dotted-head likewise). A binder
+occurrence is an authored identifier (or dotted name headed by it) in the
+element spelling the binder; it is never a reference to a same-named result
+binding. A resolved reference is never a binder occurrence: its target is its
+resolution, whatever it was spelled. With no enclosing owner there is no
+recursion through a comprehension. The check is static, before expansion and
+before evaluation, and a refused comprehension consumes zero evaluation
+budget.
+
+1. Direct recursion: `let xs = [xs for x in [1]]` refuses
+   `comprehension recursion through binding 'xs' is forbidden (E061)`.
+2. Indirect recursion through a let closing over its own result:
+   `let ys = xs` then `let xs = [ys for x in [1]]` refuses
+   `comprehension recursion through binding 'xs' is forbidden (E061)`.
+3. Nested comprehension referring to the outer result:
+   `let xs = [[xs for y in [1]] for x in [1]]` refuses
+   `comprehension recursion through binding 'xs' is forbidden (E061)`.
+4. Nested comprehension referring to the outer binder:
+   `out = [[x + y for y in [10]] for x in [1, 2]]` evaluates
+   `{"out":[[11],[12]]}`.
+5. Binder shadowing the result name: `let x = [x for x in [1]]` then
+   `out = x` evaluates `{"out":[1]}`.
+6. Binder not shadowing the source: `let x = [1, 2]` then
+   `out = [x for x in x]` evaluates `{"out":[1,2]}`.
+
+Recursion through a comprehension is forbidden and refuses E061 (L-P15).
 
 ### 2.7 Nesting limit
 
@@ -843,6 +906,7 @@ configuration. Unresolved identifiers warn (W001) in both modes.
 | E046 | merge conflict at a path (`+` on tables, includes) | evaluator |
 | E050 | comprehension source is not a statically-known array | evaluator |
 | E051 | comprehension source resolves through a cycle | evaluator |
+| E061 | comprehension recursion through a binding | evaluator |
 | H001–H004 | healing repairs | lexer/parser |
 | W001 | unresolved identifier | evaluator |
 

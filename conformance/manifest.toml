@@ -994,3 +994,18 @@ reason = "differential, WASM and shim embeddings have no include-loader callback
 [[pins]]
 id = "0140-row-close-idempotent"
 reason = "differential, WASM and shim embeddings have no include-loader callback (F-016 native only); reference, oracle and active test run it"
+
+[[cases]]
+id = "0175-comprehension-output-capped"
+file = "cases/0175-comprehension-output-capped.active"
+kind = "refused"
+budget = { max_nodes = 1000 }
+
+[[cases]]
+id = "0176-comprehension-recursion"
+file = "cases/0176-comprehension-recursion.active"
+kind = "refused"
+
+[[pins]]
+id = "0175-comprehension-output-capped"
+reason = "differential, WASM and shim embeddings do not honour manifest budget (L-P40 §2.4); reference, oracle and active test run it"

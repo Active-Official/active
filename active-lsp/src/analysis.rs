@@ -1193,7 +1193,7 @@ fn schema_type_at_with_profile(
     }
     for segment in path.split('.') {
         match module.get(id) {
-            Some(Node::SchemaTable { fields, .. }) => id = *fields.get(segment)?,
+            Some(Node::SchemaTable { .. }) => id = schema_child(module, id, segment)?,
             _ => return None,
         }
     }
@@ -1253,6 +1253,11 @@ fn owner_fallback(doc: &Doc, line: u32, character: u32) -> Option<(String, Targe
 }
 
 pub fn hover_at(doc: &Doc, line: u32, character: u32) -> Option<Hover> {
+    // L-P22: the `contract` entry is a reserved schema key with no value
+    // node; hover it directly from the contract's declaration span.
+    if let Some(hover) = contract_entry_hover(doc, line, character) {
+        return Some(hover);
+    }
     // Identifiers resolve by scope; anything else (literals,
     // punctuation-adjacent values) falls back to the owning key.
     let (name, target) = match symbol_at(doc, line, character) {
@@ -1268,8 +1273,12 @@ pub fn hover_at(doc: &Doc, line: u32, character: u32) -> Option<Hover> {
     // the deprecation reason: authored text can quote a secret too.
     let profile = SecretProfile::with_context(&doc.module, None, None, Some(&doc.value_seeds));
     profile.begin_redaction_pass();
-    // A key label whose text is material renders the marker.
-    let shown_name = profile.redact_text(&name).unwrap_or_else(|| name.clone());
+    // A key label whose text is material renders the marker; the
+    // any-length predicate is the whole-field rule (L-P22).
+    let shown_name = profile
+        .redact_authored_text(&name)
+        .or_else(|| profile.redact_text(&name))
+        .unwrap_or_else(|| name.clone());
     // Type: schema first, evaluated value kind as fallback (spec §2
     // requires one or the other — never a bare name when a value
     // exists).
@@ -1371,15 +1380,79 @@ pub fn hover_at(doc: &Doc, line: u32, character: u32) -> Option<Hover> {
     })
 }
 
+/// Hover on a `contract = Table { ... }` entry: the contract's projected
+/// fields and check names, redacted with the document's material model.
+fn contract_entry_hover(doc: &Doc, line: u32, character: u32) -> Option<Hover> {
+    let line_text = doc.text.split('\n').nth(line as usize)?;
+    let column = utf16_to_char(line_text, character) as u32 + 1;
+    let index = LineIndex::new(&doc.text);
+    for node in &doc.module.arena {
+        let Node::SchemaTable { contracts, .. } = node else {
+            continue;
+        };
+        for contract in contracts {
+            let Some(span) = &contract.span else {
+                continue;
+            };
+            if span.line != line + 1 || column < span.column || column > span.end_column {
+                continue;
+            }
+            let profile =
+                SecretProfile::with_context(&doc.module, None, None, Some(&doc.value_seeds));
+            profile.begin_redaction_pass();
+            let mut lines = vec!["**contract**: `Table`".to_string()];
+            if let Some(Node::SchemaTable { fields, .. }) = doc.module.get(contract.schema) {
+                let mut parts = Vec::new();
+                for (name, id) in fields {
+                    let shown = profile
+                        .redact_authored_text(name)
+                        .unwrap_or_else(|| name.clone());
+                    let typ = schema_type_name(&doc.module, *id);
+                    let typ = profile.redact_authored_text(&typ).unwrap_or(typ);
+                    parts.push(format!("`{shown}`: `{typ}`"));
+                }
+                if !parts.is_empty() {
+                    lines.push(format!("fields: {}", parts.join(", ")));
+                }
+            }
+            if let Some(rules) = doc.module.schema_checks.get(&contract.schema) {
+                if !rules.is_empty() {
+                    let names: Vec<String> = rules
+                        .iter()
+                        .map(|rule| {
+                            let shown = profile
+                                .redact_authored_text(&rule.name)
+                                .unwrap_or_else(|| rule.name.clone());
+                            format!("`{shown}`")
+                        })
+                        .collect();
+                    lines.push(format!("checks: {}", names.join(", ")));
+                }
+            }
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: lines.join("\n\n"),
+                }),
+                range: Some(Range::new(
+                    index.position(span.line, span.column),
+                    index.position(span.end_line, span.end_column),
+                )),
+            });
+        }
+    }
+    None
+}
+
 /// Deprecated flag (`Some(reason)`, empty = bare) at a schema path.
 fn schema_deprecated_at(module: &Module, path: &str) -> Option<String> {
     let mut id = module.schema?;
     let mut segments = path.split('.').peekable();
     loop {
         match module.get(id) {
-            Some(Node::SchemaTable { fields, .. }) => {
+            Some(Node::SchemaTable { .. }) => {
                 let segment = segments.next()?;
-                id = *fields.get(segment)?;
+                id = schema_child(module, id, segment)?;
             }
             Some(Node::SchemaField { field }) => {
                 if segments.next().is_some() {
@@ -2158,9 +2231,9 @@ fn schema_names_at(
     if !scope_path.is_empty() {
         for segment in scope_path.split('.') {
             match module.get(id) {
-                Some(Node::SchemaTable { fields, .. }) => {
-                    id = match fields.get(segment) {
-                        Some(next) => *next,
+                Some(Node::SchemaTable { .. }) => {
+                    id = match schema_child(module, id, segment) {
+                        Some(next) => next,
                         None => return Vec::new(),
                     };
                 }
@@ -2169,24 +2242,68 @@ fn schema_names_at(
         }
     }
     match module.get(id) {
-        Some(Node::SchemaTable { fields, .. }) => fields
-            .iter()
-            .map(|(name, field)| {
-                let detail = match module.get(*field) {
-                    Some(Node::SchemaField { field }) => field.typ.name(),
-                    Some(Node::SchemaArray { element }) => {
-                        format!("Array<{}>", schema_type_name(module, *element))
+        Some(Node::SchemaTable {
+            fields, contracts, ..
+        }) => {
+            let mut entries: Vec<(&String, &NodeId)> = fields.iter().collect();
+            for contract in contracts {
+                if let Some(Node::SchemaTable {
+                    fields: contract_fields,
+                    ..
+                }) = module.get(contract.schema)
+                {
+                    for (name, field) in contract_fields {
+                        if !fields.contains_key(name) {
+                            entries.push((name, field));
+                        }
                     }
-                    Some(Node::SchemaTable { .. }) => "Table".to_string(),
-                    _ => "Any".to_string(),
-                };
-                // An enum detail spells its members.
-                let detail = profile.redact_authored_text(&detail).unwrap_or(detail);
-                (name.clone(), detail)
-            })
-            .collect(),
+                }
+            }
+            entries
+                .into_iter()
+                .map(|(name, field)| {
+                    let detail = match module.get(*field) {
+                        Some(Node::SchemaField { field }) => field.typ.name(),
+                        Some(Node::SchemaArray { element }) => {
+                            format!("Array<{}>", schema_type_name(module, *element))
+                        }
+                        Some(Node::SchemaTable { .. }) => "Table".to_string(),
+                        _ => "Any".to_string(),
+                    };
+                    // An enum detail spells its members.
+                    let detail = profile.redact_authored_text(&detail).unwrap_or(detail);
+                    (name.clone(), detail)
+                })
+                .collect()
+        }
         _ => Vec::new(),
     }
+}
+
+/// A schema table's child by segment: an outer field first, then a field
+/// declared inside any contract on the table (the projected path, L-P22).
+fn schema_child(module: &Module, table: NodeId, segment: &str) -> Option<NodeId> {
+    let Some(Node::SchemaTable {
+        fields, contracts, ..
+    }) = module.get(table)
+    else {
+        return None;
+    };
+    if let Some(child) = fields.get(segment) {
+        return Some(*child);
+    }
+    for contract in contracts {
+        if let Some(Node::SchemaTable {
+            fields: contract_fields,
+            ..
+        }) = module.get(contract.schema)
+        {
+            if let Some(child) = contract_fields.get(segment) {
+                return Some(*child);
+            }
+        }
+    }
+    None
 }
 
 /// Type name of a schema node for completion detail lines.
@@ -2238,9 +2355,10 @@ pub fn completion_at(doc: &Doc, line: u32, character: u32) -> Vec<CompletionItem
     for (name, detail) in schema_names_at(&doc.module, &scope_path, &schema_profile) {
         if name.starts_with(&prefix) {
             // A schema field name whose text is material renders the
-            // marker; the client still gets the completion slot.
+            // marker; the client still gets the completion slot. Field
+            // names follow the whole-field rule, not the value-text rule.
             let label = schema_profile
-                .redact_text(&name)
+                .redact_authored_text(&name)
                 .unwrap_or_else(|| name.clone());
             items.push(CompletionItem {
                 label,
@@ -2255,7 +2373,7 @@ pub fn completion_at(doc: &Doc, line: u32, character: u32) -> Vec<CompletionItem
     for name in lets {
         if name.starts_with(&prefix) {
             let label = schema_profile
-                .redact_text(name)
+                .redact_authored_text(name)
                 .unwrap_or_else(|| name.clone());
             items.push(CompletionItem {
                 label,
@@ -2537,7 +2655,7 @@ pub fn document_symbols(doc: &Doc) -> Vec<SymbolInformation> {
             .unwrap_or_default();
         let raw_name = path.rsplit('.').next().unwrap_or(&path).to_string();
         let name = profile
-            .redact_text(&raw_name)
+            .redact_authored_text(&raw_name)
             .unwrap_or_else(|| raw_name.clone());
         let container_name = path
             .rsplit_once('.')
@@ -2569,7 +2687,9 @@ pub fn document_symbols(doc: &Doc) -> Vec<SymbolInformation> {
             .map(|span| range_of_span(&doc.text, span))
             .unwrap_or_default();
         out.push(SymbolInformation {
-            name: profile.redact_text(name).unwrap_or_else(|| name.clone()),
+            name: profile
+                .redact_authored_text(name)
+                .unwrap_or_else(|| name.clone()),
             kind: SymbolKind::VARIABLE,
             tags: None,
             deprecated: None,
@@ -3982,6 +4102,27 @@ mod blob_identity_tests {
                 .iter()
                 .any(|item| item.label == active_core::secret::MARKER),
             "the marker label should still complete: {:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+        // A contract-declared key follows the same whole-field rule: a
+        // short material substring inside `xabc` must not survive, even
+        // though the value-text rule's four-byte floor would keep it (H3).
+        let src = "s = secret(\"abc\")\n\
+                   schema = { root = Table { contract = Table { xabc = Bool } } }\n\
+                   root = {  }\n";
+        let uri =
+            Url::from_file_path(std::env::temp_dir().join("completion-material-contract.active"))
+                .expect("uri");
+        let doc = open_doc(uri, src.to_string(), 1, None);
+        let items = completion_at(&doc, 2, 9);
+        assert!(
+            items.iter().all(|item| item.label != "xabc"),
+            "contract completion leaked a material label: {:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+        assert!(
+            items.iter().any(|item| item.label.contains("***SECRET***")),
+            "the contract key still completes, redacted: {:?}",
             items.iter().map(|item| &item.label).collect::<Vec<_>>()
         );
     }

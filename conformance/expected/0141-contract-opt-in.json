@@ -1,0 +1,9 @@
+{
+  "other": {
+    "x": 1
+  },
+  "server": {
+    "host": "h",
+    "tls": true
+  }
+}

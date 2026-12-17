@@ -1056,7 +1056,7 @@ fn error_code_for(code: &str) -> i32 {
         "S001" => ACTIVE_ERR_CYCLE,
         "W001" | "S002" | "S003" => ACTIVE_ERR_UNRESOLVED_REF,
         "T001" | "T002" | "T003" => ACTIVE_ERR_UNIT_MISMATCH,
-        "T004" | "T005" | "T006" | "T007" | "T008" | "T009" => ACTIVE_ERR_SCHEMA_FAIL,
+        "T004" | "T005" | "T006" | "T007" | "T008" | "T009" | "T011" => ACTIVE_ERR_SCHEMA_FAIL,
         // B0xx are blob/content-addressed constraint failures
         // (spec/blob.md), a schema-class refusal, not a budget trip.
         "B001" | "B002" | "B003" | "B004" => ACTIVE_ERR_SCHEMA_FAIL,
@@ -2193,6 +2193,8 @@ mod tests {
     fn validation_errors_keep_their_abi_class() {
         // Round-3 M3: blob constraints are schema-class, not budget.
         assert_eq!(error_code_for("B001"), ACTIVE_ERR_SCHEMA_FAIL);
+        // L-P22: a contract violation is an explicit schema-class row.
+        assert_eq!(error_code_for("T011"), ACTIVE_ERR_SCHEMA_FAIL);
         assert_eq!(error_code_for("E047"), ACTIVE_ERR_PURE_REFUSED);
         assert_eq!(error_code_for("X001"), ACTIVE_ERR_BUDGET_EXCEEDED);
         // Review H4: a diagnostic-form E049 keeps the authority class,

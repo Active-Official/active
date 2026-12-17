@@ -446,6 +446,22 @@ schema-block  = "schema" ( "=" inline-table | "{" { statement } "}"
 schema-table  = "{" [ schema-entry { "," schema-entry } ]
                 { "," check-block } "}"
 schema-entry  = identifier "=" schema-type
+              | "contract" "=" contract-schema
+contract-schema = "Table" "{" [ contract-entry { "," contract-entry } ] "}"
+contract-entry = identifier "=" contract-type
+              | "version" "=" string
+              | "min_reader" "=" string
+              | "min_writer" "=" string
+              | "closed" "=" boolean
+              ; contract root is depth 0 and E020; a nested table's closed is admitted
+              | check-block
+contract-type = bare-type [ "(" [ contract-arg { "," contract-arg } ] ")" ]
+              | "Array" "<" contract-type ">"
+              | "Table" [ "{" [ contract-entry { "," contract-entry } ] "}" ]
+              | "Enum" "(" string { "," string } [ "," named-args ] ")"
+              | "OneOf" "(" contract-type { "," contract-type }
+                        [ "," schema-arg { "," schema-arg } ] ")"
+contract-arg  = schema-arg
 check-block   = "check" ( "{" [ check-entry { "," check-entry } ] "}"
                         | ":" indented-check-body )
 check-entry   = identifier "=" expression
@@ -462,7 +478,11 @@ schema-arg    = identifier "=" expression
 
 `check:` is valid in the indentation-form schema body (`schema:`); a
 brace-body schema uses `check { ... }`. Checks are accepted only in the
-document's root schema (spec/validation.md section 11). Check blocks may
+document's root schema and at the root of an attached contract; a
+contract's nested table that declares one, a nested data table, a `let`
+table, a profile, or an included file's root schema that declares one is
+E020 (an included contract root check runs; spec/validation.md sections
+11-12). Check blocks may
 appear before or after entries and more than once. A nested data
 table, a `let` table, a profile, or an included file that declares one
 is E020.
@@ -512,6 +532,20 @@ their display labels read the same (SOLID-016).
   E020). Argument values are full expressions (literals, env refs,
   arithmetic), evaluated with the document — except `deprecated`,
   which is static text by design.
+- `contract = Table { ... }` is a reserved table entry (L-P22), reserved
+  unconditionally like `closed`: a field literally named `contract` must
+  be renamed, and the colon form (`contract:`) is E020. The right-hand
+  side is a table schema written `Table { ... }`; any other value, a
+  repeated `contract =` in one table, or a `contract =` inside a contract
+  is E020. A contract is a projection onto the keys it declares
+  (spec/validation.md section 12): it never closes the outer table and
+  never fills a missing key. Inside a contract the per-type argument set
+  is the live set minus `default` at every depth (a leaf `default` is
+  E020), a top-level `closed` is E020 (`a contract projects; it does not
+  close the table`), and a nested table's `closed = true` keeps full
+  force. Contract entries may appear at the root schema, in a nested
+  table, in a `OneOf` branch table, in an `Array` element table, and in
+  an included schema; the annotation travels with the table type.
 - Schemas may appear at root (validating the document) or nested (validating
   that table). Validation itself is C-031; C-030 delivers parsing and IR only.
 - External schemas ride the include mechanism: an included file's schema
@@ -541,6 +575,12 @@ their display labels read the same (SOLID-016).
 | `OneOf` with fewer than two branches | E020 |
 | a `OneOf` branch declaring `default` | E020 (the default belongs to the outer entry) |
 | `closed` with a non-boolean value | E020 |
+| `contract` with a non-`Table` value | E020 (`contract must be a table schema`) |
+| a repeated `contract =` in one table | E020 (`duplicate 'contract' entry in table schema`) |
+| a top-level `closed` inside a contract | E020 (`a contract projects; it does not close the table`) |
+| a leaf `default` at any contract depth | E020 (`a contract checks; it does not fill`) |
+| a `contract =` inside a contract | E020 (contract-in-contract at any depth) |
+| a field literally named `contract` | reserved; rename the field (spec/schema-evolution.md) |
 | `descriptions` on a non-`Enum` type | E020 (unknown argument) |
 | `descriptions` whose value is not a string list | T003 at validation (its length must match the members) |
 | a field named `check = Type` | ordinary field (only `check {` / `check:` are blocks) |

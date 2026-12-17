@@ -346,6 +346,7 @@ fn go_and_python_preserve_wire_keys() {
         fields,
         closed: false,
         meta: SchemaMeta::default(),
+        contracts: Vec::new(),
     });
     module.schema = Some(root);
 

@@ -278,6 +278,7 @@ pub fn schema_to_json_schema_with_profile(
     module: &Module,
     profile: &crate::secret::SecretProfile,
 ) -> Result<JsonValue, String> {
+    prevalidate_contract_identities(module)?;
     let root = schema_root(module)?;
     let mut node = json_schema_node(module, profile, root);
     if let JsonValue::Object(ref mut map) = node {
@@ -532,7 +533,15 @@ fn json_schema_node(
     id: NodeId,
 ) -> JsonValue {
     match module.get(id) {
-        Some(Node::SchemaTable { fields, closed, .. }) => {
+        Some(Node::SchemaTable {
+            fields,
+            closed,
+            contracts,
+            ..
+        }) => {
+            // A contract table's owning table supplies the outer fields a
+            // contract-field `requires` may name (L-P22).
+            let outer_fields = contract_outer_fields(module, id);
             // A literal `requires` target that names no schema path is a
             // schema typo (T003): evaluation reports it for every document
             // that reaches this table, so the table's contract is
@@ -542,11 +551,23 @@ fn json_schema_node(
             for (name, field_id) in fields {
                 if let Some(Node::SchemaField { field }) = module.get(*field_id) {
                     if let Some(target) = crate::convert::requires_target(module, field) {
-                        if !crate::convert::requires_target_exists(module, *field_id, &target) {
+                        let named =
+                            crate::convert::requires_target_exists(module, *field_id, &target)
+                                || requires_target_in_fields(module, fields, &target)
+                                || outer_fields.as_ref().is_some_and(|outer| {
+                                    requires_target_in_fields(module, outer, &target)
+                                });
+                        if !named {
+                            let shown_name = profile
+                                .redact_authored_text(name)
+                                .unwrap_or_else(|| name.clone());
+                            let shown_target = profile
+                                .redact_authored_text(&target)
+                                .unwrap_or_else(|| target.clone());
                             return json!({
                                 "not": {},
                                 "$comment": format!(
-                                    "unsatisfiable: field '{name}' requires '{target}', which names no schema path"
+                                    "unsatisfiable: field '{shown_name}' requires '{shown_target}', which names no schema path"
                                 ),
                             });
                         }
@@ -556,7 +577,10 @@ fn json_schema_node(
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
             for (name, field) in fields {
-                properties.insert(name.clone(), json_schema_node(module, profile, *field));
+                let shown_name = profile
+                    .redact_authored_text(name)
+                    .unwrap_or_else(|| name.clone());
+                properties.insert(shown_name, json_schema_node(module, profile, *field));
                 // L-P25: a `requires` field's presence is conditional. The
                 // unconditional `required` array would demand it even when
                 // the trigger is disabled (the L-P10 T004 excuse); the
@@ -566,7 +590,11 @@ fn json_schema_node(
                     Some(Node::SchemaField { field }) if field.requires.is_some()
                 );
                 if is_required(module, *field) && !conditional {
-                    required.push(JsonValue::String(name.clone()));
+                    required.push(JsonValue::String(
+                        profile
+                            .redact_authored_text(name)
+                            .unwrap_or_else(|| name.clone()),
+                    ));
                 }
             }
             let mut obj = serde_json::Map::new();
@@ -585,29 +613,40 @@ fn json_schema_node(
                 if field.requires.is_none() {
                     continue;
                 }
+                let shown_name = profile
+                    .redact_authored_text(name)
+                    .unwrap_or_else(|| name.clone());
                 let Some(target) = crate::convert::requires_target(module, field) else {
                     // A target computed at evaluation time (an env read,
                     // a dynamic interpolation) has no static spelling, so
                     // no conditional can be emitted. Annotate the field as
                     // conditional - absent is valid when the trigger is
                     // disabled - and let consumers see the limitation.
-                    computed.push(JsonValue::String(name.clone()));
+                    computed.push(JsonValue::String(shown_name.clone()));
                     continue;
                 };
-                if !crate::convert::requires_target_exists(module, *field_id, &target) {
+                let named = crate::convert::requires_target_exists(module, *field_id, &target)
+                    || requires_target_in_fields(module, fields, &target)
+                    || outer_fields
+                        .as_ref()
+                        .is_some_and(|outer| requires_target_in_fields(module, outer, &target));
+                if !named {
                     continue;
                 }
                 // A direct sibling key is expressible in this object; a
                 // dotted or root-absolute target crosses objects and has
                 // no static JSON Schema form. Annotate, never lie.
+                let shown_target = profile
+                    .redact_authored_text(&target)
+                    .unwrap_or_else(|| target.clone());
                 let Some(target_id) = fields.get(&target).copied() else {
-                    annotations.insert(name.clone(), JsonValue::String(target.clone()));
+                    annotations.insert(shown_name.clone(), JsonValue::String(shown_target.clone()));
                     continue;
                 };
                 let enabled = match trigger_condition(module, target_id) {
                     TriggerCondition::Enabled(disabled) => match disabled {
                         Some(disabled) => json!({
-                            "required": [target],
+                            "required": [shown_target],
                             "properties": { target: { "not": disabled } },
                         }),
                         None => json!({"required": [target]}),
@@ -616,13 +655,14 @@ fn json_schema_node(
                         // A Null-typed trigger is always disabled, so a
                         // present dependent field is the T010 violation.
                         conditionals.push(json!({
-                            "if": {"required": [name]},
+                            "if": {"required": [shown_name]},
                             "then": false,
                         }));
                         continue;
                     }
                     TriggerCondition::Unknown => {
-                        annotations.insert(name.clone(), JsonValue::String(target.clone()));
+                        annotations
+                            .insert(shown_name.clone(), JsonValue::String(shown_target.clone()));
                         continue;
                     }
                 };
@@ -632,16 +672,18 @@ fn json_schema_node(
                 if is_required(module, *field_id) {
                     conditionals.push(json!({
                         "if": enabled.clone(),
-                        "then": {"required": [name]},
+                        "then": {"required": [shown_name]},
                     }));
                 }
                 // Reverse (T010): a present field requires the trigger
                 // present and enabled.
                 conditionals.push(json!({
-                    "if": {"required": [name]},
+                    "if": {"required": [shown_name]},
                     "then": enabled,
                 }));
             }
+            let contract_branches = contract_allof_branches(module, profile, contracts);
+            conditionals.extend(contract_branches);
             if !conditionals.is_empty() {
                 obj.insert("allOf".to_string(), JsonValue::Array(conditionals));
             }
@@ -657,6 +699,19 @@ fn json_schema_node(
                     JsonValue::Array(computed),
                 );
             }
+            let has_check_contract = contracts.iter().any(|contract| {
+                !contract_is_empty_for_gen(module, contract)
+                    && module
+                        .schema_checks
+                        .get(&contract.schema)
+                        .is_some_and(|rules| !rules.is_empty())
+            });
+            if has_check_contract {
+                append_description(
+                    &mut obj,
+                    "contract check rules are not represented in JSON Schema".to_string(),
+                );
+            }
             if *closed {
                 obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
             }
@@ -670,6 +725,216 @@ fn json_schema_node(
         // contract: fail closed (the parser never produces one).
         _ => JsonValue::Bool(false),
     }
+}
+
+/// One contract's allOf branch: the live table generator's output for the
+/// contract schema node with `additionalProperties: true` inserted, in
+/// contract identity order. A check-only, metadata-only or empty contract
+/// emits no branch; a dangling-requires branch keeps the live unsatisfiable
+/// form and gains no additionalProperties.
+/// The owning table's fields for a contract table (L-P22): a contract-field
+/// `requires` may name an outer field of the table the contract projects
+/// onto. Returns the first owner in schema order.
+fn contract_outer_fields(
+    module: &Module,
+    contract_table: NodeId,
+) -> Option<indexmap::IndexMap<String, NodeId>> {
+    let mut roots: Vec<NodeId> = module.schemas.values().copied().collect();
+    roots.sort_by_key(|id| id.0);
+    if let Some(root) = module.schema {
+        roots.push(root);
+    }
+    let mut stack = roots;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::SchemaTable {
+                fields, contracts, ..
+            }) => {
+                if contracts
+                    .iter()
+                    .any(|contract| contract.schema == contract_table)
+                {
+                    return Some(fields.clone());
+                }
+                stack.extend(fields.values().copied());
+                stack.extend(contracts.iter().map(|contract| contract.schema));
+            }
+            Some(Node::SchemaField { field }) => stack.extend(field.one_of.iter().copied()),
+            Some(Node::SchemaArray { element }) => stack.push(*element),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `requires` target names a sibling path inside this table's
+/// own fields (L-P22: a contract field's target lives in the contract
+/// table, which the outer schema walk cannot see).
+fn requires_target_in_fields(
+    module: &Module,
+    fields: &indexmap::IndexMap<String, NodeId>,
+    target: &str,
+) -> bool {
+    let mut current = fields;
+    let segments: Vec<&str> = target.split('.').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        let Some(child) = current.get(*segment) else {
+            return false;
+        };
+        if index + 1 == segments.len() {
+            return matches!(
+                module.get(*child),
+                Some(
+                    Node::SchemaField { .. } | Node::SchemaTable { .. } | Node::SchemaArray { .. }
+                )
+            );
+        }
+        match module.get(*child) {
+            Some(Node::SchemaTable { fields, .. }) => current = fields,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn contract_allof_branches(
+    module: &Module,
+    profile: &crate::secret::SecretProfile,
+    contracts: &[crate::ir::Contract],
+) -> Vec<JsonValue> {
+    let mut keyed: Vec<(String, &crate::ir::Contract)> = contracts
+        .iter()
+        .map(|contract| {
+            (
+                // Every public entry point runs `prevalidate_contract_identities`
+                // first, so a failure here is a programming error, never a
+                // silent ordering fallback under the empty key.
+                crate::ir::contract_identity_key(module, contract)
+                    .expect("contract identities are pre-validated before generation"),
+                contract,
+            )
+        })
+        .collect();
+    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut branches = Vec::new();
+    for (_, contract) in keyed {
+        let Some(Node::SchemaTable { fields, .. }) = module.get(contract.schema) else {
+            continue;
+        };
+        if fields.is_empty() {
+            continue;
+        }
+        let mut branch = json_schema_node(module, profile, contract.schema);
+        if let JsonValue::Object(object) = &mut branch {
+            if !object.contains_key("not") {
+                object.insert("additionalProperties".to_string(), JsonValue::Bool(true));
+            }
+        }
+        branches.push(branch);
+    }
+    branches
+}
+
+fn contract_is_empty_for_gen(module: &Module, contract: &crate::ir::Contract) -> bool {
+    match module.get(contract.schema) {
+        Some(Node::SchemaTable { fields, meta, .. }) => {
+            fields.is_empty()
+                && meta.version.is_none()
+                && meta.min_reader.is_none()
+                && meta.min_writer.is_none()
+                && module
+                    .schema_checks
+                    .get(&contract.schema)
+                    .is_none_or(|rules| rules.is_empty())
+        }
+        _ => true,
+    }
+}
+
+/// JSON-Schema entry contract identity pre-validation: the entries return
+/// Err(message.to_string()) on a malformed/host-built identity before any
+/// branch is ordered (sorting then cannot fail silently).
+fn prevalidate_contract_identities(module: &Module) -> Result<(), String> {
+    let mut stack: Vec<NodeId> = Vec::new();
+    if let Some(schema) = module.schema {
+        stack.push(schema);
+    }
+    stack.extend(module.schemas.values().copied());
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::SchemaTable {
+                fields, contracts, ..
+            }) => {
+                for contract in contracts {
+                    crate::ir::contract_identity_key(module, contract)
+                        .map_err(|error| error.to_string())?;
+                    stack.push(contract.schema);
+                }
+                stack.extend(fields.values().copied());
+            }
+            Some(Node::SchemaField { field }) => stack.extend(field.one_of.iter().copied()),
+            Some(Node::SchemaArray { element }) => stack.push(*element),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Prepend the contract-loss comment (the first output line) when a
+/// non-empty contract lives inside the schema closure the entry generates.
+fn prepend_contract_loss(module: &Module, prefix: &str, output: String) -> String {
+    match contract_loss_comment(module, prefix) {
+        Some(line) => format!("{line}{output}"),
+        None => output,
+    }
+}
+
+fn contract_loss_comment(module: &Module, prefix: &str) -> Option<String> {
+    if !root_closure_has_contract(module) {
+        return None;
+    }
+    Some(format!(
+        "{prefix} contract rules are not represented in this output\n"
+    ))
+}
+
+fn root_closure_has_contract(module: &Module) -> bool {
+    let Some(root) = module.schema else {
+        return false;
+    };
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::SchemaTable {
+                fields, contracts, ..
+            }) => {
+                if contracts
+                    .iter()
+                    .any(|contract| !contract_is_empty_for_gen(module, contract))
+                {
+                    return true;
+                }
+                stack.extend(fields.values().copied());
+                stack.extend(contracts.iter().map(|contract| contract.schema));
+            }
+            Some(Node::SchemaField { field }) => stack.extend(field.one_of.iter().copied()),
+            Some(Node::SchemaArray { element }) => stack.push(*element),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Any static bound argument as the JSON number validation compares
@@ -1432,7 +1697,7 @@ fn typescript_with_profile(
         .push_str("\n// Runtime validation schemas (zod) mirroring the interfaces above.\n");
     gen.emit_zod_table(&root_name, root);
     append_binding_adapter(&mut gen.out, &root_name, binding);
-    Ok(gen.out)
+    Ok(prepend_contract_loss(module, "//", gen.out))
 }
 
 fn append_binding_adapter(out: &mut String, root: &str, binding: TsBinding) {
@@ -2066,7 +2331,7 @@ pub fn schema_to_go_with_profile(
         flush_go_run(&mut run, &mut gen.out);
         gen.out.push_str("}\n");
     }
-    Ok(gen.out)
+    Ok(prepend_contract_loss(module, "//", gen.out))
 }
 
 /// Emit one contiguous run of struct fields with gofmt-style column
@@ -2458,7 +2723,7 @@ pub fn schema_to_rust_with_profile(
             "\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct ActiveBlob {\n    #[serde(rename = \"$active.blob\")]\n    pub active_blob: ActiveBlobValue,\n}\n\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct ActiveBlobValue {\n    pub hash: String,\n    pub size: u64,\n    pub media_type: String,\n    pub tainted: bool,\n    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n    pub payload_b64: Option<String>,\n}\n",
         );
     }
-    Ok(gen.out)
+    Ok(prepend_contract_loss(module, "//", gen.out))
 }
 
 struct RustGen<'a> {
@@ -2710,7 +2975,7 @@ pub fn schema_to_python_with_profile(
         );
     }
     gen.emit_table(&root_name, root);
-    Ok(gen.out)
+    Ok(prepend_contract_loss(module, "#", gen.out))
 }
 
 struct PythonGen<'a> {
@@ -2999,7 +3264,7 @@ pub fn schema_to_terraform_with_profile(
     for (name, id) in fields {
         tf_variable(&mut out, module, profile, name, *id, name)?;
     }
-    Ok(out)
+    Ok(prepend_contract_loss(module, "#", out))
 }
 
 fn hcl_ident(name: &str) -> bool {

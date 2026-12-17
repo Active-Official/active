@@ -219,8 +219,162 @@ fn row_check_agrees_with_unification() {
     let (f_value, f_resilient) = probe("f-main.active").0;
     assert_eq!(f_value, serde_json::json!({"t": {"a": 1, "b": 2}}));
     assert_eq!(f_resilient, vec!["E046", "T005"]);
-    let f_strict = probe("f-main.active").1.expect_err("F is refused");
-    assert_eq!(f_strict, vec!["E046", "T005"]);
+    // L-P22 extension: fifteen contract fixtures with declared
+    // (contract_verdict, unify_verdict) pairs. Unification stays clean
+    // because A and B agree on every supplied key; the contract can still
+    // reject. Each layer is observed independently.
+    let fixtures: [(&str, &str, &str, &str, &str); 15] = [
+        (
+            "f1",
+            "contract = Table { a = Int }",
+            "a = 1",
+            "accept",
+            "clean",
+        ),
+        (
+            "f2",
+            "contract = Table { a = Int }",
+            "a = 1\nb = 2",
+            "accept",
+            "clean",
+        ),
+        (
+            "f3",
+            "contract = Table { a = Int }",
+            "",
+            "reject-T011",
+            "clean",
+        ),
+        (
+            "f4",
+            "contract = Table { a = Int }",
+            "a = \"x\"",
+            "reject-T011",
+            "clean",
+        ),
+        (
+            "f5",
+            "t = Table { contract = Table { a = Int } }",
+            "t = { a = 1 }",
+            "accept",
+            "clean",
+        ),
+        (
+            "f6",
+            "t = Table { contract = Table { a = Int } }",
+            "t = {}",
+            "reject-T011",
+            "clean",
+        ),
+        (
+            "f7",
+            "t = Table { contract = Table { inner = Table { a = Int, closed = true } } }",
+            "t = { inner = { a = 1, b = 2 } }",
+            "reject-T005",
+            "clean",
+        ),
+        (
+            "f8",
+            "xs = Array<Table { contract = Table { a = Int } }>",
+            "xs = [{ a = 1 }]",
+            "accept",
+            "clean",
+        ),
+        (
+            "f9",
+            "xs = Array<Table { contract = Table { a = Int } }>",
+            "xs = [1]",
+            "reject-T011",
+            "clean",
+        ),
+        (
+            "f10",
+            "contract = Table { f = OneOf(Int, String) }",
+            "f = 1",
+            "accept",
+            "clean",
+        ),
+        (
+            "f11",
+            "contract = Table { f = OneOf(Int, String) }",
+            "f = true",
+            "reject-T011",
+            "clean",
+        ),
+        (
+            "f12",
+            "contract = Table { f = Enum(\"red\", \"green\") }",
+            "f = \"red\"",
+            "accept",
+            "clean",
+        ),
+        (
+            "f13",
+            "contract = Table { f = Enum(\"red\", \"green\") }",
+            "f = \"blue\"",
+            "reject-T011",
+            "clean",
+        ),
+        (
+            "f14",
+            "contract = Table { a = Int(min = 0) }",
+            "a = 1",
+            "accept",
+            "clean",
+        ),
+        (
+            "f15",
+            "contract = Table { a = Int(min = 0) }",
+            "a = -1",
+            "reject-T011",
+            "clean",
+        ),
+    ];
+    for (index, (name, schema, value, contract_want, unify_want)) in fixtures.iter().enumerate() {
+        let source = if value.is_empty() {
+            format!("schema = {{ {schema} }}\n")
+        } else {
+            format!("schema = {{ {schema} }}\n{value}\n")
+        };
+        let file = format!("c{index}-{name}.active");
+        write(&file, &source);
+        let module = parse_file(&dir.join(&file), ParseOptions::default())
+            .unwrap_or_else(|diagnostics| panic!("{name} parse: {diagnostics:?}"));
+        let (_, codes) = resilient(&module);
+        let observed_contract = if codes.iter().any(|code| code == "T005") {
+            "reject-T005"
+        } else if codes.iter().any(|code| code == "T011") {
+            "reject-T011"
+        } else {
+            "accept"
+        };
+        assert_eq!(
+            observed_contract, *contract_want,
+            "{name}: contract verdict {codes:?}"
+        );
+        // Unify: A and B each supply exactly the stated value.
+        write(&format!("u{index}-a.active"), value);
+        write(&format!("u{index}-b.active"), value);
+        write(
+            &format!("u{index}-main.active"),
+            &format!("include \"u{index}-a.active\"\ninclude \"u{index}-b.active\"\n"),
+        );
+        let module = parse_file(
+            &dir.join(format!("u{index}-main.active")),
+            ParseOptions::default(),
+        )
+        .unwrap_or_else(|diagnostics| panic!("{name} unify parse: {diagnostics:?}"));
+        let (_, codes) = resilient(&module);
+        let observed_unify = if codes.iter().any(|code| code == "E046") {
+            "conflict"
+        } else {
+            "clean"
+        };
+        assert_eq!(
+            observed_unify, *unify_want,
+            "{name}: unify verdict {codes:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

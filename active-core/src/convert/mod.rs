@@ -426,17 +426,33 @@ pub(crate) fn static_default(
 
 /// True when a dotted path resolves to a schema node. Used to tell a
 /// structural reference (a real field name) from authored text that
-/// merely looks like one.
+/// merely looks like one. A contract's keys are members of the owning
+/// table's path (`v|C`), so they resolve at that same path.
 pub(crate) fn schema_path_exists(module: &crate::ir::Module, path: &str) -> bool {
     let Some(mut id) = module.schema else {
         return false;
     };
     for segment in path.split('.') {
         match module.get(id) {
-            Some(crate::ir::Node::SchemaTable { fields, .. }) => match fields.get(segment) {
-                Some(next) => id = *next,
-                None => return false,
-            },
+            Some(crate::ir::Node::SchemaTable {
+                fields, contracts, ..
+            }) => {
+                let next = fields.get(segment).copied().or_else(|| {
+                    contracts
+                        .iter()
+                        .find_map(|contract| match module.get(contract.schema) {
+                            Some(crate::ir::Node::SchemaTable {
+                                fields: contract_fields,
+                                ..
+                            }) => contract_fields.get(segment).copied(),
+                            _ => None,
+                        })
+                });
+                match next {
+                    Some(next) => id = next,
+                    None => return false,
+                }
+            }
             _ => return false,
         }
     }
@@ -483,7 +499,13 @@ pub fn requires_target_exists_relative(
     let Some(parent) = field_parent_path(module, field_id) else {
         return false;
     };
-    !parent.is_empty() && schema_path_exists(module, &format!("{parent}.{target}"))
+    if parent.is_empty() {
+        // A root-level field's sibling spelling is the root path itself;
+        // a root contract field projects its keys at the root, so the same
+        // resolution (contract edges included) answers both spellings.
+        return schema_path_exists(module, target);
+    }
+    schema_path_exists(module, &format!("{parent}.{target}"))
 }
 
 /// Dotted path of the table that contains `field_id`, or `None` when the
@@ -491,9 +513,18 @@ pub fn requires_target_exists_relative(
 fn field_parent_path(module: &crate::ir::Module, field_id: crate::ir::NodeId) -> Option<String> {
     let root = module.schema?;
     let mut stack = vec![(root, String::new())];
+    // Contract edges can revisit a shared table (or, in a host-built
+    // module, a cyclic one); (node, prefix) is the visit identity because
+    // a shared node still has a distinct parent at each path.
+    let mut seen: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
     while let Some((id, prefix)) = stack.pop() {
+        if !seen.insert((id.0, prefix.clone())) {
+            continue;
+        }
         match module.get(id) {
-            Some(crate::ir::Node::SchemaTable { fields, .. }) => {
+            Some(crate::ir::Node::SchemaTable {
+                fields, contracts, ..
+            }) => {
                 for (name, child) in fields {
                     if *child == field_id {
                         return Some(prefix);
@@ -504,6 +535,11 @@ fn field_parent_path(module: &crate::ir::Module, field_id: crate::ir::NodeId) ->
                         format!("{prefix}.{name}")
                     };
                     stack.push((*child, path));
+                }
+                // A contract's fields project at the owning table's path,
+                // so a contract field's parent path is that same prefix.
+                for contract in contracts {
+                    stack.push((contract.schema, prefix.clone()));
                 }
             }
             Some(crate::ir::Node::SchemaArray { element }) => stack.push((*element, prefix)),

@@ -36,13 +36,26 @@ const MAX_SCHEMA_FORM_DEPTH: usize = 256;
 const FORM_MAGIC: &[u8] = b"active-live-schema\0";
 /// The format version. A bump is a format change. Version 2 adds the
 /// root-schema `check` rules; version 1 forms decode with no checks.
-const FORM_VERSION: u32 = 2;
+const FORM_VERSION: u32 = 3;
 /// A hostile count cannot force an allocation past this many entries.
 const MAX_FORM_ENTRIES: usize = 1_000_000;
 
 /// A schema-closure encoding failure. The caller refuses the mutation; no
 /// source text is ever used as a fallback.
 pub type ExtractError = &'static str;
+
+/// A decoded check entry carries no predicate node: `expr` is `NodeId(0)`
+/// and the span is the zero sentinel. It counts for contract identity,
+/// compatibility and generation description only; every consumer that
+/// would evaluate, footprint, owner-search or check a predicate skips it
+/// before any use of `expr`.
+pub(crate) fn is_decoded_check_sentinel(rule: &CheckRule) -> bool {
+    rule.expr == NodeId(0)
+        && rule.span.line == 0
+        && rule.span.column == 0
+        && rule.span.end_line == 0
+        && rule.span.end_column == 0
+}
 
 const T_LITERAL: u8 = 0;
 const T_ENV: u8 = 1;
@@ -63,6 +76,10 @@ const T_SCHEMA_TABLE: u8 = 16;
 const T_SCHEMA_ARRAY: u8 = 17;
 const T_SEMANTIC: u8 = 18;
 const T_REDACTED: u8 = 19;
+/// Item 9 (form >= 4): exhaustive match.
+const T_MATCH: u8 = 20;
+/// Item 12 (form >= 5): clock node.
+const T_CLOCK: u8 = 21;
 
 const V_NULL: u8 = 0;
 const V_BOOL: u8 = 1;
@@ -76,6 +93,11 @@ const V_TABLE: u8 = 8;
 const V_BLOB: u8 = 9;
 const V_REDACTED: u8 = 10;
 
+/// Extract the redacted schema-only form of a parsed module.
+///
+/// `Ok(None)` only when the document declares no schema at all. A schema
+/// expression this encoder cannot preserve is an error: the caller refuses
+/// the mutation rather than journaling something weaker.
 /// Extract the redacted schema-only form of a parsed module.
 ///
 /// `Ok(None)` only when the document declares no schema at all. A schema
@@ -106,16 +128,18 @@ pub fn extract_schema_form(
         .enumerate()
         .map(|(index, id)| (*id, index as u32))
         .collect();
+    let version = schema_form_version(module, module.schema, &order)?;
+    pre_validate_schema_form(module, profile, module.schema, &order, &indices, version)?;
 
     let mut writer = Writer::new();
     writer.raw(FORM_MAGIC);
-    writer.u32(FORM_VERSION);
+    writer.u32(version);
     {
         let count = writer.checked_count(order.len());
         writer.u32(count);
     }
     for id in &order {
-        encode_node(&mut writer, module, *id, &indices, profile)?;
+        encode_node(&mut writer, module, *id, &indices, profile, version)?;
     }
     match module.schema {
         Some(root) => {
@@ -131,7 +155,7 @@ pub fn extract_schema_form(
         writer.u32(count);
     }
     for (name, id) in named {
-        writer.text(name);
+        writer.text(&sweep(profile, name));
         writer.u32(*indices.get(id).ok_or("named schema is unreachable")?);
     }
     // Cross-field check rules are not node-closure content, but C045 compares
@@ -150,7 +174,408 @@ pub fn extract_schema_form(
         writer.text(&sweep(profile, &rule.name));
         writer.text(&sweep(profile, &rule.source));
     }
+    if version >= 3 {
+        encode_per_table_checks(
+            &mut writer,
+            module,
+            module.schema,
+            &order,
+            &indices,
+            profile,
+        )?;
+    }
     Ok(Some(writer.finish()?))
+}
+
+/// The feature-floor version actually encoded (L-P22): 2 baseline, 3 when a
+/// collected table carries contracts or a non-root table carries checks.
+fn schema_form_version(
+    module: &Module,
+    root: Option<NodeId>,
+    order: &[NodeId],
+) -> Result<u32, ExtractError> {
+    let mut version = 2;
+    for id in order {
+        // Item 9 (Match) raises 4 and Item 12 (Clock/Instant) raises 5;
+        // neither node kind exists in this item.
+        if let Some(Node::SchemaTable { contracts, .. }) = module.get(*id) {
+            if !contracts.is_empty() {
+                version = version.max(3);
+            }
+            if Some(*id) != root
+                && module
+                    .schema_checks
+                    .get(id)
+                    .is_some_and(|rules| !rules.is_empty())
+            {
+                version = version.max(3);
+            }
+        }
+    }
+    if version > FORM_VERSION {
+        return Err("schema form feature version exceeds the encoder");
+    }
+    Ok(version)
+}
+
+/// The per-table checks section (form >= 3): entries in collect-index order
+/// for collected non-root tables with non-empty checks.
+fn encode_per_table_checks(
+    writer: &mut Writer,
+    module: &Module,
+    root: Option<NodeId>,
+    order: &[NodeId],
+    indices: &HashMap<NodeId, u32>,
+    profile: &SecretProfile,
+) -> Result<(), ExtractError> {
+    let mut entries: Vec<(u32, &Vec<CheckRule>)> = Vec::new();
+    for id in order {
+        if Some(*id) == root {
+            continue;
+        }
+        if !matches!(module.get(*id), Some(Node::SchemaTable { .. })) {
+            continue;
+        }
+        if let Some(rules) = module.schema_checks.get(id) {
+            if !rules.is_empty() {
+                entries.push((index_of(*id, indices)?, rules));
+            }
+        }
+    }
+    {
+        let count = writer.checked_count(entries.len());
+        writer.u32(count);
+    }
+    for (index, rules) in entries {
+        writer.u32(index);
+        {
+            let count = writer.checked_count(rules.len());
+            writer.u32(count);
+        }
+        for rule in rules {
+            writer.text(&sweep(profile, &rule.name));
+            writer.text(&sweep(profile, &rule.source));
+        }
+    }
+    Ok(())
+}
+
+/// Encoder pre-validation (L-P22): the encoder never emits a form its own
+/// decoder refuses, and sweeping can create a refused shape from distinct
+/// originals, so this validates the swept representation before any byte.
+fn pre_validate_schema_form(
+    module: &Module,
+    profile: &SecretProfile,
+    root: Option<NodeId>,
+    order: &[NodeId],
+    indices: &HashMap<NodeId, u32>,
+    version: u32,
+) -> Result<(), ExtractError> {
+    if order.len() > MAX_FORM_ENTRIES {
+        return Err("schema form exceeds its entry ceiling");
+    }
+    if version > FORM_VERSION {
+        return Err("schema form feature version exceeds the encoder");
+    }
+    if let Some(root) = root {
+        if !matches!(module.get(root), Some(Node::SchemaTable { .. })) {
+            return Err("schema form root is not a table");
+        }
+    }
+    let mut swept_names: HashSet<String> = HashSet::new();
+    for name in module.schemas.keys() {
+        check_text(name)?;
+        let swept = sweep(profile, name);
+        if !swept_names.insert(swept) {
+            return Err("schema form has duplicate swept named schema names");
+        }
+    }
+    for id in module.schemas.values() {
+        if !matches!(module.get(*id), Some(Node::SchemaTable { .. })) {
+            return Err("schema form named schema is not a table");
+        }
+    }
+    for id in order {
+        if let Some(Node::SchemaTable {
+            fields, contracts, ..
+        }) = module.get(*id)
+        {
+            let mut swept_fields: HashSet<String> = HashSet::new();
+            for name in fields.keys() {
+                check_text(name)?;
+                if !swept_fields.insert(sweep(profile, name)) {
+                    return Err("schema form has duplicate swept field names");
+                }
+            }
+            let mut contract_ids: HashSet<u32> = HashSet::new();
+            let mut contract_keys: HashSet<String> = HashSet::new();
+            let mut swept_contract_keys: HashSet<String> = HashSet::new();
+            for contract in contracts {
+                if !contract_ids.insert(contract.schema.0) {
+                    return Err("schema form has a duplicate contract index");
+                }
+                match module.get(contract.schema) {
+                    Some(Node::SchemaTable {
+                        closed,
+                        contracts: target_contracts,
+                        ..
+                    }) => {
+                        if *closed {
+                            return Err("schema form contract root is closed");
+                        }
+                        if !target_contracts.is_empty() {
+                            return Err("schema form has a contract inside a contract");
+                        }
+                    }
+                    _ => return Err("schema form contract target is not a table"),
+                }
+                let key = crate::ir::contract_identity_key(module, contract)?;
+                if !contract_keys.insert(key) {
+                    return Err("schema form has duplicate contract identities");
+                }
+                let key = crate::ir::contract_identity_key_swept(module, contract, profile)?;
+                if !swept_contract_keys.insert(key) {
+                    return Err("schema form has duplicate swept contract identities");
+                }
+            }
+            for name in fields.keys() {
+                if !indices.contains_key(&fields[name]) {
+                    return Err("schema form field is outside the closure");
+                }
+            }
+        }
+    }
+    // Per-table checks: outside-closure entries are dropped, a collected
+    // non-root entry must be keyed by a table, and a zero-rule vec emits no
+    // entry. A root-keyed entry is the root section above.
+    for (key, rules) in &module.schema_checks {
+        if Some(*key) == root {
+            // The root check section is written from this entry; its text
+            // is authored input and gets the same NUL refusal.
+            for rule in rules {
+                check_text(&rule.name)?;
+                check_text(&rule.source)?;
+            }
+            continue;
+        }
+        if !indices.contains_key(key) {
+            continue;
+        }
+        if rules.is_empty() {
+            continue;
+        }
+        if !matches!(module.get(*key), Some(Node::SchemaTable { .. })) {
+            return Err("schema form checks are keyed by a non-table");
+        }
+        if rules.len() > MAX_FORM_ENTRIES {
+            return Err("schema form exceeds its entry ceiling");
+        }
+        for rule in rules {
+            check_text(&rule.name)?;
+            check_text(&rule.source)?;
+        }
+    }
+    for id in order {
+        validate_units(module, *id, profile)?;
+        validate_node_texts(module, *id)?;
+    }
+    validate_schema_graph(module, order)?;
+    Ok(())
+}
+
+/// Host-built text containing a NUL is not a form the decoder can rebuild.
+fn check_text(text: &str) -> Result<(), ExtractError> {
+    if text.contains('\0') {
+        return Err("schema form text contains a NUL");
+    }
+    Ok(())
+}
+
+/// Host-built text containing a NUL is not a form the decoder can rebuild;
+/// every authored string the encoder writes is checked here (the decoder's
+/// text reader is UTF-8 and would otherwise carry the NUL through).
+fn validate_node_texts(module: &Module, id: NodeId) -> Result<(), ExtractError> {
+    fn check_value(value: &crate::ir::Value) -> Result<(), ExtractError> {
+        match value {
+            crate::ir::Value::String(text) => check_text(text),
+            crate::ir::Value::Quantity(_, crate::types::Unit::Custom(text)) => check_text(text),
+            crate::ir::Value::Array(items) => {
+                for item in items {
+                    check_value(item)?;
+                }
+                Ok(())
+            }
+            crate::ir::Value::Table(map) => {
+                for (key, item) in map {
+                    check_text(key)?;
+                    check_value(item)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    match module.get(id) {
+        Some(Node::SchemaTable { fields, meta, .. }) => {
+            for key in fields.keys() {
+                check_text(key)?;
+            }
+            for text in [&meta.version, &meta.min_reader, &meta.min_writer]
+                .into_iter()
+                .flatten()
+            {
+                check_text(text)?;
+            }
+            Ok(())
+        }
+        Some(Node::SchemaField { field }) => {
+            if let crate::types::ActiveType::Enum(members) = &field.typ {
+                for member in members {
+                    check_text(member)?;
+                }
+            }
+            for text in [&field.deprecated, &field.removed_in].into_iter().flatten() {
+                check_text(text)?;
+            }
+            Ok(())
+        }
+        Some(Node::Ident(name)) => check_text(name),
+        Some(Node::Env { name, .. }) => check_text(name),
+        Some(Node::Interpolate { parts }) => {
+            for part in parts {
+                if let crate::ir::InterpPart::Literal(text) = part {
+                    check_text(text)?;
+                }
+            }
+            Ok(())
+        }
+        Some(Node::Comprehension { binder, .. }) => check_text(binder),
+        Some(Node::Table { fields }) => {
+            for key in fields.keys() {
+                check_text(key)?;
+            }
+            Ok(())
+        }
+        Some(Node::Quantity {
+            unit: crate::types::Unit::Custom(text),
+            ..
+        }) => check_text(text),
+        Some(Node::ApplyConstraint {
+            constraint: crate::types::Constraint::Enum(members),
+            ..
+        }) => {
+            for member in members {
+                check_text(member)?;
+            }
+            Ok(())
+        }
+        Some(Node::ApplyConstraint {
+            constraint: crate::types::Constraint::Pattern(text),
+            ..
+        }) => check_text(text),
+        Some(Node::ApplyConstraint {
+            constraint: crate::types::Constraint::Custom(text),
+            ..
+        }) => check_text(text),
+        Some(Node::PatchDirective { op }) => match op {
+            crate::ir::PatchOp::Set { path, .. } => check_text(path),
+            crate::ir::PatchOp::Remove { path } => check_text(path),
+            crate::ir::PatchOp::Rename { from, to } => {
+                check_text(from)?;
+                check_text(to)
+            }
+        },
+        Some(Node::Literal(value)) => check_value(value),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a quantity unit whose swept suffix differs from the original or is
+/// not a suffix the decoder can rebuild (a redacted unit is not a unit).
+fn validate_units(
+    module: &Module,
+    id: NodeId,
+    profile: &SecretProfile,
+) -> Result<(), ExtractError> {
+    fn check_unit(unit: &crate::types::Unit, profile: &SecretProfile) -> Result<(), ExtractError> {
+        let suffix = unit.suffix();
+        let swept = sweep(profile, &suffix);
+        if swept != suffix || crate::types::Unit::from_suffix(&swept).is_none() {
+            return Err("schema form unit suffix is material");
+        }
+        Ok(())
+    }
+    fn check_value(value: &crate::ir::Value, profile: &SecretProfile) -> Result<(), ExtractError> {
+        match value {
+            crate::ir::Value::Quantity(_, unit) => check_unit(unit, profile),
+            crate::ir::Value::Array(items) => {
+                for item in items {
+                    check_value(item, profile)?;
+                }
+                Ok(())
+            }
+            crate::ir::Value::Table(map) => {
+                for (key, item) in map {
+                    check_text(key)?;
+                    check_value(item, profile)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    match module.get(id) {
+        Some(Node::Quantity { unit, .. }) => check_unit(unit, profile),
+        Some(Node::Literal(value)) => check_value(value, profile),
+        _ => Ok(()),
+    }
+}
+
+/// The schema-structural graph: tables (fields + contracts), fields (OneOf
+/// branches) and arrays (element). Shared DAG nodes are legal; a back-edge is
+/// a cycle and depth beyond the form bound refuses.
+fn validate_schema_graph(module: &Module, order: &[NodeId]) -> Result<(), ExtractError> {
+    let mut color: HashMap<u32, u8> = HashMap::new();
+    for start in order {
+        if color.get(&start.0).copied() == Some(2) {
+            continue;
+        }
+        let mut stack: Vec<(NodeId, usize, bool)> = vec![(*start, 0, false)];
+        while let Some((id, depth, exiting)) = stack.pop() {
+            if exiting {
+                color.insert(id.0, 2);
+                continue;
+            }
+            match color.get(&id.0).copied() {
+                Some(1) => return Err("schema form has a cycle in the schema graph"),
+                Some(2) => continue,
+                _ => {}
+            }
+            if depth > MAX_SCHEMA_FORM_DEPTH {
+                return Err("schema is nested too deeply");
+            }
+            color.insert(id.0, 1);
+            stack.push((id, depth, true));
+            let mut children: Vec<NodeId> = Vec::new();
+            match module.get(id) {
+                Some(Node::SchemaTable {
+                    fields, contracts, ..
+                }) => {
+                    children.extend(fields.values().copied());
+                    children.extend(contracts.iter().map(|contract| contract.schema));
+                }
+                Some(Node::SchemaField { field }) => {
+                    children.extend(field.one_of.iter().copied());
+                }
+                Some(Node::SchemaArray { element }) => children.push(*element),
+                _ => {}
+            }
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1, false));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The canonical identity of a schema form: `sha256:<hex>` over the
@@ -170,6 +595,13 @@ pub fn schema_form_hash(bytes: &[u8]) -> String {
 /// The module carries only the retained schema closure: no root value tree,
 /// no bindings, no source text, no spans. Every reference is bounds-checked
 /// and trailing bytes are refused.
+/// Rebuild a module from a schema form for `compat::compare`.
+///
+/// The module carries only the retained schema closure: no root value tree,
+/// no bindings, no source text, no spans. Every reference is bounds-checked,
+/// duplicate insertions are refused, and trailing bytes are refused. A
+/// decoded form is untrusted input, never assumed encoder-shaped, so the
+/// structural validation runs after the checks sections are rebuilt.
 pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
     if bytes.len() > MAX_SCHEMA_FORM_BYTES {
         return Err("schema form exceeds its size ceiling");
@@ -188,7 +620,7 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
     }
     let mut arena: Vec<Node> = Vec::with_capacity(count);
     for _ in 0..count {
-        arena.push(decode_node(&mut reader, count)?);
+        arena.push(decode_node(&mut reader, count, version)?);
     }
     let has_root = reader.u8()?;
     let root = match has_root {
@@ -201,25 +633,42 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
     for _ in 0..named_count {
         let name = reader.text()?;
         let id = NodeId(reader.index(count)?);
-        schemas.insert(name, id);
+        if schemas.insert(name, id).is_some() {
+            return Err("schema form has a duplicate named schema");
+        }
     }
-    let mut checks = Vec::new();
+    let mut root_checks = Vec::new();
     if version >= 2 {
         let check_count = reader.count()?;
         for _ in 0..check_count {
             let name = reader.text()?;
             let source = reader.text()?;
-            checks.push(CheckRule {
-                name,
-                source,
-                expr: NodeId(0),
-                span: crate::diag::Span {
-                    line: 0,
-                    column: 0,
-                    end_line: 0,
-                    end_column: 0,
-                },
-            });
+            root_checks.push(decoded_rule(name, source));
+        }
+    }
+    let mut table_checks: Vec<(NodeId, Vec<CheckRule>)> = Vec::new();
+    if version >= 3 {
+        let entry_count = reader.count()?;
+        let mut seen = HashSet::new();
+        for _ in 0..entry_count {
+            let table = NodeId(reader.index(count)?);
+            if !seen.insert(table.0) {
+                return Err("schema form has duplicate checks entries");
+            }
+            if Some(table) == root {
+                return Err("schema form has a checks entry for the root");
+            }
+            let rule_count = reader.count()?;
+            if rule_count == 0 {
+                return Err("schema form has a zero-rule checks entry");
+            }
+            let mut rules = Vec::with_capacity(rule_count);
+            for _ in 0..rule_count {
+                let name = reader.text()?;
+                let source = reader.text()?;
+                rules.push(decoded_rule(name, source));
+            }
+            table_checks.push((table, rules));
         }
     }
     if !reader.is_empty() {
@@ -229,11 +678,89 @@ pub fn module_from_schema_form(bytes: &[u8]) -> Result<Module, ExtractError> {
     module.arena = arena;
     module.schema = root;
     module.schemas = schemas;
-    if !checks.is_empty() {
+    if !root_checks.is_empty() {
         let root = root.ok_or("schema form has checks but no root")?;
-        module.schema_checks.insert(root, checks);
+        module.schema_checks.insert(root, root_checks);
     }
+    for (table, rules) in table_checks {
+        if !matches!(module.get(table), Some(Node::SchemaTable { .. })) {
+            return Err("schema form checks entry target is not a table");
+        }
+        module.schema_checks.insert(table, rules);
+    }
+    validate_decoded_schema(&module)?;
     Ok(module)
+}
+
+/// A decoded, identity-only check rule: the name and source are the
+/// contract's; the predicate is the zero sentinel and is skipped by every
+/// consumer before any use of `expr`.
+fn decoded_rule(name: String, source: String) -> CheckRule {
+    CheckRule {
+        name,
+        source,
+        expr: NodeId(0),
+        span: crate::diag::Span {
+            line: 0,
+            column: 0,
+            end_line: 0,
+            end_column: 0,
+        },
+    }
+}
+
+/// Structural validation of a decoded form, after the checks sections are
+/// rebuilt (contract identity includes check rules).
+fn validate_decoded_schema(module: &Module) -> Result<(), ExtractError> {
+    if let Some(root) = module.schema {
+        if !matches!(module.get(root), Some(Node::SchemaTable { .. })) {
+            return Err("schema form root is not a table");
+        }
+    }
+    for id in module.schemas.values() {
+        if !matches!(module.get(*id), Some(Node::SchemaTable { .. })) {
+            return Err("schema form named schema is not a table");
+        }
+    }
+    let mut starts: Vec<NodeId> = Vec::new();
+    for (index, node) in module.arena.iter().enumerate() {
+        match node {
+            Node::SchemaTable { contracts, .. } => {
+                let mut seen_indices = HashSet::new();
+                let mut seen_keys = HashSet::new();
+                for contract in contracts {
+                    if !seen_indices.insert(contract.schema.0) {
+                        return Err("schema form has a duplicate contract index");
+                    }
+                    match module.get(contract.schema) {
+                        Some(Node::SchemaTable {
+                            closed,
+                            contracts: target_contracts,
+                            ..
+                        }) => {
+                            if *closed {
+                                return Err("schema form contract root is closed");
+                            }
+                            if !target_contracts.is_empty() {
+                                return Err("schema form has a contract inside a contract");
+                            }
+                        }
+                        _ => return Err("schema form contract target is not a table"),
+                    }
+                    let key = crate::ir::contract_identity_key(module, contract)?;
+                    if !seen_keys.insert(key) {
+                        return Err("schema form has duplicate contract identities");
+                    }
+                }
+                starts.push(NodeId(index as u32));
+            }
+            Node::SchemaField { .. } | Node::SchemaArray { .. } => {
+                starts.push(NodeId(index as u32));
+            }
+            _ => {}
+        }
+    }
+    validate_schema_graph(module, &starts)
 }
 
 /// A module with no value tree, source, or metadata: the container the
@@ -356,7 +883,12 @@ fn collect(
             }
             children.extend(field.one_of.iter().copied());
         }
-        Node::SchemaTable { fields, .. } => children.extend(fields.values().copied()),
+        Node::SchemaTable {
+            fields, contracts, ..
+        } => {
+            children.extend(fields.values().copied());
+            children.extend(contracts.iter().map(|contract| contract.schema));
+        }
         Node::SchemaArray { element } => children.push(*element),
         Node::Semantic { inner, .. } => children.push(*inner),
         Node::Literal(_) | Node::Ident(_) => {}
@@ -390,6 +922,7 @@ fn encode_node(
     id: NodeId,
     indices: &HashMap<NodeId, u32>,
     profile: &SecretProfile,
+    version: u32,
 ) -> Result<(), ExtractError> {
     let node = module
         .get(id)
@@ -535,6 +1068,7 @@ fn encode_node(
             fields,
             closed,
             meta,
+            contracts,
         } => {
             writer.u8(T_SCHEMA_TABLE);
             {
@@ -547,6 +1081,17 @@ fn encode_node(
             }
             writer.bool(*closed);
             encode_meta(writer, meta, profile);
+            if version >= 3 {
+                // Every form >= 3 table carries the contract count, so a
+                // contract-free table is four bytes longer than at form 2.
+                {
+                    let count = writer.checked_count(contracts.len());
+                    writer.u32(count);
+                }
+                for contract in contracts {
+                    writer.u32(index_of(contract.schema, indices)?);
+                }
+            }
         }
         Node::SchemaArray { element } => {
             writer.u8(T_SCHEMA_ARRAY);
@@ -832,7 +1377,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractE
     })
 }
 
-fn decode_node(reader: &mut Reader<'_>, count: usize) -> Result<Node, ExtractError> {
+fn decode_node(reader: &mut Reader<'_>, count: usize, version: u32) -> Result<Node, ExtractError> {
     Ok(match reader.u8()? {
         T_REDACTED => Node::Literal(Value::String(MARKER.to_string())),
         T_LITERAL => Node::Literal(decode_value(reader, 0)?),
@@ -973,12 +1518,32 @@ fn decode_node(reader: &mut Reader<'_>, count: usize) -> Result<Node, ExtractErr
             let mut fields = indexmap::IndexMap::with_capacity(field_count);
             for _ in 0..field_count {
                 let name = reader.text()?;
+                // A duplicate field name is refused at insertion: an
+                // IndexMap insert would overwrite and hide it from any later
+                // check.
+                if fields.contains_key(&name) {
+                    return Err("schema form has a duplicate field name");
+                }
                 fields.insert(name, NodeId(reader.index(count)?));
+            }
+            let closed = reader.bool()?;
+            let meta = decode_meta(reader)?;
+            let mut contracts = Vec::new();
+            if version >= 3 {
+                let contract_count = reader.count()?;
+                contracts.reserve(contract_count);
+                for _ in 0..contract_count {
+                    contracts.push(crate::ir::Contract {
+                        schema: NodeId(reader.index(count)?),
+                        span: None,
+                    });
+                }
             }
             Node::SchemaTable {
                 fields,
-                closed: reader.bool()?,
-                meta: decode_meta(reader)?,
+                closed,
+                meta,
+                contracts,
             }
         }
         T_SCHEMA_ARRAY => Node::SchemaArray {
@@ -993,6 +1558,8 @@ fn decode_node(reader: &mut Reader<'_>, count: usize) -> Result<Node, ExtractErr
             },
             inner: NodeId(reader.index(count)?),
         },
+        T_MATCH => return Err("schema form version does not support Match"),
+        T_CLOCK => return Err("schema form version does not support Clock"),
         _ => return Err("schema form node tag is invalid"),
     })
 }
@@ -1040,7 +1607,7 @@ fn binary_tag(op: BinOp) -> u8 {
 /// value becomes the marker; embedded occurrences are replaced at any length
 /// (schema text is contract, not arbitrary prose, and a 1-3 byte secret
 /// embedded in a pattern must not survive). Markers are opaque.
-fn sweep(profile: &SecretProfile, text: &str) -> String {
+pub(crate) fn sweep(profile: &SecretProfile, text: &str) -> String {
     if profile.exact_literals().contains_exact(text) {
         return MARKER.to_string();
     }
@@ -1328,6 +1895,51 @@ mod tests {
         let rebuilt = module_from_schema_form(&bytes).expect("rebuild");
         let rendered = format!("{rebuilt:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
+        // A host-built literal secret value follows the same rule: the
+        // value encoder substitutes V_REDACTED, and the decoder rebuilds
+        // the marker string, never the material.
+        let mut host = parser::parse(
+            "schema { token = String(default = \"x\") }\ntoken = \"x\"\n",
+            "host",
+        )
+        .expect("parse");
+        let root = host.schema.expect("root");
+        let token = match host.get(root) {
+            Some(Node::SchemaTable { fields, .. }) => *fields.get("token").expect("token"),
+            _ => panic!("root"),
+        };
+        let default = match host.get(token) {
+            Some(Node::SchemaField { field }) => field.default.expect("default slot"),
+            _ => panic!("token field"),
+        };
+        *host.get_mut(default).expect("default node") = Node::Literal(crate::Value::Secret(
+            zeroize::Zeroizing::new("hunter2".to_string()),
+        ));
+        let profile = SecretProfile::analyze(&host);
+        let bytes = extract_schema_form(&host, &profile)
+            .expect("extract")
+            .expect("form");
+        assert!(!bytes.windows(7).any(|window| window == b"hunter2"));
+        let rebuilt = module_from_schema_form(&bytes).expect("rebuild");
+        let root = rebuilt.schema.expect("root");
+        let token = match rebuilt.get(root) {
+            Some(Node::SchemaTable { fields, .. }) => *fields.get("token").expect("token"),
+            _ => panic!("rebuilt root"),
+        };
+        let default = match rebuilt.get(token) {
+            Some(Node::SchemaField { field }) => field.default.expect("default slot"),
+            _ => panic!("rebuilt token field"),
+        };
+        match rebuilt.get(default) {
+            Some(Node::Literal(crate::Value::String(text))) => {
+                assert_eq!(
+                    text,
+                    crate::secret::MARKER,
+                    "V_REDACTED decodes as the marker"
+                )
+            }
+            other => panic!("V_REDACTED decodes as the marker: {other:?}"),
+        }
     }
 
     #[test]

@@ -151,6 +151,7 @@ fn render_table_body(
     module: &Module,
     fields: &indexmap::IndexMap<String, NodeId>,
     closed: bool,
+    contracts: &[active_core::ir::Contract],
 ) -> Option<String> {
     let mut parts = Vec::new();
     if closed {
@@ -159,14 +160,55 @@ fn render_table_body(
     for (name, child) in fields {
         parts.push(format!("{name} = {}", render_node(module, *child)?));
     }
+    // L-P22: render contracts so the rendered Active schema enforces the
+    // same structural promise the generated JSON Schema carries. A table
+    // can carry several distinct conjoined contracts (cross-include
+    // merge), but the authored grammar admits one `contract` entry, so
+    // their field sets are merged. A shared key must point at the same
+    // node; otherwise the conjunction is not expressible as one entry and
+    // the schema is skipped rather than mis-rendered. Check rules and
+    // metadata have no JSON-Schema enforcement, so they are not rendered
+    // (parity, not coverage).
+    let mut merged: Vec<(&String, &NodeId)> = Vec::new();
+    for contract in contracts {
+        let Some(Node::SchemaTable {
+            fields: contract_fields,
+            ..
+        }) = module.get(contract.schema)
+        else {
+            continue;
+        };
+        for (name, child) in contract_fields {
+            match merged.iter().find(|(existing, _)| *existing == name) {
+                Some((_, existing)) if *existing == child => {}
+                Some(_) => return None,
+                None => merged.push((name, child)),
+            }
+        }
+    }
+    if !merged.is_empty() {
+        let mut contract_parts = Vec::new();
+        for (name, child) in merged {
+            contract_parts.push(format!("{name} = {}", render_node(module, *child)?));
+        }
+        parts.push(format!(
+            "contract = Table {{ {} }}",
+            contract_parts.join(", ")
+        ));
+    }
     Some(format!("{{ {} }}", parts.join(", ")))
 }
 
 fn render_node(module: &Module, id: NodeId) -> Option<String> {
     match module.get(id)? {
-        Node::SchemaTable { fields, closed, .. } => Some(format!(
+        Node::SchemaTable {
+            fields,
+            closed,
+            contracts,
+            ..
+        } => Some(format!(
             "Table {}",
-            render_table_body(module, fields, *closed)?
+            render_table_body(module, fields, *closed, contracts)?
         )),
         Node::SchemaArray { element } => Some(format!("Array<{}>", render_node(module, *element)?)),
         Node::SchemaField { field } => render_field(module, field),
@@ -239,9 +281,14 @@ fn render_field(module: &Module, field: &SchemaField) -> Option<String> {
 fn schema_source(module: &Module) -> Option<String> {
     let root = module.schema?;
     match module.get(root)? {
-        Node::SchemaTable { fields, closed, .. } => Some(format!(
+        Node::SchemaTable {
+            fields,
+            closed,
+            contracts,
+            ..
+        } => Some(format!(
             "schema = {}",
-            render_table_body(module, fields, *closed)?
+            render_table_body(module, fields, *closed, contracts)?
         )),
         _ => None,
     }
@@ -463,10 +510,30 @@ fn format_sample(format: &str) -> Option<&'static str> {
 
 fn base_value(module: &Module, id: NodeId, rng: &mut Rng) -> Option<Gen> {
     match module.get(id)? {
-        Node::SchemaTable { fields, .. } => {
+        Node::SchemaTable {
+            fields, contracts, ..
+        } => {
             let mut out = Vec::new();
             for (name, child) in fields {
                 out.push((name.clone(), base_value(module, *child, rng)?));
+            }
+            // L-P22: the generated base value satisfies the contracts too
+            // (the schema renderer emits only outer fields, so a contract
+            // key is an open-table extra there and the JSON Schema's
+            // contract branch must see it).
+            for contract in contracts {
+                if let Some(Node::SchemaTable {
+                    fields: contract_fields,
+                    ..
+                }) = module.get(contract.schema)
+                {
+                    for (name, child) in contract_fields {
+                        if out.iter().any(|(existing, _)| existing == name) {
+                            continue;
+                        }
+                        out.push((name.clone(), base_value(module, *child, rng)?));
+                    }
+                }
             }
             Some(Gen::Table(out))
         }
@@ -1308,6 +1375,67 @@ struct Batch {
     json_schema: JsonValue,
     /// (label, wire JSON, Active verdict, generated document)
     values: Vec<(String, JsonValue, bool, String)>,
+}
+
+#[test]
+fn a_conjoined_table_renders_at_most_one_contract_entry() {
+    // Two distinct conjoined contracts (cross-include merge) render as one
+    // merged `contract` entry: the authored grammar admits one, and a
+    // second would be E020.
+    let dir = std::env::temp_dir().join(format!("active-gen-conjoin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(
+        dir.join("a.active"),
+        "schema = { s = Table { contract = Table { a = Int } } }\n",
+    )
+    .expect("a");
+    std::fs::write(
+        dir.join("b.active"),
+        "schema = { s = Table { contract = Table { b = Bool } } }\n",
+    )
+    .expect("b");
+    let main = dir.join("main.active");
+    std::fs::write(
+        &main,
+        "include \"a.active\"\ninclude \"b.active\"\ns = { a = 1, b = true }\n",
+    )
+    .expect("main");
+    let module = parse_file(&main, ParseOptions::default()).expect("parse");
+    let contracts = match module.get(module.schema.expect("root")) {
+        Some(Node::SchemaTable { fields, .. }) => match module.get(*fields.get("s").expect("s")) {
+            Some(Node::SchemaTable { contracts, .. }) => contracts.clone(),
+            _ => panic!("s table"),
+        },
+        _ => panic!("root"),
+    };
+    assert_eq!(contracts.len(), 2, "two distinct conjoined contracts");
+    let source = schema_source(&module).expect("render");
+    assert_eq!(source.matches("contract = Table").count(), 1, "{source}");
+    parse(&source, "rendered").expect("the rendered schema parses");
+    // A shared key bound to two different nodes is not expressible as one
+    // entry; the renderer declines rather than mis-rendering.
+    std::fs::write(
+        dir.join("c.active"),
+        "schema = { s = Table { contract = Table { tls = Int } } }\n",
+    )
+    .expect("c");
+    std::fs::write(
+        dir.join("d.active"),
+        "schema = { s = Table { contract = Table { tls = Bool } } }\n",
+    )
+    .expect("d");
+    let clash = dir.join("clash.active");
+    std::fs::write(
+        &clash,
+        "include \"c.active\"\ninclude \"d.active\"\ns = { tls = 1 }\n",
+    )
+    .expect("clash");
+    let module = parse_file(&clash, ParseOptions::default()).expect("parse");
+    assert!(
+        schema_source(&module).is_none(),
+        "conflicting contract nodes refuse the one-entry render"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

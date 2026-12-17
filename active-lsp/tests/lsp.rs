@@ -3282,3 +3282,90 @@ fn analysis_snapshot_counts_the_expanded_module() {
         "the expansion is counted: {snapshot}"
     );
 }
+
+#[test]
+fn contract_formatter_lsp_docgen_round_trip() {
+    let source = "schema = {\n  server = Table {\n    host = String,\n    contract = Table {\n      version = \"1.0.0\",\n      tls = Bool,\n      cert = Null,\n      check { on = tls }\n    }\n  }\n}\nserver = { host = \"h\", tls = true }\n";
+    let doc = open_untitled("contract", source);
+    // LSP hover on the contract entry: the projected field types.
+    let entry_line = source.lines().nth(3).expect("contract line");
+    let entry_column = entry_line.find("contract").expect("keyword") as u32;
+    let hover = analysis::hover_at(&doc, 3, entry_column).expect("contract entry hover");
+    let lsp_types::HoverContents::Markup(content) = hover.contents else {
+        panic!("markup expected");
+    };
+    assert!(content.value.contains("contract"), "{}", content.value);
+    assert!(content.value.contains("Bool"), "{}", content.value);
+    assert!(!content.value.contains("SECRET"), "{}", content.value);
+    // LSP hover on a contract field shows its projected type.
+    let value_line = source.lines().nth(11).expect("value line");
+    let field_column = value_line.find("tls").expect("tls") as u32;
+    let hover = analysis::hover_at(&doc, 11, field_column).expect("contract field hover");
+    let lsp_types::HoverContents::Markup(content) = hover.contents else {
+        panic!("markup expected");
+    };
+    assert!(content.value.contains("tls"), "{}", content.value);
+    assert!(content.value.contains("Bool"), "{}", content.value);
+    // Formatter: the re-parsed module carries the same identities, so the
+    // contract (fields, metadata, check) round-trips.
+    let module = active_core::parse(source, "contract-fmt").expect("parse");
+    let formatted =
+        active_core::fmt::try_format(&module, active_core::Style::Brace).expect("format");
+    let reparsed = active_core::parse(&formatted, "contract-fmt2").expect("reparse");
+    let original_key =
+        active_core::ir::schema_node_key(&module, module.schema.expect("root")).expect("key");
+    let reparsed_key =
+        active_core::ir::schema_node_key(&reparsed, reparsed.schema.expect("root")).expect("key");
+    assert_eq!(original_key, reparsed_key, "formatter identity round-trip");
+    // Docgen names the contract fields (including an absent optional one)
+    // and carries the check sentence exactly once.
+    let mut engine = active_core::Engine::hermetic();
+    engine.budget.max_wall_ms = 60_000;
+    let (value, diagnostics) = engine.evaluate(&module).expect("evaluate");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let items = active_core::convert::doc::collect_items(&module, &value);
+    let markdown = active_core::convert::doc::doc_to_markdown("Contract", &items);
+    assert!(markdown.contains("tls"), "{markdown}");
+    assert!(markdown.contains("cert"), "{markdown}");
+    let sentence = "contract check rules are not represented in documentation";
+    assert_eq!(markdown.matches(sentence).count(), 1, "{markdown}");
+
+    // Whole-field redaction: a material field name renders the marker on
+    // hover and docgen, while the formatter preserves the authored text.
+    let secret_source = "s = secret(\"abc\")\nschema = { server = Table { contract = Table { xabc = Bool } } }\nserver = { xabc = true }\n";
+    let secret_doc = open_untitled("contract-secret", secret_source);
+    let secret_line = secret_source.lines().nth(2).expect("value line");
+    let secret_column = secret_line.find("xabc").expect("xabc") as u32;
+    let hover = analysis::hover_at(&secret_doc, 2, secret_column).expect("secret hover");
+    let lsp_types::HoverContents::Markup(content) = hover.contents else {
+        panic!("markup expected");
+    };
+    assert!(content.value.contains("x***SECRET***"), "{}", content.value);
+    assert!(!content.value.contains("xabc"), "{}", content.value);
+    let module = active_core::parse(secret_source, "contract-secret").expect("parse");
+    let mut engine = active_core::Engine::hermetic();
+    engine.budget.max_wall_ms = 60_000;
+    let (value, _) = engine.evaluate(&module).expect("evaluate");
+    let items = active_core::convert::doc::collect_items(&module, &value);
+    let markdown = active_core::convert::doc::doc_to_markdown("Secret", &items);
+    assert!(markdown.contains("x***SECRET***"), "{markdown}");
+    assert!(!markdown.contains("xabc"), "{markdown}");
+    let formatted =
+        active_core::fmt::try_format(&module, active_core::Style::Brace).expect("format");
+    assert!(
+        formatted.contains("xabc"),
+        "the formatter preserves source: {formatted}"
+    );
+    // A material root table name is redacted in the docgen section
+    // heading as well as the item path (whole-field rule, H3).
+    let heading_source = "s = secret(\"abc\")\nschema = { xabc = Table { contract = Table { tls = Bool } } }\nxabc = { tls = true }\n";
+    let module = active_core::parse(heading_source, "heading-secret").expect("parse");
+    let mut engine = active_core::Engine::hermetic();
+    engine.budget.max_wall_ms = 60_000;
+    let (value, diagnostics) = engine.evaluate(&module).expect("evaluate");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let items = active_core::convert::doc::collect_items(&module, &value);
+    let markdown = active_core::convert::doc::doc_to_markdown("Heading", &items);
+    assert!(!markdown.contains("xabc"), "{markdown}");
+    assert!(markdown.contains("x***SECRET***"), "{markdown}");
+}

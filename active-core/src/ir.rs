@@ -5,6 +5,7 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::convert::schema_extract::ExtractError;
 use crate::diag::{Diagnostic, Span};
 use crate::types::{ActiveType, Constraint, Unit};
 use crate::unify::PendingMerge;
@@ -820,61 +821,1193 @@ pub fn schema_node_label(module: &Module, id: NodeId) -> String {
     }
 }
 
-/// A structural key for a schema node: leaf branches include every
-/// constraint (computed slots by node id), tables include their fields,
-/// arrays include their element. Two nodes with equal keys accept the
-/// same values, so a disjunction can deduplicate them without collapsing
-/// structurally different branches.
-pub fn schema_node_key(module: &Module, id: NodeId) -> String {
-    match module.get(id) {
-        Some(Node::SchemaField { field }) => field.branch_key(module),
-        Some(Node::SchemaTable { fields, closed, .. }) => {
-            let mut parts: Vec<String> = fields
-                .iter()
-                .map(|(name, child)| format!("{name}:{}", schema_node_key(module, *child)))
-                .collect();
-            parts.sort();
-            format!("Table({closed}){{{}}}", parts.join(","))
+/// One per-table contract (L-P22): an additional schema projected onto the
+/// table that declares it. Stored on the schema table node, never on a
+/// value. An authored contract carries its span; a schema-form rebuild
+/// carries `None`.
+#[derive(Debug, Clone)]
+pub struct Contract {
+    /// The contract's schema node in the same arena.
+    pub schema: NodeId,
+    /// Source span for diagnostics (redacted rendering).
+    pub span: Option<Span>,
+}
+
+/// The three identity projections (L-P22). `Full` is the schema/contract
+/// identity, `Open` normalises every `closed` flag, and `Shape` keeps only
+/// the type skeleton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IdentityProjection {
+    Full,
+    Open,
+    Shape,
+}
+
+/// How a node is reached in an identity encoding: as a named field (name
+/// and required byte precede the tag), as an unnamed node (tag first), or
+/// as a contract-list entry (tag 29 plus a length-prefixed identity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IdentityForm {
+    Named,
+    Unnamed,
+    ContractEntry,
+}
+
+/// Emission class for a sorted identity list: a completed node emits a
+/// back-reference, an ancestor emits a cycle marker, a full node emits its
+/// payload. The order is the ruling's tie-break order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EmitClass {
+    BackRef,
+    Cycle,
+    Marker,
+    Full,
+}
+
+// Identity tag bytes (L-P22 ENCODING BOUNDS). Tag 22 is reserved for Match
+// (Item 9); no Item 8 kind may use it.
+const ID_SCHEMA_TABLE: u8 = 23;
+const ID_SCHEMA_FIELD: u8 = 24;
+const ID_SCHEMA_ARRAY: u8 = 25;
+const ID_ENUM: u8 = 26;
+const ID_SLOT: u8 = 27;
+const ID_CHECK: u8 = 28;
+const ID_CONTRACT: u8 = 29;
+const ID_METADATA: u8 = 30;
+const ID_CYCLE: u8 = 31;
+const ID_OPAQUE: u8 = 32;
+const ID_BACK_REF: u8 = 33;
+
+/// The identity marker for secret and blob material: the exact
+/// length-prefixed bytes `***SECRET***`.
+const IDENTITY_MARKER: &[u8] = b"***SECRET***";
+
+const IDENTITY_U32: &str = "contract identity exceeds the u32 encoding bound";
+const IDENTITY_ONEOF: &str = "contract identity: OneOf branch list does not match field type";
+const IDENTITY_NOT_SCHEMA: &str = "contract identity: not a schema node";
+
+/// One step of an identity encoding. The walk is an explicit work stack so
+/// a deep host-built chain cannot overflow the call stack; the stack is
+/// drained in encoding order, and the ancestor path and completed-node
+/// table are updated by the `PopAncestor` and `Register` markers.
+enum IdentityStep {
+    Node {
+        id: NodeId,
+        depth: usize,
+        form: IdentityForm,
+    },
+    U8(u8),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Text(String),
+    Authored(String),
+    Raw(Vec<u8>),
+    Marker,
+    BeginLen,
+    EndLen,
+    PopAncestor,
+    Register {
+        id: NodeId,
+        first: u32,
+    },
+}
+
+struct IdentityEncoder<'a> {
+    module: &'a Module,
+    projection: IdentityProjection,
+    out: Vec<u8>,
+    /// Nodes whose full encoding is still open, with their depth.
+    ancestors: Vec<(NodeId, usize)>,
+    /// NodeId -> byte offset of the first byte of its first full encoding.
+    completed: HashMap<NodeId, u32>,
+    /// Standalone sort keys memoised by (node, entry form) within this
+    /// invocation; a shared subtree is never re-encoded for sorting.
+    sort_keys: HashMap<(NodeId, IdentityForm), Vec<u8>>,
+    /// Length-prefix placeholders awaiting their end position.
+    lengths: Vec<usize>,
+    /// When set, every authored text component is swept with this profile
+    /// (the schema-form swept-representation pre-validation); structural
+    /// names (tags, kind/operator/unit names) are never swept.
+    sweep: Option<&'a crate::secret::SecretProfile>,
+}
+
+impl<'a> IdentityEncoder<'a> {
+    fn new(module: &'a Module, projection: IdentityProjection) -> Self {
+        Self {
+            module,
+            projection,
+            out: Vec::new(),
+            ancestors: Vec::new(),
+            completed: HashMap::new(),
+            sort_keys: HashMap::new(),
+            lengths: Vec::new(),
+            sweep: None,
         }
-        Some(Node::SchemaArray { element }) => {
-            format!("Array<{}>", schema_node_key(module, *element))
+    }
+
+    fn new_swept(
+        module: &'a Module,
+        projection: IdentityProjection,
+        profile: &'a crate::secret::SecretProfile,
+    ) -> Self {
+        let mut encoder = Self::new(module, projection);
+        encoder.sweep = Some(profile);
+        encoder
+    }
+
+    fn run(&mut self, root: NodeId, form: IdentityForm) -> Result<(), ExtractError> {
+        self.run_work(vec![IdentityStep::Node {
+            id: root,
+            depth: 0,
+            form,
+        }])
+    }
+
+    /// The sort key for an authored name in this encoder's projection:
+    /// the swept text when a sweep profile is set (the swept
+    /// representation sorts by swept name), else the exact name.
+    fn sort_text(&self, text: &str) -> String {
+        match self.sweep {
+            Some(profile) => crate::convert::schema_extract::sweep(profile, text),
+            None => text.to_string(),
         }
-        _ => "schema".to_string(),
+    }
+
+    fn run_work(&mut self, mut work: Vec<IdentityStep>) -> Result<(), ExtractError> {
+        while let Some(step) = work.pop() {
+            match step {
+                IdentityStep::Node { id, depth, form } => {
+                    self.expand_node(id, depth, form, &mut work)?;
+                }
+                IdentityStep::U8(value) => self.out.push(value),
+                IdentityStep::U32(value) => self.out.extend_from_slice(&value.to_le_bytes()),
+                IdentityStep::I64(value) => self.out.extend_from_slice(&value.to_le_bytes()),
+                IdentityStep::U64(value) => self.out.extend_from_slice(&value.to_le_bytes()),
+                IdentityStep::F64(value) => {
+                    self.out.extend_from_slice(&value.to_bits().to_le_bytes())
+                }
+                IdentityStep::Text(text) => self.write_text(&text)?,
+                IdentityStep::Authored(text) => self.write_authored(&text)?,
+                IdentityStep::Raw(bytes) => self.out.extend_from_slice(&bytes),
+                IdentityStep::Marker => self.write_marker()?,
+                IdentityStep::BeginLen => {
+                    self.lengths.push(self.out.len());
+                    self.out.extend_from_slice(&[0, 0, 0, 0]);
+                }
+                IdentityStep::EndLen => {
+                    let start = self.lengths.pop().ok_or(IDENTITY_U32)?;
+                    let length =
+                        u32::try_from(self.out.len() - start - 4).map_err(|_| IDENTITY_U32)?;
+                    self.out[start..start + 4].copy_from_slice(&length.to_le_bytes());
+                }
+                IdentityStep::PopAncestor => {
+                    self.ancestors.pop();
+                }
+                IdentityStep::Register { id, first } => {
+                    self.completed.insert(id, first);
+                }
+            }
+        }
+        // The key is a u32-length-prefixed encoding; a total beyond that
+        // bound is the pinned refusal, never a silently truncated key.
+        u32::try_from(self.out.len()).map_err(|_| IDENTITY_U32)?;
+        Ok(())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), ExtractError> {
+        let length = u32::try_from(text.len()).map_err(|_| IDENTITY_U32)?;
+        self.out.extend_from_slice(&length.to_le_bytes());
+        self.out.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+
+    fn write_authored(&mut self, text: &str) -> Result<(), ExtractError> {
+        match self.sweep {
+            Some(profile) => {
+                let swept = crate::convert::schema_extract::sweep(profile, text);
+                self.write_text(&swept)
+            }
+            None => self.write_text(text),
+        }
+    }
+
+    fn write_marker(&mut self) -> Result<(), ExtractError> {
+        let length = u32::try_from(IDENTITY_MARKER.len()).map_err(|_| IDENTITY_U32)?;
+        self.out.extend_from_slice(&length.to_le_bytes());
+        self.out.extend_from_slice(IDENTITY_MARKER);
+        Ok(())
+    }
+
+    /// Expand one node: emit a cycle marker, a back-reference, or its full
+    /// payload. `first` is the offset of the tag byte (schema nodes) or the
+    /// kind-name length prefix (every other node).
+    fn expand_node(
+        &mut self,
+        id: NodeId,
+        depth: usize,
+        form: IdentityForm,
+        work: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        let _ = form;
+        if let Some(index) = self.ancestors.iter().position(|(node, _)| *node == id) {
+            let ancestor_depth = self.ancestors[index].1;
+            return self.emit_cycle_marker(ancestor_depth, id, work);
+        }
+        // A marker-substituted node encodes its MARKER on every
+        // occurrence: it neither reads nor registers in the completed-node
+        // table (TOTAL TABLE).
+        let marker_substituted = is_marker_substituted_node(self.module, id);
+        if !marker_substituted {
+            if let Some(position) = self.completed.get(&id).copied() {
+                return self.emit_back_reference(position, id, work);
+            }
+        }
+        let Some(node) = self.module.get(id).cloned() else {
+            return Err(IDENTITY_NOT_SCHEMA);
+        };
+        let first = u32::try_from(self.out.len()).map_err(|_| IDENTITY_U32)?;
+        self.ancestors.push((id, depth));
+        let mut steps: Vec<IdentityStep> = Vec::new();
+        match node {
+            Node::SchemaTable {
+                fields,
+                closed,
+                meta,
+                contracts,
+            } => {
+                steps.push(IdentityStep::U8(ID_SCHEMA_TABLE));
+                if self.projection == IdentityProjection::Shape {
+                    let mut names: Vec<(String, &String, &NodeId)> = fields
+                        .iter()
+                        .map(|(name, child)| (self.sort_text(name), name, child))
+                        .collect();
+                    names.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+                    let count = u32::try_from(names.len()).map_err(|_| IDENTITY_U32)?;
+                    steps.push(IdentityStep::U32(count));
+                    for (_, name, child) in names {
+                        steps.push(IdentityStep::Authored((*name).clone()));
+                        steps.push(IdentityStep::Node {
+                            id: *child,
+                            depth: depth + 1,
+                            form: IdentityForm::Unnamed,
+                        });
+                    }
+                } else {
+                    let closed_byte = if self.projection == IdentityProjection::Open {
+                        false
+                    } else {
+                        closed
+                    };
+                    steps.push(IdentityStep::U8(u8::from(closed_byte)));
+                    steps.push(IdentityStep::U8(ID_METADATA));
+                    push_optional_text(&mut steps, meta.version.as_deref());
+                    push_optional_text(&mut steps, meta.min_reader.as_deref());
+                    push_optional_text(&mut steps, meta.min_writer.as_deref());
+                    let rules = self
+                        .module
+                        .schema_checks
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let count = u32::try_from(rules.len()).map_err(|_| IDENTITY_U32)?;
+                    steps.push(IdentityStep::U32(count));
+                    for rule in rules {
+                        steps.push(IdentityStep::U8(ID_CHECK));
+                        steps.push(IdentityStep::Authored(rule.name));
+                        steps.push(IdentityStep::Authored(rule.source));
+                    }
+                    self.push_contract_steps(&contracts, depth, &mut steps)?;
+                    let mut names: Vec<(String, &String, &NodeId)> = fields
+                        .iter()
+                        .map(|(name, child)| (self.sort_text(name), name, child))
+                        .collect();
+                    names.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+                    let count = u32::try_from(names.len()).map_err(|_| IDENTITY_U32)?;
+                    steps.push(IdentityStep::U32(count));
+                    for (_, name, child) in names {
+                        steps.push(IdentityStep::Authored((*name).clone()));
+                        steps.push(IdentityStep::U8(u8::from(identity_required(
+                            self.module,
+                            *child,
+                        ))));
+                        steps.push(IdentityStep::Node {
+                            id: *child,
+                            depth: depth + 1,
+                            form: IdentityForm::Named,
+                        });
+                    }
+                }
+            }
+            Node::SchemaField { field } => {
+                let has_branches = !field.one_of.is_empty();
+                if matches!(field.typ, ActiveType::OneOf) != has_branches {
+                    return Err(IDENTITY_ONEOF);
+                }
+                steps.push(IdentityStep::U8(ID_SCHEMA_FIELD));
+                if self.projection == IdentityProjection::Shape {
+                    steps.push(IdentityStep::Text(shape_kind_name(&field.typ).to_string()));
+                    if has_branches {
+                        let order = self.sorted_schema_list(&field.one_of)?;
+                        let count = u32::try_from(order.len()).map_err(|_| IDENTITY_U32)?;
+                        steps.push(IdentityStep::U32(count));
+                        for branch in order {
+                            steps.push(IdentityStep::Node {
+                                id: branch,
+                                depth: depth + 1,
+                                form: IdentityForm::Unnamed,
+                            });
+                        }
+                    }
+                } else {
+                    self.push_active_type_steps(&field, depth, &mut steps)?;
+                    // The fixed fourteen-slot list already carries
+                    // deprecated and removed_in; they are not re-emitted.
+                    self.push_slot_steps(&field, depth, &mut steps);
+                }
+            }
+            Node::SchemaArray { element } => {
+                steps.push(IdentityStep::U8(ID_SCHEMA_ARRAY));
+                steps.push(IdentityStep::Node {
+                    id: element,
+                    depth: depth + 1,
+                    form: IdentityForm::Unnamed,
+                });
+            }
+            Node::Literal(value) => {
+                steps.push(IdentityStep::Text("Literal".to_string()));
+                steps.push(IdentityStep::BeginLen);
+                push_value_steps(&value, &mut steps, self.sweep)?;
+                steps.push(IdentityStep::EndLen);
+            }
+            Node::Env { name, default } => {
+                steps.push(IdentityStep::Text("Env".to_string()));
+                steps.push(IdentityStep::Authored(name));
+                steps.push(IdentityStep::U8(u8::from(default.is_some())));
+                if let Some(child) = default {
+                    steps.push(IdentityStep::BeginLen);
+                    steps.push(IdentityStep::Node {
+                        id: child,
+                        depth: depth + 1,
+                        form: IdentityForm::Unnamed,
+                    });
+                    steps.push(IdentityStep::EndLen);
+                }
+            }
+            Node::Secret { .. } => {
+                steps.push(IdentityStep::Text("Secret".to_string()));
+                steps.push(IdentityStep::Marker);
+            }
+            Node::ContentAddressed { media_type, data } => {
+                steps.push(IdentityStep::Text("ContentAddressed".to_string()));
+                self.push_content_slot(media_type, depth, &mut steps)?;
+                self.push_content_slot(data, depth, &mut steps)?;
+            }
+            Node::Ref(target) => {
+                steps.push(IdentityStep::Text("Ref".to_string()));
+                steps.push(IdentityStep::BeginLen);
+                steps.push(IdentityStep::Node {
+                    id: target,
+                    depth: depth + 1,
+                    form: IdentityForm::Unnamed,
+                });
+                steps.push(IdentityStep::EndLen);
+            }
+            Node::Ident(name) => {
+                steps.push(IdentityStep::Text("Ident".to_string()));
+                steps.push(IdentityStep::Authored(name));
+            }
+            Node::Interpolate { parts } => {
+                steps.push(IdentityStep::Text("Interpolate".to_string()));
+                let count = u32::try_from(parts.len()).map_err(|_| IDENTITY_U32)?;
+                steps.push(IdentityStep::U32(count));
+                for part in parts {
+                    match part {
+                        InterpPart::Literal(text) => {
+                            steps.push(IdentityStep::U8(0));
+                            steps.push(IdentityStep::Authored(text));
+                        }
+                        InterpPart::Expr(child) => {
+                            steps.push(IdentityStep::U8(1));
+                            steps.push(IdentityStep::BeginLen);
+                            steps.push(IdentityStep::Node {
+                                id: child,
+                                depth: depth + 1,
+                                form: IdentityForm::Unnamed,
+                            });
+                            steps.push(IdentityStep::EndLen);
+                        }
+                    }
+                }
+            }
+            Node::Binary { op, lhs, rhs } => {
+                steps.push(IdentityStep::Text("Binary".to_string()));
+                steps.push(IdentityStep::Text(format!("{op:?}")));
+                push_child(&mut steps, lhs, depth);
+                push_child(&mut steps, rhs, depth);
+            }
+            Node::Unary { op, expr } => {
+                steps.push(IdentityStep::Text("Unary".to_string()));
+                steps.push(IdentityStep::Text(format!("{op:?}")));
+                push_child(&mut steps, expr, depth);
+            }
+            Node::Array { elements } => {
+                steps.push(IdentityStep::Text("Array".to_string()));
+                let count = u32::try_from(elements.len()).map_err(|_| IDENTITY_U32)?;
+                steps.push(IdentityStep::U32(count));
+                for element in elements {
+                    push_child(&mut steps, element, depth);
+                }
+            }
+            Node::Comprehension {
+                element,
+                binder,
+                source,
+            } => {
+                steps.push(IdentityStep::Text("Comprehension".to_string()));
+                push_child(&mut steps, element, depth);
+                steps.push(IdentityStep::Authored(binder));
+                push_child(&mut steps, source, depth);
+            }
+            Node::Table { fields } => {
+                steps.push(IdentityStep::Text("Table".to_string()));
+                self.push_table_value_steps(&fields, depth, &mut steps)?;
+            }
+            Node::Quantity { value, unit } => {
+                steps.push(IdentityStep::Text("Quantity".to_string()));
+                push_child(&mut steps, value, depth);
+                steps.push(IdentityStep::Text(unit_variant_name(&unit).to_string()));
+                if let Unit::Custom(text) = &unit {
+                    steps.push(IdentityStep::Authored(text.clone()));
+                }
+            }
+            Node::ApplyConstraint { target, constraint } => {
+                steps.push(IdentityStep::Text("ApplyConstraint".to_string()));
+                push_child(&mut steps, target, depth);
+                push_constraint_steps(&constraint, &mut steps)?;
+            }
+            Node::PatchDirective { op } => {
+                steps.push(IdentityStep::Text("PatchDirective".to_string()));
+                match op {
+                    PatchOp::Set { path, value } => {
+                        steps.push(IdentityStep::Text("Set".to_string()));
+                        steps.push(IdentityStep::Authored(path));
+                        push_child(&mut steps, value, depth);
+                    }
+                    PatchOp::Remove { path } => {
+                        steps.push(IdentityStep::Text("Remove".to_string()));
+                        steps.push(IdentityStep::Authored(path));
+                    }
+                    PatchOp::Rename { from, to } => {
+                        steps.push(IdentityStep::Text("Rename".to_string()));
+                        steps.push(IdentityStep::Authored(from));
+                        steps.push(IdentityStep::Authored(to));
+                    }
+                }
+            }
+            Node::Semantic { tag, inner } => {
+                steps.push(IdentityStep::Text("Semantic".to_string()));
+                steps.push(IdentityStep::Text(format!("{tag:?}")));
+                push_child(&mut steps, inner, depth);
+            }
+        }
+        if !marker_substituted {
+            steps.push(IdentityStep::Register { id, first });
+        }
+        steps.push(IdentityStep::PopAncestor);
+        for step in steps.into_iter().rev() {
+            work.push(step);
+        }
+        Ok(())
+    }
+
+    fn emit_cycle_marker(
+        &self,
+        ancestor_depth: usize,
+        ancestor: NodeId,
+        work: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        let depth = u32::try_from(ancestor_depth).map_err(|_| IDENTITY_U32)?;
+        // The work stack pops the last push first: push the depth, then
+        // the tag, so the tag byte is emitted first.
+        work.push(IdentityStep::U32(depth));
+        if is_schema_kind(self.module, ancestor) {
+            work.push(IdentityStep::U8(ID_CYCLE));
+        } else {
+            work.push(IdentityStep::Text("Cycle".to_string()));
+        }
+        Ok(())
+    }
+
+    fn emit_back_reference(
+        &self,
+        position: u32,
+        current: NodeId,
+        work: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        work.push(IdentityStep::U32(position));
+        work.push(IdentityStep::U32(4));
+        if is_schema_kind(self.module, current) {
+            work.push(IdentityStep::U8(ID_BACK_REF));
+        } else {
+            work.push(IdentityStep::Text("BackRef".to_string()));
+        }
+        Ok(())
+    }
+
+    fn emit_class(&self, id: NodeId) -> EmitClass {
+        if self.completed.contains_key(&id) {
+            EmitClass::BackRef
+        } else if self.ancestors.iter().any(|(node, _)| *node == id) {
+            EmitClass::Cycle
+        } else if is_marker_substituted_node(self.module, id) {
+            EmitClass::Marker
+        } else {
+            EmitClass::Full
+        }
+    }
+
+    /// A standalone sort key: a fresh invocation at depth 0 with an empty
+    /// ancestor path and completed-node table, in the same projection. The
+    /// value is memoised so a shared subtree is never re-encoded.
+    fn standalone_key(&mut self, id: NodeId, form: IdentityForm) -> Result<Vec<u8>, ExtractError> {
+        let key = (id, form);
+        if let Some(bytes) = self.sort_keys.get(&key) {
+            return Ok(bytes.clone());
+        }
+        let mut fresh = IdentityEncoder::new(self.module, self.projection);
+        fresh.run(id, form)?;
+        let bytes = fresh.out;
+        self.sort_keys.insert(key, bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Schema-node list in identity order (OneOf branches in open/shape,
+    /// contracts everywhere): standalone key bytes, then source order.
+    fn sorted_schema_list(&mut self, ids: &[NodeId]) -> Result<Vec<NodeId>, ExtractError> {
+        let mut entries: Vec<(EmitClass, Vec<u8>, usize, NodeId)> = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            let class = self.emit_class(*id);
+            let key = self.standalone_key(*id, IdentityForm::Unnamed)?;
+            entries.push((class, key, index, *id));
+        }
+        entries.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        Ok(entries.into_iter().map(|(_, _, _, id)| id).collect())
+    }
+
+    fn push_contract_steps(
+        &mut self,
+        contracts: &[Contract],
+        depth: usize,
+        steps: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        let mut entries: Vec<(EmitClass, Vec<u8>, usize)> = Vec::new();
+        for (index, contract) in contracts.iter().enumerate() {
+            if !matches!(
+                self.module.get(contract.schema),
+                Some(Node::SchemaTable { .. })
+            ) {
+                return Err(IDENTITY_NOT_SCHEMA);
+            }
+            let class = self.emit_class(contract.schema);
+            let key = self.standalone_key(contract.schema, IdentityForm::ContractEntry)?;
+            entries.push((class, key, index));
+        }
+        entries.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        let count = u32::try_from(contracts.len()).map_err(|_| IDENTITY_U32)?;
+        steps.push(IdentityStep::U32(count));
+        for (_, _, index) in entries {
+            steps.push(IdentityStep::U8(ID_CONTRACT));
+            steps.push(IdentityStep::BeginLen);
+            steps.push(IdentityStep::Node {
+                id: contracts[index].schema,
+                depth: depth + 1,
+                form: IdentityForm::ContractEntry,
+            });
+            steps.push(IdentityStep::EndLen);
+        }
+        Ok(())
+    }
+
+    fn push_active_type_steps(
+        &mut self,
+        field: &SchemaField,
+        depth: usize,
+        steps: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        match &field.typ {
+            ActiveType::Null => steps.push(IdentityStep::Text("Null".to_string())),
+            ActiveType::Bool => steps.push(IdentityStep::Text("Bool".to_string())),
+            ActiveType::Int => steps.push(IdentityStep::Text("Int".to_string())),
+            ActiveType::Float => steps.push(IdentityStep::Text("Float".to_string())),
+            ActiveType::String => steps.push(IdentityStep::Text("String".to_string())),
+            ActiveType::Duration => steps.push(IdentityStep::Text("Duration".to_string())),
+            ActiveType::Bytes => steps.push(IdentityStep::Text("Bytes".to_string())),
+            ActiveType::Secret => steps.push(IdentityStep::Text("Secret".to_string())),
+            ActiveType::Blob => steps.push(IdentityStep::Text("Blob".to_string())),
+            ActiveType::Any => steps.push(IdentityStep::Text("Any".to_string())),
+            ActiveType::Table { closed } => {
+                steps.push(IdentityStep::Text("Table".to_string()));
+                let closed_byte = if self.projection == IdentityProjection::Open {
+                    false
+                } else {
+                    *closed
+                };
+                steps.push(IdentityStep::U8(u8::from(closed_byte)));
+            }
+            ActiveType::Enum(members) => {
+                steps.push(IdentityStep::Text("Enum".to_string()));
+                steps.push(IdentityStep::U8(ID_ENUM));
+                let count = u32::try_from(members.len()).map_err(|_| IDENTITY_U32)?;
+                steps.push(IdentityStep::U32(count));
+                for member in members {
+                    steps.push(IdentityStep::Authored(member.clone()));
+                }
+            }
+            ActiveType::OneOf => {
+                if field.one_of.is_empty() {
+                    return Err(IDENTITY_ONEOF);
+                }
+                steps.push(IdentityStep::Text("OneOf".to_string()));
+                let order = if self.projection == IdentityProjection::Full {
+                    field.one_of.clone()
+                } else {
+                    self.sorted_schema_list(&field.one_of)?
+                };
+                let count = u32::try_from(order.len()).map_err(|_| IDENTITY_U32)?;
+                steps.push(IdentityStep::U32(count));
+                for branch in order {
+                    steps.push(IdentityStep::Node {
+                        id: branch,
+                        depth: depth + 1,
+                        form: IdentityForm::Unnamed,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_slot_steps(&self, field: &SchemaField, depth: usize, steps: &mut Vec<IdentityStep>) {
+        let node_slots = [
+            field.min,
+            field.max,
+            field.min_len,
+            field.max_len,
+            field.pattern,
+            field.format,
+            field.description,
+            field.enum_descriptions,
+            field.requires,
+            field.default,
+            field.blob_media_type,
+            field.blob_max_size,
+        ];
+        for slot in node_slots {
+            steps.push(IdentityStep::U8(ID_SLOT));
+            steps.push(IdentityStep::U8(u8::from(slot.is_some())));
+            if let Some(child) = slot {
+                steps.push(IdentityStep::U8(ID_OPAQUE));
+                steps.push(IdentityStep::U8(1));
+                steps.push(IdentityStep::BeginLen);
+                steps.push(IdentityStep::Node {
+                    id: child,
+                    depth: depth + 1,
+                    form: IdentityForm::Unnamed,
+                });
+                steps.push(IdentityStep::EndLen);
+            }
+        }
+        steps.push(IdentityStep::U8(ID_SLOT));
+        steps.push(IdentityStep::U8(u8::from(field.deprecated.is_some())));
+        if let Some(reason) = &field.deprecated {
+            steps.push(IdentityStep::Authored(reason.clone()));
+        }
+        steps.push(IdentityStep::U8(ID_SLOT));
+        steps.push(IdentityStep::U8(u8::from(field.removed_in.is_some())));
+        if let Some(schedule) = &field.removed_in {
+            steps.push(IdentityStep::Authored(schedule.clone()));
+        }
+    }
+
+    fn push_content_slot(
+        &self,
+        child: NodeId,
+        depth: usize,
+        steps: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        if self.subtree_contains_secret(child)? {
+            steps.push(IdentityStep::U32(16));
+            steps.push(IdentityStep::Marker);
+        } else {
+            steps.push(IdentityStep::BeginLen);
+            steps.push(IdentityStep::Node {
+                id: child,
+                depth: depth + 1,
+                form: IdentityForm::Unnamed,
+            });
+            steps.push(IdentityStep::EndLen);
+        }
+        Ok(())
+    }
+
+    fn push_table_value_steps(
+        &self,
+        fields: &IndexMap<String, NodeId>,
+        depth: usize,
+        steps: &mut Vec<IdentityStep>,
+    ) -> Result<(), ExtractError> {
+        let mut entries: Vec<(String, &String, &NodeId)> = fields
+            .iter()
+            .map(|(name, child)| (self.sort_text(name), name, child))
+            .collect();
+        entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        let count = u32::try_from(entries.len()).map_err(|_| IDENTITY_U32)?;
+        steps.push(IdentityStep::U32(count));
+        for (_, name, child) in entries {
+            steps.push(IdentityStep::Authored((*name).clone()));
+            steps.push(IdentityStep::BeginLen);
+            steps.push(IdentityStep::Node {
+                id: *child,
+                depth: depth + 1,
+                form: IdentityForm::Unnamed,
+            });
+            steps.push(IdentityStep::EndLen);
+        }
+        Ok(())
+    }
+
+    /// Structural containment: a child subtree is or contains a `Secret`
+    /// node, a literal `Value::Secret`, or a tainted-blob literal. The walk
+    /// is iterative with a visited set, so a cyclic or shared subtree
+    /// terminates and is walked once.
+    fn subtree_contains_secret(&self, root: NodeId) -> Result<bool, ExtractError> {
+        let mut stack = vec![root];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(node) = self.module.get(id) else {
+                return Err(IDENTITY_NOT_SCHEMA);
+            };
+            match node {
+                Node::Secret { .. } => return Ok(true),
+                Node::Literal(value) => {
+                    if value_contains_secret(value) {
+                        return Ok(true);
+                    }
+                }
+                Node::Env { default, .. } => {
+                    if let Some(child) = default {
+                        stack.push(*child);
+                    }
+                }
+                Node::ContentAddressed { media_type, data } => {
+                    stack.push(*media_type);
+                    stack.push(*data);
+                }
+                Node::Ref(target) => stack.push(*target),
+                Node::Interpolate { parts } => {
+                    for part in parts {
+                        if let InterpPart::Expr(child) = part {
+                            stack.push(*child);
+                        }
+                    }
+                }
+                Node::Binary { lhs, rhs, .. } => {
+                    stack.push(*lhs);
+                    stack.push(*rhs);
+                }
+                Node::Unary { expr, .. } => stack.push(*expr),
+                Node::Array { elements } => stack.extend(elements.iter().copied()),
+                Node::Comprehension {
+                    element, source, ..
+                } => {
+                    stack.push(*element);
+                    stack.push(*source);
+                }
+                Node::Table { fields } => stack.extend(fields.values().copied()),
+                Node::Quantity { value, .. } => stack.push(*value),
+                Node::ApplyConstraint { target, .. } => stack.push(*target),
+                Node::PatchDirective { op } => {
+                    if let PatchOp::Set { value, .. } = op {
+                        stack.push(*value);
+                    }
+                }
+                Node::SchemaField { field } => {
+                    for slot in [
+                        field.min,
+                        field.max,
+                        field.min_len,
+                        field.max_len,
+                        field.pattern,
+                        field.format,
+                        field.description,
+                        field.enum_descriptions,
+                        field.requires,
+                        field.default,
+                        field.blob_media_type,
+                        field.blob_max_size,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        stack.push(slot);
+                    }
+                    stack.extend(field.one_of.iter().copied());
+                }
+                Node::SchemaTable { fields, .. } => {
+                    stack.extend(fields.values().copied());
+                    if let Some(rules) = self.module.schema_checks.get(&id) {
+                        for rule in rules {
+                            if !crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                                stack.push(rule.expr);
+                            }
+                        }
+                    }
+                }
+                Node::SchemaArray { element } => stack.push(*element),
+                Node::Semantic { inner, .. } => stack.push(*inner),
+                Node::Ident(_) => {}
+            }
+        }
+        Ok(false)
     }
 }
 
-/// The structural key of a schema node with every table's `closed` flag
-/// ignored (L-P11). Two disjunction branches with equal open keys differ
-/// only in closedness, so the compatibility check can pair them and
-/// report one close/open change (C046) instead of a removed branch.
-pub(crate) fn schema_node_key_open(module: &Module, id: NodeId) -> String {
-    match module.get(id) {
-        Some(Node::SchemaField { field }) if field.one_of.is_empty() => field.branch_key(module),
-        Some(Node::SchemaField { field }) => {
-            // Rebuild the type label from the branches with their closed
-            // flags normalized, and keep the field's own arguments. A pure
-            // nested close/open therefore compares equal.
-            let mut parts: Vec<String> = field
-                .one_of
-                .iter()
-                .map(|branch| schema_node_key_open(module, *branch))
-                .collect();
-            parts.sort();
-            format!("OneOf({}){}", parts.join(","), field.arguments_key(module))
-        }
-        Some(Node::SchemaTable { fields, .. }) => {
-            let mut parts: Vec<String> = fields
-                .iter()
-                .map(|(name, child)| format!("{name}:{}", schema_node_key_open(module, *child)))
-                .collect();
-            parts.sort();
-            format!("Table{{{}}}", parts.join(","))
-        }
-        Some(Node::SchemaArray { element }) => {
-            format!("Array<{}>", schema_node_key_open(module, *element))
-        }
-        _ => "schema".to_string(),
+fn push_child(steps: &mut Vec<IdentityStep>, child: NodeId, depth: usize) {
+    steps.push(IdentityStep::BeginLen);
+    steps.push(IdentityStep::Node {
+        id: child,
+        depth: depth + 1,
+        form: IdentityForm::Unnamed,
+    });
+    steps.push(IdentityStep::EndLen);
+}
+
+fn push_optional_text(steps: &mut Vec<IdentityStep>, value: Option<&str>) {
+    steps.push(IdentityStep::U8(u8::from(value.is_some())));
+    if let Some(text) = value {
+        steps.push(IdentityStep::Authored(text.to_string()));
     }
+}
+
+fn push_constraint_steps(
+    constraint: &Constraint,
+    steps: &mut Vec<IdentityStep>,
+) -> Result<(), ExtractError> {
+    match constraint {
+        Constraint::MinMax { min, max } => {
+            steps.push(IdentityStep::Text("MinMax".to_string()));
+            steps.push(IdentityStep::U8(u8::from(min.is_some())));
+            if let Some(value) = min {
+                steps.push(IdentityStep::I64(*value));
+            }
+            steps.push(IdentityStep::U8(u8::from(max.is_some())));
+            if let Some(value) = max {
+                steps.push(IdentityStep::I64(*value));
+            }
+        }
+        Constraint::Enum(members) => {
+            steps.push(IdentityStep::Text("Enum".to_string()));
+            let count = u32::try_from(members.len()).map_err(|_| IDENTITY_U32)?;
+            steps.push(IdentityStep::U32(count));
+            for member in members {
+                steps.push(IdentityStep::Authored(member.clone()));
+            }
+        }
+        Constraint::Pattern(pattern) => {
+            steps.push(IdentityStep::Text("Pattern".to_string()));
+            steps.push(IdentityStep::Authored(pattern.clone()));
+        }
+        Constraint::Odd => steps.push(IdentityStep::Text("Odd".to_string())),
+        Constraint::Custom(text) => {
+            steps.push(IdentityStep::Text("Custom".to_string()));
+            steps.push(IdentityStep::Authored(text.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn push_value_steps(
+    value: &Value,
+    steps: &mut Vec<IdentityStep>,
+    sweep: Option<&crate::secret::SecretProfile>,
+) -> Result<(), ExtractError> {
+    match value {
+        Value::Null => steps.push(IdentityStep::Text("Null".to_string())),
+        Value::Bool(flag) => {
+            steps.push(IdentityStep::Text("Bool".to_string()));
+            steps.push(IdentityStep::U8(u8::from(*flag)));
+        }
+        Value::Int(number) => {
+            steps.push(IdentityStep::Text("Int".to_string()));
+            steps.push(IdentityStep::I64(*number));
+        }
+        Value::Float(number) => {
+            steps.push(IdentityStep::Text("Float".to_string()));
+            steps.push(IdentityStep::F64(*number));
+        }
+        Value::String(text) => {
+            steps.push(IdentityStep::Text("String".to_string()));
+            steps.push(IdentityStep::Authored(text.clone()));
+        }
+        Value::DurationMs(ms) => {
+            steps.push(IdentityStep::Text("DurationMs".to_string()));
+            steps.push(IdentityStep::U64(*ms));
+        }
+        Value::Quantity(number, unit) => {
+            steps.push(IdentityStep::Text("Quantity".to_string()));
+            steps.push(IdentityStep::F64(*number));
+            steps.push(IdentityStep::Text(unit_variant_name(unit).to_string()));
+            if let Unit::Custom(text) = unit {
+                steps.push(IdentityStep::Authored(text.clone()));
+            }
+        }
+        Value::Array(items) => {
+            steps.push(IdentityStep::Text("Array".to_string()));
+            let count = u32::try_from(items.len()).map_err(|_| IDENTITY_U32)?;
+            steps.push(IdentityStep::U32(count));
+            for item in items {
+                steps.push(IdentityStep::BeginLen);
+                push_value_steps(item, steps, sweep)?;
+                steps.push(IdentityStep::EndLen);
+            }
+        }
+        Value::Table(map) => {
+            steps.push(IdentityStep::Text("Table".to_string()));
+            let mut entries: Vec<(String, &String, &Value)> = map
+                .iter()
+                .map(|(key, item)| (authored_sort_text(key, sweep), key, item))
+                .collect();
+            entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+            let count = u32::try_from(entries.len()).map_err(|_| IDENTITY_U32)?;
+            steps.push(IdentityStep::U32(count));
+            for (_, key, item) in entries {
+                steps.push(IdentityStep::Authored((*key).clone()));
+                steps.push(IdentityStep::BeginLen);
+                push_value_steps(item, steps, sweep)?;
+                steps.push(IdentityStep::EndLen);
+            }
+        }
+        Value::Secret(_) => {
+            steps.push(IdentityStep::Text("Secret".to_string()));
+            steps.push(IdentityStep::Marker);
+        }
+        Value::Blob {
+            hash,
+            size,
+            tainted,
+            media_type,
+            payload,
+        } => {
+            steps.push(IdentityStep::Text("Blob".to_string()));
+            if *tainted {
+                steps.push(IdentityStep::Marker);
+            } else {
+                steps.push(IdentityStep::Authored(media_type.clone()));
+            }
+            steps.push(IdentityStep::U64(*size));
+            steps.push(IdentityStep::U8(u8::from(*tainted)));
+            steps.push(IdentityStep::U8(u8::from(payload.is_some())));
+            if *tainted {
+                steps.push(IdentityStep::Marker);
+            } else {
+                steps.push(IdentityStep::Raw(hash.to_vec()));
+            }
+            steps.push(IdentityStep::Marker);
+        }
+    }
+    Ok(())
+}
+
+/// A node whose identity occurrence is substituted by MARKER: a `Secret`
+/// node or a secret/tainted-blob literal. Such an occurrence neither
+/// registers in nor reads the completed-node table (TOTAL TABLE).
+fn is_marker_substituted_node(module: &Module, id: NodeId) -> bool {
+    match module.get(id) {
+        Some(Node::Secret { .. }) => true,
+        Some(Node::Literal(Value::Secret(_))) => true,
+        Some(Node::Literal(Value::Blob { tainted, .. })) => *tainted,
+        _ => false,
+    }
+}
+
+/// The sort key for an authored name under an optional sweep profile.
+fn authored_sort_text(text: &str, sweep: Option<&crate::secret::SecretProfile>) -> String {
+    match sweep {
+        Some(profile) => crate::convert::schema_extract::sweep(profile, text),
+        None => text.to_string(),
+    }
+}
+
+fn value_contains_secret(value: &Value) -> bool {
+    match value {
+        Value::Secret(_) => true,
+        Value::Blob { tainted, .. } => *tainted,
+        Value::Array(items) => items.iter().any(value_contains_secret),
+        Value::Table(map) => map.values().any(value_contains_secret),
+        _ => false,
+    }
+}
+
+fn is_schema_kind(module: &Module, id: NodeId) -> bool {
+    matches!(
+        module.get(id),
+        Some(Node::SchemaTable { .. } | Node::SchemaField { .. } | Node::SchemaArray { .. })
+    )
+}
+
+fn identity_required(module: &Module, id: NodeId) -> bool {
+    match module.get(id) {
+        Some(Node::SchemaField { field }) => {
+            !matches!(field.typ, ActiveType::Null)
+                && crate::convert::static_default(module, field).is_none()
+        }
+        _ => true,
+    }
+}
+
+fn shape_kind_name(typ: &ActiveType) -> &'static str {
+    match typ {
+        ActiveType::Enum(_) => "Enum",
+        ActiveType::Table { .. } => "Table",
+        ActiveType::OneOf => "OneOf",
+        ActiveType::Null => "Null",
+        ActiveType::Bool => "Bool",
+        ActiveType::Int => "Int",
+        ActiveType::Float => "Float",
+        ActiveType::String => "String",
+        ActiveType::Duration => "Duration",
+        ActiveType::Bytes => "Bytes",
+        ActiveType::Secret => "Secret",
+        ActiveType::Blob => "Blob",
+        ActiveType::Any => "Any",
+    }
+}
+
+fn unit_variant_name(unit: &Unit) -> &'static str {
+    match unit {
+        Unit::Nanoseconds => "Nanoseconds",
+        Unit::Microseconds => "Microseconds",
+        Unit::Milliseconds => "Milliseconds",
+        Unit::Seconds => "Seconds",
+        Unit::Minutes => "Minutes",
+        Unit::Hours => "Hours",
+        Unit::Days => "Days",
+        Unit::Weeks => "Weeks",
+        Unit::Bytes => "Bytes",
+        Unit::Kibibytes => "Kibibytes",
+        Unit::Mebibytes => "Mebibytes",
+        Unit::Gibibytes => "Gibibytes",
+        Unit::Tebibytes => "Tebibytes",
+        Unit::Pebibytes => "Pebibytes",
+        Unit::Exbibytes => "Exbibytes",
+        Unit::Kilobytes => "Kilobytes",
+        Unit::Megabytes => "Megabytes",
+        Unit::Gigabytes => "Gigabytes",
+        Unit::Terabytes => "Terabytes",
+        Unit::PerSecond => "PerSecond",
+        Unit::PerMinute => "PerMinute",
+        Unit::PerHour => "PerHour",
+        Unit::RequestsPerSecond => "RequestsPerSecond",
+        Unit::RequestsPerMinute => "RequestsPerMinute",
+        Unit::RequestsPerHour => "RequestsPerHour",
+        Unit::Percent => "Percent",
+        Unit::Hertz => "Hertz",
+        Unit::Kilohertz => "Kilohertz",
+        Unit::Megahertz => "Megahertz",
+        Unit::Gigahertz => "Gigahertz",
+        Unit::Terahertz => "Terahertz",
+        Unit::Bits => "Bits",
+        Unit::Kilobits => "Kilobits",
+        Unit::Megabits => "Megabits",
+        Unit::Gigabits => "Gigabits",
+        Unit::BitsPerSecond => "BitsPerSecond",
+        Unit::KilobitsPerSecond => "KilobitsPerSecond",
+        Unit::MegabitsPerSecond => "MegabitsPerSecond",
+        Unit::GigabitsPerSecond => "GigabitsPerSecond",
+        Unit::MegabytesPerSecond => "MegabytesPerSecond",
+        Unit::Tokens => "Tokens",
+        Unit::KiloTokens => "KiloTokens",
+        Unit::MegaTokens => "MegaTokens",
+        Unit::TokensPerSecond => "TokensPerSecond",
+        Unit::Flops => "Flops",
+        Unit::TeraFlops => "TeraFlops",
+        Unit::PetaFlops => "PetaFlops",
+        Unit::Pascal => "Pascal",
+        Unit::Bar => "Bar",
+        Unit::Psi => "Psi",
+        Unit::Volts => "Volts",
+        Unit::Amperes => "Amperes",
+        Unit::Watts => "Watts",
+        Unit::Joules => "Joules",
+        Unit::KilowattHours => "KilowattHours",
+        Unit::Newtons => "Newtons",
+        Unit::Degrees => "Degrees",
+        Unit::Radians => "Radians",
+        Unit::Rpm => "Rpm",
+        Unit::Meters => "Meters",
+        Unit::Kilometers => "Kilometers",
+        Unit::Kilograms => "Kilograms",
+        Unit::Grams => "Grams",
+        Unit::Kelvin => "Kelvin",
+        Unit::Celsius => "Celsius",
+        Unit::Fahrenheit => "Fahrenheit",
+        Unit::Decibel => "Decibel",
+        Unit::Custom(_) => "Custom",
+    }
+}
+
+fn identity_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn identity_bytes(
+    module: &Module,
+    id: NodeId,
+    projection: IdentityProjection,
+) -> Result<Vec<u8>, ExtractError> {
+    if !is_schema_kind(module, id) {
+        return Err(IDENTITY_NOT_SCHEMA);
+    }
+    let mut encoder = IdentityEncoder::new(module, projection);
+    encoder.run(id, IdentityForm::Unnamed)?;
+    Ok(encoder.out)
+}
+
+/// The full identity of a schema node as lowercase hex (L-P22). This is a
+/// labelled breaking change from the live display key: the signature is
+/// fallible and the returned value and its sort order are the binary
+/// identity encoding, never the old label. Callers must adapt or refuse;
+/// no infallible wrapper is retained.
+pub fn schema_node_key(module: &Module, id: NodeId) -> Result<String, ExtractError> {
+    identity_bytes(module, id, IdentityProjection::Full).map(|bytes| identity_hex(&bytes))
+}
+
+/// The identity of a schema node with every `closed` flag normalised
+/// (L-P11 C046 pairing). Contracts, checks, metadata and slots are kept;
+/// OneOf branches are a sorted set in this projection.
+pub(crate) fn schema_node_key_open(module: &Module, id: NodeId) -> Result<String, ExtractError> {
+    identity_bytes(module, id, IdentityProjection::Open).map(|bytes| identity_hex(&bytes))
 }
 
 /// Every table's `closed` flag inside a schema node, keyed by its
@@ -882,8 +2015,16 @@ pub(crate) fn schema_node_key_open(module: &Module, id: NodeId) -> String {
 /// alternatives). Paths make the comparison order-independent: branches
 /// with equal shapes keep the same keys whichever order the document
 /// lists them in, and a per-path count reports the direction precisely.
-pub(crate) fn schema_node_closed_flags(module: &Module, id: NodeId) -> Vec<(String, bool)> {
-    fn collect(module: &Module, id: NodeId, prefix: &str, out: &mut Vec<(String, bool)>) {
+pub(crate) fn schema_node_closed_flags(
+    module: &Module,
+    id: NodeId,
+) -> Result<Vec<(String, bool)>, ExtractError> {
+    fn collect(
+        module: &Module,
+        id: NodeId,
+        prefix: &str,
+        out: &mut Vec<(String, bool)>,
+    ) -> Result<(), ExtractError> {
         match module.get(id) {
             Some(Node::SchemaTable { fields, closed, .. }) => {
                 out.push((prefix.to_string(), *closed));
@@ -895,76 +2036,67 @@ pub(crate) fn schema_node_closed_flags(module: &Module, id: NodeId) -> Vec<(Stri
                     } else {
                         format!("{prefix}.{name}")
                     };
-                    collect(module, fields[name], &child, out);
+                    collect(module, fields[name], &child, out)?;
                 }
             }
             Some(Node::SchemaArray { element }) => {
-                collect(module, *element, &format!("{prefix}[]"), out);
+                collect(module, *element, &format!("{prefix}[]"), out)?;
             }
             Some(Node::SchemaField { field }) if !field.one_of.is_empty() => {
                 // Alternatives are a set: the branch's shape is its
                 // identity, so the same shape has the same path in both
                 // documents.
                 for branch in &field.one_of {
-                    let shape = schema_node_key_shape(module, *branch);
+                    let shape = schema_node_key_shape(module, *branch)?;
                     let child = format!("{prefix}#{shape}");
-                    collect(module, *branch, &child, out);
+                    collect(module, *branch, &child, out)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    collect(module, id, "", &mut out);
+    collect(module, id, "", &mut out)?;
     out.sort();
-    out
+    Ok(out)
 }
 
-/// The type skeleton of a schema node (L-P11): like [`schema_node_key_open`]
-/// but with constraint arguments and enum members ignored too. Two
-/// branches with equal skeletons describe the same shape, so a compat
-/// check can pair them, report a closedness change (C046), and still let
-/// the branch-set comparison report a simultaneous constraint tightening
-/// (C042) independently.
-pub(crate) fn schema_node_key_shape(module: &Module, id: NodeId) -> String {
-    match module.get(id) {
-        Some(Node::SchemaField { field }) if field.one_of.is_empty() => field_shape(&field.typ),
-        Some(Node::SchemaField { field }) => {
-            // A nested disjunction is flattened by the parser; this is
-            // defensive. Branches are a sorted set (order is not a
-            // change).
-            let mut parts: Vec<String> = field
-                .one_of
-                .iter()
-                .map(|branch| schema_node_key_shape(module, *branch))
-                .collect();
-            parts.sort();
-            format!("OneOf({})", parts.join(","))
-        }
-        Some(Node::SchemaTable { fields, .. }) => {
-            let mut parts: Vec<String> = fields
-                .iter()
-                .map(|(name, child)| format!("{name}:{}", schema_node_key_shape(module, *child)))
-                .collect();
-            parts.sort();
-            format!("Table{{{}}}", parts.join(","))
-        }
-        Some(Node::SchemaArray { element }) => {
-            format!("Array<{}>", schema_node_key_shape(module, *element))
-        }
-        _ => "schema".to_string(),
-    }
+/// The type skeleton of a schema node (L-P11): leaf kinds, enum/table
+/// shape and OneOf branch structure only. Members, closed flags, slots,
+/// required bytes, metadata, checks and contracts are excluded.
+pub(crate) fn schema_node_key_shape(module: &Module, id: NodeId) -> Result<String, ExtractError> {
+    identity_bytes(module, id, IdentityProjection::Shape).map(|bytes| identity_hex(&bytes))
 }
 
-/// The kind of a leaf field, with members, bounds, and the closed marker
-/// removed: the part of a shape that cannot change without making it a
-/// different branch.
-fn field_shape(typ: &crate::types::ActiveType) -> String {
-    match typ {
-        crate::types::ActiveType::Enum(_) => "Enum".to_string(),
-        crate::types::ActiveType::Table { .. } => "Table".to_string(),
-        other => other.name(),
+/// The injective identity of one contract: its contract-table subtree,
+/// including checks and metadata, encoded by the same rules as
+/// [`schema_node_key`].
+pub(crate) fn contract_identity_key(
+    module: &Module,
+    contract: &Contract,
+) -> Result<String, ExtractError> {
+    if !matches!(module.get(contract.schema), Some(Node::SchemaTable { .. })) {
+        return Err(IDENTITY_NOT_SCHEMA);
     }
+    identity_bytes(module, contract.schema, IdentityProjection::Full)
+        .map(|bytes| identity_hex(&bytes))
+}
+
+/// The swept-representation identity of one contract (schema-form
+/// pre-validation): every authored text component swept with `profile`,
+/// structural names unchanged.
+pub(crate) fn contract_identity_key_swept(
+    module: &Module,
+    contract: &Contract,
+    profile: &crate::secret::SecretProfile,
+) -> Result<String, ExtractError> {
+    if !matches!(module.get(contract.schema), Some(Node::SchemaTable { .. })) {
+        return Err(IDENTITY_NOT_SCHEMA);
+    }
+    let mut encoder = IdentityEncoder::new_swept(module, IdentityProjection::Full, profile);
+    encoder.run(contract.schema, IdentityForm::Unnamed)?;
+    Ok(identity_hex(&encoder.out))
 }
 
 /// Schema evolution metadata (PROPOSAL §2.4, CHECKLIST SC.005):
@@ -1282,6 +2414,9 @@ pub enum Node {
         /// the schema block. Absent by default; the compatibility
         /// surface reads them.
         meta: SchemaMeta,
+        /// Per-table contracts (L-P22) in source/survivor order. Always
+        /// empty for an ordinary table; never re-sorted by identity.
+        contracts: Vec<Contract>,
     },
     /// An array element schema (spec §2.10): `element` is a SchemaField
     /// node carrying the full element constraints.
@@ -1525,5 +2660,282 @@ pub fn rename_destination(from: &str, to: &str) -> String {
     match from.rsplit_once('.') {
         Some((parent, _)) => format!("{parent}.{to}"),
         None => to.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod contracts_identity_tests {
+    use super::*;
+    use crate::types::ActiveType;
+
+    fn parsed(source: &str) -> Module {
+        crate::parse(source, "identity").expect("parse")
+    }
+
+    fn field_of(module: &Module, table: NodeId, name: &str) -> NodeId {
+        match module.get(table) {
+            Some(Node::SchemaTable { fields, .. }) => *fields.get(name).expect("field"),
+            _ => panic!("table"),
+        }
+    }
+
+    fn named_field_hex(
+        module: &Module,
+        table: NodeId,
+        name: &str,
+        projection: IdentityProjection,
+    ) -> String {
+        let id = field_of(module, table, name);
+        let mut encoder = IdentityEncoder::new(module, projection);
+        let required = identity_required(module, id);
+        encoder
+            .run_work(vec![
+                IdentityStep::Node {
+                    id,
+                    depth: 0,
+                    form: IdentityForm::Named,
+                },
+                IdentityStep::U8(u8::from(required)),
+                IdentityStep::Text(name.to_string()),
+            ])
+            .expect("encode");
+        identity_hex(&encoder.out)
+    }
+
+    fn add_field(module: &mut Module, field: crate::ir::SchemaField) -> NodeId {
+        module.add_node(Node::SchemaField { field })
+    }
+
+    fn add_table(module: &mut Module, fields: Vec<(&str, NodeId)>) -> NodeId {
+        let mut map = indexmap::IndexMap::new();
+        for (name, id) in fields {
+            map.insert(name.to_string(), id);
+        }
+        module.add_node(Node::SchemaTable {
+            fields: map,
+            closed: false,
+            meta: SchemaMeta::default(),
+            contracts: Vec::new(),
+        })
+    }
+
+    fn int_field(module: &mut Module) -> NodeId {
+        add_field(module, crate::ir::SchemaField::bare(ActiveType::Int, None))
+    }
+
+    fn literal(module: &mut Module, value: Value) -> NodeId {
+        module.add_node(Node::Literal(value))
+    }
+
+    #[test]
+    fn identity_enum_named_field_golden() {
+        let module = parsed("schema = { e = Enum(\"a\", \"b\") }\ne = \"a\"\n");
+        let root = module.schema.expect("root");
+        let hex = named_field_hex(&module, root, "e", IdentityProjection::Full);
+        assert_eq!(
+            hex,
+            "0100000065011804000000456e756d1a02000000010000006101000000621b001b001b001b001b001b001b001b001b001b001b001b001b001b00",
+            "named Enum field golden (58 bytes)"
+        );
+    }
+
+    #[test]
+    fn identity_oneof_golden_and_projections() {
+        let module = parsed(
+            "schema = { o = OneOf(Int, String, description = \"d\"), p = OneOf(String, Int, description = \"d\") }\no = 1\np = \"x\"\n",
+        );
+        let root = module.schema.expect("root");
+        let oneof = field_of(&module, root, "o");
+        let reversed = field_of(&module, root, "p");
+        let hex = schema_node_key(&module, oneof).expect("key");
+        assert_eq!(
+            hex,
+            "18050000004f6e654f66020000001803000000496e741b001b001b001b001b001b001b001b001b001b001b001b001b001b001806000000537472696e671b001b001b001b001b001b001b001b001b001b001b001b001b001b001b001b001b001b001b001b001b0120011e000000070000004c69746572616c0f00000006000000537472696e6701000000641b001b001b001b001b001b001b00",
+            "OneOf golden from the grammar worksheet"
+        );
+        assert_ne!(
+            hex,
+            schema_node_key(&module, reversed).expect("key"),
+            "identity keeps source order"
+        );
+        assert_eq!(
+            schema_node_key_open(&module, oneof).expect("open"),
+            schema_node_key_open(&module, reversed).expect("open"),
+            "open projection sorts branches"
+        );
+        assert_eq!(
+            schema_node_key_shape(&module, oneof).expect("shape"),
+            schema_node_key_shape(&module, reversed).expect("shape"),
+            "shape projection sorts branches"
+        );
+    }
+
+    #[test]
+    fn identity_int_vs_float_and_ref_wrapped() {
+        let module = parsed(
+            "let n = 1\nschema = { x = Int(min = 1), y = Int(min = 1.0), z = Int(min = n) }\nx = 1\ny = 1\nz = 1\n",
+        );
+        let root = module.schema.expect("root");
+        let x = schema_node_key(&module, field_of(&module, root, "x")).expect("x");
+        let y = schema_node_key(&module, field_of(&module, root, "y")).expect("y");
+        let z = schema_node_key(&module, field_of(&module, root, "z")).expect("z");
+        assert_ne!(x, y, "Int 1 and Float 1.0 are distinct identities");
+        assert_ne!(x, z, "a Ref-wrapped literal and a bare literal differ");
+    }
+
+    #[test]
+    fn identity_enum_member_split() {
+        let module = parsed(
+            "schema = { a = Enum(\"a, b\"), b = Enum(\"a\", \"b\") }\na = \"a, b\"\nb = \"a\"\n",
+        );
+        let root = module.schema.expect("root");
+        assert_ne!(
+            schema_node_key(&module, field_of(&module, root, "a")).expect("a"),
+            schema_node_key(&module, field_of(&module, root, "b")).expect("b"),
+            "enum member spelling is part of identity"
+        );
+    }
+
+    fn shared_tables(shared: bool) -> Module {
+        let mut module = parsed("schema = {}\n");
+        let int = int_field(&mut module);
+        let table = add_table(&mut module, vec![("val", int)]);
+        let (a, b) = if shared {
+            (table, table)
+        } else {
+            let int2 = int_field(&mut module);
+            (table, add_table(&mut module, vec![("val", int2)]))
+        };
+        let root = add_table(&mut module, vec![("a", a), ("b", b)]);
+        module.schema = Some(root);
+        module
+    }
+
+    #[test]
+    fn identity_dag_shared_vs_duplicated() {
+        let shared = shared_tables(true);
+        let duplicated = shared_tables(false);
+        let shared_key = schema_node_key(&shared, shared.schema.expect("root")).expect("shared");
+        let duplicated_key =
+            schema_node_key(&duplicated, duplicated.schema.expect("root")).expect("dup");
+        assert_ne!(
+            shared_key, duplicated_key,
+            "one shared node and two identical duplicates differ"
+        );
+        assert!(
+            shared_key.contains("210400000018000000"),
+            "the back-reference offset points at the shared node's first byte: {shared_key}"
+        );
+        // Shared once vs shared twice.
+        let mut once = parsed("schema = {}\n");
+        let int = int_field(&mut once);
+        let table = add_table(&mut once, vec![("val", int)]);
+        let root = add_table(&mut once, vec![("a", table)]);
+        once.schema = Some(root);
+        let once_key = schema_node_key(&once, root).expect("once");
+        assert_ne!(once_key, shared_key, "shared once and shared twice differ");
+    }
+
+    #[test]
+    fn identity_cycle_vs_acyclic() {
+        let mut cyclic = parsed("schema = {}\n");
+        let root = add_table(&mut cyclic, vec![]);
+        if let Some(Node::SchemaTable { fields, .. }) = cyclic.get_mut(root) {
+            fields.insert("back".to_string(), root);
+        }
+        cyclic.schema = Some(root);
+        let cyclic_key = schema_node_key(&cyclic, root).expect("cycle");
+        let mut acyclic = parsed("schema = {}\n");
+        let leaf = add_table(&mut acyclic, vec![]);
+        let parent = add_table(&mut acyclic, vec![("back", leaf)]);
+        acyclic.schema = Some(parent);
+        let acyclic_key = schema_node_key(&acyclic, parent).expect("acyclic");
+        assert_ne!(cyclic_key, acyclic_key, "a cycle marker is not a subtree");
+    }
+
+    #[test]
+    fn identity_blob_taint_and_markers() {
+        fn blob_field(module: &mut Module, tainted: bool, media: &str) -> NodeId {
+            let value = Value::Blob {
+                hash: [7; 32],
+                size: 3,
+                tainted,
+                media_type: media.to_string(),
+                payload: if tainted { None } else { Some(vec![1, 2, 3]) },
+            };
+            let default = literal(module, value);
+            let mut field = crate::ir::SchemaField::bare(ActiveType::Blob, None);
+            field.default = Some(default);
+            add_field(module, field)
+        }
+        let mut module = parsed("schema = {}\n");
+        let untainted_a = blob_field(&mut module, false, "a/b");
+        let untainted_b = blob_field(&mut module, false, "a/c");
+        let tainted_a = blob_field(&mut module, true, "a/b");
+        let tainted_b = blob_field(&mut module, true, "a/c");
+        assert_ne!(
+            schema_node_key(&module, untainted_a).expect("a"),
+            schema_node_key(&module, untainted_b).expect("b"),
+            "untainted media types distinguish identity"
+        );
+        assert_eq!(
+            schema_node_key(&module, tainted_a).expect("a"),
+            schema_node_key(&module, tainted_b).expect("b"),
+            "tainted media types are MARKER-substituted"
+        );
+    }
+
+    #[test]
+    fn identity_oneof_branch_table_fields() {
+        let module = parsed(
+            "schema = { a = OneOf(Table { x = Int }, Int), b = OneOf(Table { x = String }, Int), c = OneOf(Table { x = Int(description = \"d\") }, Int) }\na = 1\nb = 1\nc = 1\n",
+        );
+        let root = module.schema.expect("root");
+        let a = schema_node_key(&module, field_of(&module, root, "a")).expect("a");
+        let b = schema_node_key(&module, field_of(&module, root, "b")).expect("b");
+        let c = schema_node_key(&module, field_of(&module, root, "c")).expect("c");
+        assert_ne!(a, b, "a OneOf branch table's field type is identity");
+        assert_ne!(a, c, "a branch table's description is identity");
+    }
+
+    #[test]
+    fn identity_marker_repeats_without_backref() {
+        let module =
+            parsed("let s = secret(\"x\")\nschema = { x = Int(min = s, max = s) }\nx = 1\n");
+        let root = module.schema.expect("root");
+        let key = schema_node_key(&module, field_of(&module, root, "x")).expect("key");
+        let marker = "2a2a2a5345435245542a2a2a";
+        assert_eq!(key.matches(marker).count(), 2, "{key}");
+        assert!(
+            !key.contains("2104000000"),
+            "markers never register a back-reference: {key}"
+        );
+    }
+
+    #[test]
+    fn identity_linear_shared_dag() {
+        fn chain(depth: usize) -> Module {
+            let mut module = parsed("schema = {}\n");
+            let leaf = int_field(&mut module);
+            let mut next = add_table(&mut module, vec![("leaf", leaf)]);
+            for _ in 0..depth {
+                next = add_table(&mut module, vec![("left", next), ("right", next)]);
+            }
+            module.schema = Some(next);
+            module
+        }
+        let four = chain(4);
+        let eight = chain(8);
+        let four_len = schema_node_key(&four, four.schema.expect("root"))
+            .expect("four")
+            .len();
+        let eight_len = schema_node_key(&eight, eight.schema.expect("root"))
+            .expect("eight")
+            .len();
+        assert!(
+            eight_len < four_len * 3,
+            "a branching DAG encodes linearly: {four_len} -> {eight_len}"
+        );
+        assert!(eight_len > four_len, "deeper DAGs add content");
     }
 }

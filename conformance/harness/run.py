@@ -16,6 +16,7 @@ registry   L-P31 registry protocol via `cargo test -p active-cli --test registry
   index      L-P42 sorted value-path index via `cargo test -p active-core --test index_conformance`
   query      L-P58 query bundles via `cargo test -p active-core --test query_conformance`
   query-cli  L-P58 real CLI on the 0124 subset via `cargo test -p active-cli --test query_cli`
+  contracts L-P22 contract projections via `cargo test -p active-core --test contracts_conformance`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -346,6 +347,23 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^test result: ok\. 1 passed",
     ),
     (
+        # L-P22: five contracts cases through the reference core path.
+        "contracts",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-core",
+            "--test",
+            "contracts_conformance",
+            "contracts_cases_execute_exactly_five",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
         # Cross-implementation differential: identical codes, spans, and
         # redacted JSON across the C ABI, Python, and JS embeddings on
         # every hermetic manifest case (pins honored). This is what makes
@@ -525,6 +543,7 @@ TIER1 = frozenset(
         "differential",
         "index",
         "query",
+        "contracts",
     }
 )
 

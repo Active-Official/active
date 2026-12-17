@@ -794,13 +794,14 @@ impl<'a> Formatter<'a> {
     /// schema emits inline (`schema = {}`) in every style: indentation
     /// style cannot express a bodyless block.
     fn emit_schema_table(&mut self, id: NodeId, depth: usize) {
-        let (fields, closed, meta) = match self.module.get(id) {
+        let (fields, closed, meta, contracts) = match self.module.get(id) {
             Some(Node::SchemaTable {
                 fields,
                 closed,
                 meta,
+                contracts,
                 ..
-            }) => (fields.clone(), *closed, meta.clone()),
+            }) => (fields.clone(), *closed, meta.clone(), contracts.clone()),
             _ => return,
         };
         let check_lines: Vec<String> = if self.module.schema == Some(id) {
@@ -822,6 +823,7 @@ impl<'a> Formatter<'a> {
             && meta.version.is_none()
             && meta.min_reader.is_none()
             && meta.min_writer.is_none()
+            && contracts.is_empty()
             && check_lines.is_empty()
         {
             let indent = INDENT.repeat(depth);
@@ -857,6 +859,11 @@ impl<'a> Formatter<'a> {
                     let typ = self.render_schema_type(*entry);
                     self.out.push_str(&format!("{inner}{name} = {typ}\n"));
                 }
+                for contract in &contracts {
+                    let rendered = self.render_contract_table(contract);
+                    self.out
+                        .push_str(&format!("{inner}contract = {rendered}\n"));
+                }
                 if !check_lines.is_empty() {
                     // L-P19: predicates are emitted from authored source,
                     // never through the value-expression renderer.
@@ -882,6 +889,11 @@ impl<'a> Formatter<'a> {
                     let typ = self.render_schema_type(*entry);
                     self.out.push_str(&format!("{inner}{name} = {typ}\n"));
                 }
+                for contract in &contracts {
+                    let rendered = self.render_contract_table(contract);
+                    self.out
+                        .push_str(&format!("{inner}contract = {rendered}\n"));
+                }
                 if !check_lines.is_empty() {
                     self.out.push_str(&format!("{inner}check {{\n"));
                     let deeper = INDENT.repeat(depth + 2);
@@ -899,15 +911,26 @@ impl<'a> Formatter<'a> {
     /// a nested table (`Table { … }`), or an element schema
     /// (`Array<…>`), recursing as needed.
     fn render_schema_type(&self, id: NodeId) -> String {
+        self.render_schema_type_ctx(id, false)
+    }
+
+    /// `in_contract` marks a table inside a contract: a contract cannot
+    /// declare a contract (E020), so nested contracts are not re-emitted
+    /// there. Authored documents never carry that shape.
+    fn render_schema_type_ctx(&self, id: NodeId, in_contract: bool) -> String {
         match self.module.get(id).cloned() {
             Some(Node::SchemaField { field }) => self.render_schema_field(&field),
             Some(Node::SchemaArray { element }) => {
-                format!("Array<{}>", self.render_schema_type(element))
+                format!(
+                    "Array<{}>",
+                    self.render_schema_type_ctx(element, in_contract)
+                )
             }
             Some(Node::SchemaTable {
                 fields,
                 closed,
                 meta,
+                contracts,
                 ..
             }) => {
                 let mut parts: Vec<std::string::String> = Vec::new();
@@ -927,7 +950,18 @@ impl<'a> Formatter<'a> {
                     }
                 }
                 for (name, entry) in fields {
-                    parts.push(format!("{name} = {}", self.render_schema_type(entry)));
+                    parts.push(format!(
+                        "{name} = {}",
+                        self.render_schema_type_ctx(entry, in_contract)
+                    ));
+                }
+                if !in_contract {
+                    for contract in contracts {
+                        parts.push(format!(
+                            "contract = {}",
+                            self.render_contract_table(&contract)
+                        ));
+                    }
                 }
                 if parts.is_empty() {
                     "Table {}".to_string()
@@ -936,6 +970,44 @@ impl<'a> Formatter<'a> {
                 }
             }
             _ => "Any".to_string(),
+        }
+    }
+
+    /// One contract as an inline table expression: its metadata, fields and
+    /// check block (a top-level `closed` is E020 and is never emitted).
+    fn render_contract_table(&self, contract: &crate::ir::Contract) -> String {
+        let Some(Node::SchemaTable { fields, meta, .. }) = self.module.get(contract.schema) else {
+            return "Table {}".to_string();
+        };
+        let mut parts: Vec<std::string::String> = Vec::new();
+        for (name, slot) in [
+            ("version", &meta.version),
+            ("min_reader", &meta.min_reader),
+            ("min_writer", &meta.min_writer),
+        ] {
+            if let Some(v) = slot {
+                parts.push(format!("{name} = {}", schema_string(v)));
+            }
+        }
+        for (name, entry) in fields {
+            parts.push(format!(
+                "{name} = {}",
+                self.render_schema_type_ctx(*entry, true)
+            ));
+        }
+        if let Some(rules) = self.module.schema_checks.get(&contract.schema) {
+            if !rules.is_empty() {
+                let rendered: Vec<std::string::String> = rules
+                    .iter()
+                    .map(|rule| format!("{} = {}", rule.name, rule.source))
+                    .collect();
+                parts.push(format!("check {{ {} }}", rendered.join(", ")));
+            }
+        }
+        if parts.is_empty() {
+            "Table {}".to_string()
+        } else {
+            format!("Table {{ {} }}", parts.join(", "))
         }
     }
 

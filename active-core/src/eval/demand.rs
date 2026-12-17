@@ -8,7 +8,7 @@
 //! run before any demand walk, so a cone never hides a budget trip
 //! (see `spec/budgets.md` §2).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::diag::Diagnostic;
 use crate::ir::{AnnotationKind, Module, Node, NodeId, PatchOp, Value};
@@ -300,6 +300,94 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
             include_subtree(module, *expr, &mut members, &mut expanded, &mut stack);
         }
     }
+    // L-P22 contract checks: a check whose mapped read paths intersect
+    // the cone (or a path another check demanded) runs, and its read
+    // values enter the closure. Empty/unresolvable footprints always run.
+    let contract_owners = contract_owning_paths(module);
+    // `demanded` is the check-driven path set the closure exposes; the
+    // cone path itself is tracked separately so it is not reported as a
+    // check-demanded name.
+    let mut demanded: BTreeSet<String> = BTreeSet::new();
+    let mut path_scope: BTreeSet<String> = BTreeSet::new();
+    path_scope.insert(path.to_string());
+    if !contract_owners.is_empty() {
+        let path_index: HashMap<&str, NodeId> =
+            paths.iter().map(|(id, p)| (p.as_str(), *id)).collect();
+        let mut included: HashSet<(u32, usize)> = HashSet::new();
+        loop {
+            let mut changed = false;
+            for (contract, owners) in &contract_owners {
+                let Some(rules) = module.schema_checks.get(contract) else {
+                    continue;
+                };
+                for (index, rule) in rules.iter().enumerate() {
+                    if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                        continue;
+                    }
+                    if included.contains(&(contract.0, index)) {
+                        continue;
+                    }
+                    let mut include = false;
+                    let mut read_paths: Vec<String> = Vec::new();
+                    for owner in owners {
+                        match contract_check_paths(module, rule.expr, owner) {
+                            None => {
+                                include = true;
+                                break;
+                            }
+                            Some(candidates) => {
+                                if candidates.iter().any(|candidate| {
+                                    path_scope.iter().any(|wanted| {
+                                        crate::eval::demand::path_in_cone(candidate, wanted)
+                                    })
+                                }) {
+                                    include = true;
+                                    read_paths.extend(candidates);
+                                }
+                            }
+                        }
+                    }
+                    if !include {
+                        continue;
+                    }
+                    included.insert((contract.0, index));
+                    changed = true;
+                    mark(rule.expr, &mut members, &mut stack);
+                    // The owning table is validated when its check runs,
+                    // even when the table itself lies outside the cone.
+                    for owner in owners {
+                        demanded.insert(owner.clone());
+                        path_scope.insert(owner.clone());
+                        // Mark the owning table node only: marking its
+                        // subtree would drag every undemanded contract key
+                        // into validation.
+                        if let Some(node) = path_index.get(owner.as_str()).copied() {
+                            mark(node, &mut members, &mut stack);
+                        }
+                    }
+                    for read in read_paths {
+                        demanded.insert(read.clone());
+                        path_scope.insert(read.clone());
+                        for prefix in path_prefixes(&read) {
+                            if let Some(node) = path_index.get(prefix.as_str()).copied() {
+                                include_subtree(
+                                    module,
+                                    node,
+                                    &mut members,
+                                    &mut expanded,
+                                    &mut stack,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     // §2.2.5: a check whose predicate reads a materialised value must be
     // evaluated for the cone; its `T009` belongs to the cone's report,
     // and §5 forbids fetching around a check, so bring in the check node
@@ -341,7 +429,7 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     let mut state = CheckDemand {
         footprints,
         included: vec![false; n_checks],
-        demanded: BTreeSet::new(),
+        demanded,
         name_queue: Vec::new(),
     };
     while !stack.is_empty() || !state.name_queue.is_empty() {
@@ -500,7 +588,9 @@ fn include_schema_inputs(
     stack: &mut Vec<NodeId>,
 ) {
     match module.get(id) {
-        Some(Node::SchemaTable { fields, .. }) => {
+        Some(Node::SchemaTable {
+            fields, contracts, ..
+        }) => {
             for (key, child) in fields {
                 let child_path = if prefix.is_empty() {
                     key.clone()
@@ -508,6 +598,21 @@ fn include_schema_inputs(
                     format!("{prefix}.{key}")
                 };
                 include_schema_inputs(module, *child, &child_path, cone, members, expanded, stack);
+            }
+            // L-P22: a contract's fields project at the owning table's
+            // path, so they share `prefix`. Skipping the contract edge
+            // left an in-cone contract key's constraints and `requires`
+            // unmaterialised, and validation then read them as absent.
+            for contract in contracts {
+                include_schema_inputs(
+                    module,
+                    contract.schema,
+                    prefix,
+                    cone,
+                    members,
+                    expanded,
+                    stack,
+                );
             }
         }
         Some(Node::SchemaField { field }) => {
@@ -732,6 +837,131 @@ fn expand_node(
 /// default fills counts as demanded, `§2.2.5`). Pure in the module, so
 /// the check fixpoint computes it once per rule instead of re-walking the
 /// expression on every pass.
+/// The projected value paths a contract check predicate reads, or `None`
+/// when the predicate has no resolvable read (an empty or unresolvable
+/// footprint always runs). A bare identifier (a single-segment value
+/// path) is relative to the owning table; a dotted or indexed path is
+/// root-anchored and maps to itself (L-P22 demand-cone ruling).
+pub(crate) fn contract_check_paths(
+    module: &Module,
+    expr: NodeId,
+    owning_path: &str,
+) -> Option<Vec<String>> {
+    let paths = module.value_paths();
+    let mut reads: Vec<String> = Vec::new();
+    let mut stack = vec![expr];
+    let mut seen = std::collections::HashSet::new();
+    let mut resolvable = true;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::Ident(name)) => reads.push(join_owned_path(owning_path, name)),
+            Some(Node::Ref(target)) => match paths.get(target) {
+                Some(path) if path.contains('.') || path.contains('[') => reads.push(path.clone()),
+                Some(path) => reads.push(join_owned_path(owning_path, path)),
+                None => resolvable = false,
+            },
+            Some(Node::Binary { lhs, rhs, .. }) => {
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+            Some(Node::Unary { expr, .. }) => stack.push(*expr),
+            Some(Node::Interpolate { parts }) => {
+                for part in parts {
+                    if let crate::ir::InterpPart::Expr(inner) = part {
+                        stack.push(*inner);
+                    }
+                }
+            }
+            Some(Node::Quantity { value, .. }) => stack.push(*value),
+            Some(Node::Env { default, .. }) => {
+                if let Some(child) = default {
+                    stack.push(*child);
+                }
+            }
+            Some(Node::Literal(_)) => {}
+            // Any other expression kind does not resolve to a value path;
+            // the footprint is unresolvable and the check runs.
+            Some(_) => resolvable = false,
+            None => resolvable = false,
+        }
+    }
+    if !resolvable || reads.is_empty() {
+        return None;
+    }
+    reads.sort();
+    reads.dedup();
+    Some(reads)
+}
+
+/// Every owning table path for each contract in the schema tree (a shared
+/// contract node can sit on more than one table).
+fn contract_owning_paths(module: &Module) -> HashMap<NodeId, Vec<String>> {
+    let Some(root) = module.schema else {
+        return HashMap::new();
+    };
+    let mut map: HashMap<NodeId, Vec<String>> = HashMap::new();
+    let mut stack = vec![(root, String::new(), 0usize)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((id, path, depth)) = stack.pop() {
+        if depth > 256 || !seen.insert((id.0, path.clone())) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::SchemaTable {
+                fields, contracts, ..
+            }) => {
+                for contract in contracts {
+                    let owners = map.entry(contract.schema).or_default();
+                    if !owners.contains(&path) {
+                        owners.push(path.clone());
+                    }
+                    stack.push((contract.schema, path.clone(), depth + 1));
+                }
+                for (name, child) in fields {
+                    let child_path = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    stack.push((*child, child_path, depth + 1));
+                }
+            }
+            Some(Node::SchemaField { field }) => {
+                for branch in &field.one_of {
+                    stack.push((*branch, path.clone(), depth + 1));
+                }
+            }
+            Some(Node::SchemaArray { element }) => {
+                stack.push((*element, path.clone(), depth + 1));
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// A path and every dotted ancestor prefix (array indices stay with their
+/// segment).
+fn path_prefixes(path: &str) -> Vec<String> {
+    let segments: Vec<&str> = path.split('.').collect();
+    (1..=segments.len())
+        .rev()
+        .map(|end| segments[..end].join("."))
+        .collect()
+}
+
+/// Prepend the owning table's projected path to a relative contract read.
+fn join_owned_path(owning_path: &str, read: &str) -> String {
+    if owning_path.is_empty() {
+        read.to_string()
+    } else {
+        format!("{owning_path}.{read}")
+    }
+}
+
 fn check_footprint(module: &Module, expr: NodeId) -> (Vec<NodeId>, Vec<String>) {
     let mut ids: Vec<NodeId> = Vec::new();
     let mut names: Vec<String> = Vec::new();

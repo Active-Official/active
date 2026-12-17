@@ -77,6 +77,8 @@ impl Engine {
             fills: Vec::new(),
             renames: Vec::new(),
             coercions: Vec::new(),
+            contract_active: false,
+            contract_failed: false,
             deadline: cx.deadline,
             wall_limit: cx.wall_limit,
             ticks: 0,
@@ -85,6 +87,7 @@ impl Engine {
             material: cx.material,
             env: cx.env,
         };
+        validator.contract_identity_pre_pass(schema_id)?;
         validator.validate_node(schema_id, module.root, result, &mut Vec::new())?;
         if self.resilient {
             // Fixpoint: renames expose nested typos, coercions, and
@@ -430,6 +433,13 @@ impl Engine {
         let mut local: Vec<Diagnostic> = Vec::new();
         let mut visited = 0u64;
         for rule in rules {
+            // A decoded check entry is a structural placeholder (zero
+            // expression, zero span): it carries identity and description
+            // only, never a predicate. Evaluating node 0 as a rule would
+            // report a type T009.
+            if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                continue;
+            }
             // L-P40 (§2.4): under a cone, a check outside the demanded
             // closure is not evaluated — reporting its `T009` would be an
             // artifact of the cone. §2.2.5 already forces every check
@@ -450,21 +460,19 @@ impl Engine {
                 }
             }
             account.charge(module, Some(rule.expr), rule.source.len() as u64)?;
-            let outcome = check_value(
+            let cx = CheckEval {
                 module,
-                &paths,
+                paths: &paths,
                 result,
+                scope: None,
                 env,
-                self.env_fallback.as_ref(),
-                &profile,
-                &redactor,
+                fallback: self.env_fallback.as_ref(),
+                profile: &profile,
+                redactor: &redactor,
                 deadline,
                 wall_limit,
-                &mut visited,
-                account,
-                rule.expr,
-                0,
-            )?;
+            };
+            let outcome = check_value(&cx, &mut visited, account, rule.expr, 0)?;
             if matches!(outcome, Some(Value::Bool(true))) {
                 continue;
             }
@@ -556,21 +564,51 @@ fn rate_check_value(
 /// or arithmetic error is `None`. Budgets and the wall clock are charged
 /// inside the recursion.
 #[allow(clippy::too_many_arguments)]
-fn check_value(
-    module: &Module,
-    paths: &HashMap<NodeId, String>,
-    result: &Value,
-    env: &HashMap<String, String>,
-    fallback: Option<&crate::eval::EnvLookup>,
-    profile: &crate::secret::SecretProfile,
-    redactor: &crate::secret::SecretRedactor,
+/// A contract check's relative scope: bare identifiers resolve in the
+/// projected table, never in the document root.
+struct CheckScope<'a> {
+    value: &'a Value,
+    /// The contract's declared keys. A projection is the value restricted
+    /// to its declared keys (`v|C`), so a bare read of an uncontracted key
+    /// is unresolvable rather than satisfied by the outer table.
+    declared: &'a std::collections::HashSet<String>,
+}
+
+/// Everything a check predicate evaluation reads, grouped below the
+/// argument ceiling. `Copy` so the recursive calls can share it.
+#[derive(Clone, Copy)]
+struct CheckEval<'a> {
+    module: &'a Module,
+    paths: &'a HashMap<NodeId, String>,
+    result: &'a Value,
+    scope: Option<&'a CheckScope<'a>>,
+    env: &'a HashMap<String, String>,
+    fallback: Option<&'a crate::eval::EnvLookup>,
+    profile: &'a crate::secret::SecretProfile,
+    redactor: &'a crate::secret::SecretRedactor,
     deadline: Option<std::time::Instant>,
     wall_limit: u64,
+}
+
+fn check_value(
+    cx: &CheckEval<'_>,
     visited: &mut u64,
     account: &mut Accountant,
     expr: NodeId,
     depth: usize,
 ) -> Result<Option<Value>, EvalError> {
+    let CheckEval {
+        module,
+        paths,
+        result,
+        scope,
+        env,
+        fallback,
+        profile,
+        redactor,
+        deadline,
+        wall_limit,
+    } = *cx;
     const MAX_DEPTH: usize = 256;
     if depth > MAX_DEPTH {
         return Ok(None);
@@ -596,9 +634,25 @@ fn check_value(
         Node::Literal(value) => Ok(Some(value.clone())),
         Node::Ident(name) => {
             // Checks are document-level: only the final root table
-            // resolves an identifier. A let or a removed key is T009.
+            // resolves an identifier. A let or a removed key is T009. A
+            // contract check is scoped: a bare identifier resolves in the
+            // projected table and never falls back to the root.
             if profile.path_is_secret(name) {
                 return Ok(None);
+            }
+            if let Some(scope) = scope {
+                if !scope.declared.contains(name.as_str()) {
+                    return Ok(None);
+                }
+                return match scope.value {
+                    Value::Table(map) => match map.get(name).cloned() {
+                        Some(value) => {
+                            rate_check_value(module, profile, redactor, account, expr, value)
+                        }
+                        None => Ok(None),
+                    },
+                    _ => Ok(None),
+                };
             }
             match result {
                 Value::Table(map) => match map.get(name).cloned() {
@@ -613,6 +667,27 @@ fn check_value(
         Node::Ref(target) => {
             if profile.node_is_secret(*target) {
                 return Ok(None);
+            }
+            // A single-segment authored path is a bare identifier: inside
+            // a contract it reads the projected table. A dotted path is
+            // root-anchored and resolves in the final tree.
+            if let Some(scope) = scope {
+                if let Some(path) = paths.get(target) {
+                    if !path.contains('.') && !path.contains('[') {
+                        if !scope.declared.contains(path.as_str()) {
+                            return Ok(None);
+                        }
+                        return match scope.value {
+                            Value::Table(map) => match map.get(path.as_str()).cloned() {
+                                Some(value) => rate_check_value(
+                                    module, profile, redactor, account, expr, value,
+                                ),
+                                None => Ok(None),
+                            },
+                            _ => Ok(None),
+                        };
+                    }
+                }
             }
             match paths.get(target) {
                 Some(path) => {
@@ -659,21 +734,7 @@ fn check_value(
                 );
             }
             match default {
-                Some(default) => check_value(
-                    module,
-                    paths,
-                    result,
-                    env,
-                    fallback,
-                    profile,
-                    redactor,
-                    deadline,
-                    wall_limit,
-                    visited,
-                    account,
-                    *default,
-                    depth + 1,
-                ),
+                Some(default) => check_value(cx, visited, account, *default, depth + 1),
                 // Evaluation maps a missing env to null; a check sees the
                 // same value.
                 None => Ok(Some(Value::Null)),
@@ -685,21 +746,7 @@ fn check_value(
                 match part {
                     crate::ir::InterpPart::Literal(text) => out.push_str(text),
                     crate::ir::InterpPart::Expr(id) => {
-                        let value = check_value(
-                            module,
-                            paths,
-                            result,
-                            env,
-                            fallback,
-                            profile,
-                            redactor,
-                            deadline,
-                            wall_limit,
-                            visited,
-                            account,
-                            *id,
-                            depth + 1,
-                        )?;
+                        let value = check_value(cx, visited, account, *id, depth + 1)?;
                         match value {
                             Some(Value::String(text)) => {
                                 if check_material_text(profile, redactor, &text) {
@@ -731,36 +778,8 @@ fn check_value(
             Ok(Some(Value::String(out)))
         }
         Node::Binary { op, lhs, rhs } => {
-            let left = check_value(
-                module,
-                paths,
-                result,
-                env,
-                fallback,
-                profile,
-                redactor,
-                deadline,
-                wall_limit,
-                visited,
-                account,
-                *lhs,
-                depth + 1,
-            )?;
-            let right = check_value(
-                module,
-                paths,
-                result,
-                env,
-                fallback,
-                profile,
-                redactor,
-                deadline,
-                wall_limit,
-                visited,
-                account,
-                *rhs,
-                depth + 1,
-            )?;
+            let left = check_value(cx, visited, account, *lhs, depth + 1)?;
+            let right = check_value(cx, visited, account, *rhs, depth + 1)?;
             let (Some(left), Some(right)) = (left, right) else {
                 return Ok(None);
             };
@@ -775,21 +794,7 @@ fn check_value(
             Ok(eval_binary(*op, &left, &right).ok())
         }
         Node::Unary { op, expr } => {
-            let value = check_value(
-                module,
-                paths,
-                result,
-                env,
-                fallback,
-                profile,
-                redactor,
-                deadline,
-                wall_limit,
-                visited,
-                account,
-                *expr,
-                depth + 1,
-            )?;
+            let value = check_value(cx, visited, account, *expr, depth + 1)?;
             match value {
                 Some(value) => Ok(eval_unary(*op, &value).ok()),
                 None => Ok(None),
@@ -797,21 +802,7 @@ fn check_value(
         }
         Node::Secret { .. } => Ok(None),
         Node::Quantity { value, unit } => {
-            let amount = check_value(
-                module,
-                paths,
-                result,
-                env,
-                fallback,
-                profile,
-                redactor,
-                deadline,
-                wall_limit,
-                visited,
-                account,
-                *value,
-                depth + 1,
-            )?;
+            let amount = check_value(cx, visited, account, *value, depth + 1)?;
             match amount {
                 Some(Value::Int(number)) => Ok(Some(Value::Quantity(number as f64, unit.clone()))),
                 Some(Value::Float(number)) => Ok(Some(Value::Quantity(number, unit.clone()))),
@@ -904,6 +895,11 @@ struct Validator<'a> {
     /// attaches suggestions to the violations it reports.
     renames: Vec<RenameRequest>,
     coercions: Vec<CoerceRequest>,
+    /// Contract projection mode (L-P22): while set, diagnostics are
+    /// captured as the projection's single T011 (a nested-closed T005
+    /// stays T005) and later failures are dropped.
+    contract_active: bool,
+    contract_failed: bool,
     /// Evaluation deadline for the wall-clock backstop (spec/budgets.md
     /// §2); sampled every 64 validated nodes. `wall_limit` is the
     /// configured milliseconds, carried for the error message.
@@ -1126,6 +1122,11 @@ impl<'a> Validator<'a> {
                 &path,
                 self.spans(value_id, schema_id),
             );
+            // A contract projects onto a table; a non-table value still
+            // fails the projection (the matrix's array-element case).
+            if !self.contract_active {
+                self.validate_contracts(schema_id, value_id, value, segments)?;
+            }
             return Ok(());
         };
         // The arena child ids behind this value table, for spans. Any
@@ -1225,7 +1226,7 @@ impl<'a> Validator<'a> {
                 }
             }
             match map.get(name) {
-                None => self.check_missing(*field_id, segments, map),
+                None => self.check_missing(*field_id, segments, map, schema_id),
                 Some(v) => {
                     // LANG-F-008: a field whose `removed_in` version is at
                     // or below the document schema's own version must not
@@ -1290,7 +1291,10 @@ impl<'a> Validator<'a> {
                                     self.module,
                                     *field_id,
                                     &target,
-                                );
+                                ) || self.contract_schema_has_path(schema_id, &target)
+                                    || self.module.schema.is_some_and(|root| {
+                                        self.contract_schema_has_path(root, &target)
+                                    });
                                 if !named {
                                     // A literal target that names no
                                     // path is a schema typo (once per
@@ -1487,6 +1491,10 @@ impl<'a> Validator<'a> {
                 segments.pop();
             }
         }
+        if self.contract_active && self.contract_failed {
+            return Ok(());
+        }
+        self.validate_contracts(schema_id, value_id, value, segments)?;
         Ok(())
     }
 
@@ -1571,6 +1579,20 @@ impl<'a> Validator<'a> {
                             span: spans.0,
                             file: spans.1,
                         });
+                    } else if self.contract_active {
+                        // A contract never coerces: its detail is the
+                        // plain type mismatch, never a --resilient hint.
+                        self.push(
+                            "T002",
+                            format!(
+                                "schema violation at '{}': expected {}, got {}",
+                                display_path(&path),
+                                field.typ.name(),
+                                value_kind_name(value)
+                            ),
+                            &path,
+                            spans,
+                        );
                     } else {
                         self.push(
                             "T002",
@@ -1736,6 +1758,11 @@ impl<'a> Validator<'a> {
         // set is restored with the rest of the state. `regexes` is a pure
         // compile cache and stays.
         let schema_bugs = self.schema_bugs.clone();
+        // A contract projection's first-failure latch is presentation
+        // state too: a losing branch must not leave it set, or the next
+        // trial's diagnostic would be suppressed and the branch would look
+        // accepted (L-P22 OneOf rollback).
+        let contract_failed = self.contract_failed;
         let result = self.validate_node(branch, value_id, value, segments);
         let accepted = result.is_ok() && self.diagnostics.len() == diagnostics;
         let side_effects = self.fills.len() > fills
@@ -1753,6 +1780,7 @@ impl<'a> Validator<'a> {
         self.renames.truncate(renames);
         self.coercions.truncate(coercions);
         self.schema_bugs = schema_bugs;
+        self.contract_failed = contract_failed;
         match result {
             Ok(()) => Ok((accepted, side_effects, reason)),
             Err(error) => Err(error),
@@ -1810,6 +1838,7 @@ impl<'a> Validator<'a> {
         field_id: NodeId,
         segments: &[PathSeg],
         table: &indexmap::IndexMap<String, Value>,
+        table_schema: NodeId,
     ) {
         let (default_arg, is_null, field_span, requires_arg, is_deprecated) =
             match self.module.get(field_id) {
@@ -1848,7 +1877,12 @@ impl<'a> Validator<'a> {
                     },
                     _ => None,
                 };
-                let named = crate::convert::requires_target_exists(self.module, field_id, &target);
+                let named = crate::convert::requires_target_exists(self.module, field_id, &target)
+                    || self.contract_schema_has_path(table_schema, &target)
+                    || self
+                        .module
+                        .schema
+                        .is_some_and(|root| self.contract_schema_has_path(root, &target));
                 let enabled = if named {
                     self.requires_enabled(table, &target)
                 } else if display.is_none() {
@@ -2834,6 +2868,38 @@ impl<'a> Validator<'a> {
         meta: DiagMeta,
     ) {
         let (span, file) = spans;
+        if self.contract_active {
+            // One projection emits exactly one diagnostic: the first
+            // error-severity failure. Suggest-only repairs and warnings
+            // never consume the slot.
+            if self.contract_failed || meta.severity != Severity::Error {
+                return;
+            }
+            self.contract_failed = true;
+            let (code, message) = if code == "T005" {
+                (code.to_string(), message)
+            } else {
+                (
+                    "T011".to_string(),
+                    format!(
+                        "contract violation at '{}': {}",
+                        display_path(path),
+                        contract_detail(&message)
+                    ),
+                )
+            };
+            self.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code,
+                message,
+                path: Some(path.to_string()),
+                span,
+                repair: None,
+                confidence: 1.0,
+                file,
+            });
+            return;
+        }
         self.diagnostics.push(Diagnostic {
             severity: meta.severity,
             code: code.into(),
@@ -2844,6 +2910,383 @@ impl<'a> Validator<'a> {
             confidence: meta.confidence,
             file,
         });
+    }
+    /// L-P22 identity pre-pass. Runs before any validation diagnostic:
+    /// every demanded contract's identity is computed once, charged by its
+    /// binary byte length, and a refusal is the whole validation verdict.
+    fn contract_identity_pre_pass(&mut self, schema_id: NodeId) -> Result<(), EvalError> {
+        let mut computed = std::collections::HashSet::new();
+        let mut stack: Vec<(NodeId, String)> = vec![(schema_id, String::new())];
+        while let Some((id, path)) = stack.pop() {
+            let Some(node) = self.module.get(id) else {
+                continue;
+            };
+            let mut children: Vec<(NodeId, String)> = Vec::new();
+            match node {
+                Node::SchemaTable {
+                    fields, contracts, ..
+                } => {
+                    // Demand is per table path (path_in_cone already treats
+                    // ancestors as in-cone); a child table outside the cone
+                    // does not inherit its parent's demand.
+                    let table_demanded = self.contract_path_demanded(&path);
+                    for contract in contracts {
+                        if !table_demanded && !self.contract_checks_demand(contract, &path) {
+                            continue;
+                        }
+                        if !computed.insert(contract.schema) {
+                            continue;
+                        }
+                        let key = match crate::ir::contract_identity_key(self.module, contract) {
+                            Ok(key) => key,
+                            Err(message) => {
+                                return Err(self.contract_identity_refusal(message, contract));
+                            }
+                        };
+                        self.account.charge(
+                            self.module,
+                            Some(contract.schema),
+                            (key.len() / 2) as u64,
+                        )?;
+                    }
+                    for (name, child) in fields {
+                        children.push((*child, join_schema_path(&path, name)));
+                    }
+                    for contract in contracts {
+                        children.push((contract.schema, path.clone()));
+                    }
+                }
+                Node::SchemaField { field } => {
+                    for branch in &field.one_of {
+                        children.push((*branch, path.clone()));
+                    }
+                }
+                Node::SchemaArray { element } => {
+                    children.push((*element, path.clone()));
+                }
+                _ => {}
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a schema-table path lies in the demanded cone.
+    fn contract_path_demanded(&self, path: &str) -> bool {
+        match self.demand {
+            Closure::All => true,
+            Closure::Cone { path: cone, .. } => {
+                path.is_empty() || crate::eval::demand::path_in_cone(path, cone)
+            }
+        }
+    }
+
+    /// Whether any of a contract's check rules can demand it under a cone.
+    fn contract_checks_demand(&self, contract: &crate::ir::Contract, owning_path: &str) -> bool {
+        match self.demand {
+            Closure::All => true,
+            Closure::Cone { path: cone, .. } => {
+                let Some(rules) = self.module.schema_checks.get(&contract.schema) else {
+                    return false;
+                };
+                for rule in rules {
+                    if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                        continue;
+                    }
+                    match crate::eval::demand::contract_check_paths(
+                        self.module,
+                        rule.expr,
+                        owning_path,
+                    ) {
+                        Some(paths) if !paths.is_empty() => {
+                            if paths
+                                .iter()
+                                .any(|read| crate::eval::demand::path_in_cone(read, cone))
+                            {
+                                return true;
+                            }
+                        }
+                        // Empty or unresolvable footprints always run.
+                        _ => return true,
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// The single E020 refusal a failed contract identity produces.
+    fn contract_identity_refusal(
+        &self,
+        message: &'static str,
+        contract: &crate::ir::Contract,
+    ) -> EvalError {
+        let span = contract
+            .span
+            .clone()
+            .or_else(|| self.module.node_spans.get(&contract.schema).cloned());
+        let file = self.module.node_files.get(&contract.schema).cloned();
+        EvalError::ValidationFailed {
+            diagnostics: vec![Diagnostic {
+                severity: Severity::Error,
+                code: "E020".into(),
+                message: message.to_string(),
+                path: None,
+                span,
+                repair: None,
+                confidence: 1.0,
+                file,
+            }],
+        }
+    }
+
+    /// Whether one contract check rule runs under the current demand: its
+    /// mapped read paths must intersect the cone (or a path the cone
+    /// closure demanded); an empty/unresolvable footprint always runs.
+    fn contract_rule_demanded(&self, rule: &crate::ir::CheckRule, owning_path: &str) -> bool {
+        match self.demand {
+            Closure::All => true,
+            Closure::Cone { path: cone, .. } => {
+                match crate::eval::demand::contract_check_paths(self.module, rule.expr, owning_path)
+                {
+                    None => true,
+                    Some(paths) => paths.iter().any(|read| {
+                        crate::eval::demand::path_in_cone(read, cone)
+                            || self.demand.demands_path(read)
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Whether a dotted path names a schema node when contract fields are
+    /// traversed at their projected path (L-P22): the live outer-field
+    /// walk does not see a key declared only inside a contract.
+    fn contract_schema_has_path(&self, table: NodeId, path: &str) -> bool {
+        let mut id = table;
+        for segment in path.split('.') {
+            let Some(Node::SchemaTable {
+                fields, contracts, ..
+            }) = self.module.get(id)
+            else {
+                return false;
+            };
+            let next = fields.get(segment).copied().or_else(|| {
+                contracts
+                    .iter()
+                    .find_map(|contract| match self.module.get(contract.schema) {
+                        Some(Node::SchemaTable {
+                            fields: contract_fields,
+                            ..
+                        }) => contract_fields.get(segment).copied(),
+                        _ => None,
+                    })
+            });
+            let Some(next) = next else {
+                return false;
+            };
+            id = next;
+        }
+        matches!(
+            self.module.get(id),
+            Some(Node::SchemaField { .. } | Node::SchemaTable { .. } | Node::SchemaArray { .. })
+        )
+    }
+
+    /// Apply the contracts conjoined on one table, in identity order, as
+    /// projections: repairs are disabled, the first failure is the table's
+    /// one contract diagnostic, and a failure stops later contracts here.
+    fn validate_contracts(
+        &mut self,
+        schema_id: NodeId,
+        value_id: Option<NodeId>,
+        value: &Value,
+        segments: &mut Vec<PathSeg>,
+    ) -> Result<(), EvalError> {
+        let contracts = match self.module.get(schema_id) {
+            Some(Node::SchemaTable { contracts, .. }) => contracts.clone(),
+            _ => Vec::new(),
+        };
+        if contracts.is_empty() {
+            return Ok(());
+        }
+        let mut ordered: Vec<(String, crate::ir::Contract)> = Vec::new();
+        let nested_projection = self.contract_active;
+        for contract in contracts {
+            if !self.contract_path_demanded(&render_path(segments))
+                && !self.contract_checks_demand(&contract, &render_path(segments))
+            {
+                continue;
+            }
+            let key = match crate::ir::contract_identity_key(self.module, &contract) {
+                Ok(key) => key,
+                Err(message) => return Err(self.contract_identity_refusal(message, &contract)),
+            };
+            ordered.push((key, contract));
+        }
+        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        for (_, contract) in ordered {
+            let (fields, closed) = match self.module.get(contract.schema) {
+                Some(Node::SchemaTable { fields, closed, .. }) => (fields.clone(), *closed),
+                _ => continue,
+            };
+            let saved_resilient = self.resilient;
+            let saved_fills = std::mem::take(&mut self.fills);
+            let saved_renames = std::mem::take(&mut self.renames);
+            let saved_coercions = std::mem::take(&mut self.coercions);
+            let saved_bugs = std::mem::take(&mut self.schema_bugs);
+            if !nested_projection {
+                self.resilient = false;
+                self.contract_active = true;
+                self.contract_failed = false;
+            }
+            let result =
+                self.validate_table(contract.schema, &fields, closed, value_id, value, segments);
+            let failed = self.contract_failed;
+            if !nested_projection {
+                self.contract_active = false;
+                self.resilient = saved_resilient;
+            }
+            self.fills = saved_fills;
+            self.renames = saved_renames;
+            self.coercions = saved_coercions;
+            self.schema_bugs = saved_bugs;
+            result?;
+            if failed {
+                return Ok(());
+            }
+            self.validate_contract_checks(&contract, value_id, value, segments)?;
+            if self.contract_failed {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate one contract's check rules against the projected table
+    /// value. Bare identifiers are relative to the projection; dotted
+    /// reads are root-anchored. The first failing rule is the projection's
+    /// single T011.
+    fn validate_contract_checks(
+        &mut self,
+        contract: &crate::ir::Contract,
+        value_id: Option<NodeId>,
+        value: &Value,
+        segments: &[PathSeg],
+    ) -> Result<(), EvalError> {
+        let rules = match self.module.schema_checks.get(&contract.schema) {
+            Some(rules) => rules.clone(),
+            None => return Ok(()),
+        };
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let path = render_path(segments);
+        if !self.contract_path_demanded(&path) && !self.contract_checks_demand(contract, &path) {
+            return Ok(());
+        }
+        let profile = match self.material {
+            Some(profile) => profile.clone(),
+            None => crate::secret::SecretProfile::analyze(self.module),
+        };
+        let redactor = runtime_secret_redactor(self.values, &profile);
+        let paths = self.module.value_paths();
+        let declared: std::collections::HashSet<String> = match self.module.get(contract.schema) {
+            Some(Node::SchemaTable { fields, .. }) => fields.keys().cloned().collect(),
+            _ => std::collections::HashSet::new(),
+        };
+        let mut visited = 0u64;
+        for rule in &rules {
+            if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                continue;
+            }
+            if !self.contract_rule_demanded(rule, &path) {
+                continue;
+            }
+            self.account
+                .charge(self.module, Some(rule.expr), rule.source.len() as u64)?;
+            let scope = CheckScope {
+                value,
+                declared: &declared,
+            };
+            let cx = CheckEval {
+                module: self.module,
+                paths: &paths,
+                result: self.root.as_ref(),
+                scope: Some(&scope),
+                env: self.env,
+                fallback: None,
+                profile: &profile,
+                redactor: &redactor,
+                deadline: self.deadline,
+                wall_limit: self.wall_limit,
+            };
+            let outcome = check_value(&cx, &mut visited, self.account, rule.expr, 0)?;
+            if matches!(outcome, Some(Value::Bool(true))) {
+                continue;
+            }
+            let shown_name = profile
+                .redact_authored_text(&rule.name)
+                .unwrap_or_else(|| rule.name.clone());
+            let shown_name = redactor
+                .redact_every_occurrence(&shown_name)
+                .unwrap_or(shown_name);
+            let message = match &outcome {
+                        Some(Value::Bool(false)) => format!("check '{shown_name}' failed"),
+                        Some(other) => format!(
+                            "check '{shown_name}' must evaluate to a boolean, got {}",
+                            value_kind_name(other)
+                        ),
+                        None => format!(
+                            "check '{shown_name}' could not be evaluated (an operand is missing, material, or not comparable)"
+                        ),
+                    };
+            let already_active = self.contract_active;
+            if !already_active {
+                self.contract_active = true;
+                self.contract_failed = false;
+            }
+            self.push(
+                "T009",
+                message,
+                &path,
+                // T011 SPAN ruling: the failing projected path's value node
+                // when it exists, else the contract schema node. The rule's
+                // own span points inside the contract declaration (or an
+                // include file), which is not where the value failed.
+                self.spans(value_id, contract.schema),
+            );
+            let failed = self.contract_failed;
+            if !already_active {
+                self.contract_active = false;
+            }
+            if failed {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The detail half of a schema violation message: T011 copies what the
+/// underlying T002/T003/T004 would have said at the projected path.
+fn contract_detail(message: &str) -> String {
+    if let Some(rest) = message.strip_prefix("schema violation at '") {
+        if let Some(index) = rest.find("': ") {
+            return rest[index + 3..].to_string();
+        }
+    }
+    message.to_string()
+}
+
+/// A schema path with one field name appended.
+fn join_schema_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
     }
 }
 

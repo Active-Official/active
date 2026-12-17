@@ -44,6 +44,11 @@ pub mod code {
     /// A schema block was removed (L-P59 §6.8). Breaking: the contract
     /// consumers relied on is withdrawn.
     pub const SCHEMA_REMOVED: &str = "C049";
+    /// A contract promise was loosened (L-P22): a required key became
+    /// optional, a constraint widened, a nested `closed` flag was removed,
+    /// or contract metadata was removed. Informational: old documents
+    /// still validate, so consumers must be told deliberately.
+    pub const CONTRACT_RELAXED: &str = "C050";
     /// Breaking-change summary for a non-empty error set.
     pub const BREAKING_SUMMARY: &str = "E040";
 }
@@ -326,11 +331,14 @@ fn branch_blob_max(module: &Module, slot: Option<crate::ir::NodeId>) -> (Option<
     }
 }
 
-fn branch_fact(module: &Module, id: crate::ir::NodeId) -> BranchFact {
-    let key = crate::ir::schema_node_key(module, id);
-    let key_open = crate::ir::schema_node_key_open(module, id);
-    let key_shape = crate::ir::schema_node_key_shape(module, id);
-    let closed_flags = crate::ir::schema_node_closed_flags(module, id);
+fn branch_fact(
+    module: &Module,
+    id: crate::ir::NodeId,
+) -> Result<BranchFact, crate::convert::schema_extract::ExtractError> {
+    let key = crate::ir::schema_node_key(module, id)?;
+    let key_open = crate::ir::schema_node_key_open(module, id)?;
+    let key_shape = crate::ir::schema_node_key_shape(module, id)?;
+    let closed_flags = crate::ir::schema_node_closed_flags(module, id)?;
     match module.get(id) {
         Some(Node::SchemaField { field }) if field.one_of.is_empty() => {
             let (min, c_min) = branch_number(module, field.min);
@@ -356,7 +364,7 @@ fn branch_fact(module: &Module, id: crate::ir::NodeId) -> BranchFact {
                 blob_max,
                 blob_media,
             };
-            BranchFact {
+            Ok(BranchFact {
                 key,
                 key_open,
                 key_shape,
@@ -375,23 +383,19 @@ fn branch_fact(module: &Module, id: crate::ir::NodeId) -> BranchFact {
                 opaque: field.branch_opaque(module),
                 table: None,
                 element: None,
-            }
+            })
         }
         Some(Node::SchemaTable { fields, closed, .. }) => {
-            let shape = TableShape {
-                closed: *closed,
-                fields: fields
-                    .iter()
-                    .map(|(name, child)| {
-                        (
-                            name.clone(),
-                            branch_required(module, *child),
-                            branch_fact(module, *child),
-                        )
-                    })
-                    .collect(),
-            };
-            BranchFact {
+            let mut shaped = Vec::with_capacity(fields.len());
+            let mut computed = false;
+            let mut opaque = false;
+            for (name, child) in fields {
+                let fact = branch_fact(module, *child)?;
+                computed |= fact.computed;
+                opaque |= fact.opaque;
+                shaped.push((name.clone(), branch_required(module, *child), fact));
+            }
+            Ok(BranchFact {
                 key,
                 key_open,
                 key_shape,
@@ -399,49 +403,56 @@ fn branch_fact(module: &Module, id: crate::ir::NodeId) -> BranchFact {
                 nested: None,
                 base: "Table".to_string(),
                 leaf: None,
-                computed: shape.fields.iter().any(|(_, _, fact)| fact.computed),
-                opaque: shape.fields.iter().any(|(_, _, fact)| fact.opaque),
-                table: Some(shape),
+                computed,
+                opaque,
+                table: Some(TableShape {
+                    closed: *closed,
+                    fields: shaped,
+                }),
                 element: None,
-            }
+            })
         }
-        Some(Node::SchemaArray { element }) => BranchFact {
+        Some(Node::SchemaArray { element }) => {
+            let fact = branch_fact(module, *element)?;
+            let opaque = fact.opaque;
+            Ok(BranchFact {
+                key,
+                key_open,
+                key_shape,
+                closed_flags,
+                nested: None,
+                base: "Array".to_string(),
+                leaf: None,
+                computed: false,
+                opaque,
+                table: None,
+                element: Some(Box::new(fact)),
+            })
+        }
+        Some(Node::SchemaField { field }) => {
+            let mut nested = Vec::with_capacity(field.one_of.len());
+            for branch in &field.one_of {
+                nested.push(branch_fact(module, *branch)?);
+            }
+            Ok(BranchFact {
+                // A nested disjunction is flattened by the parser; this is
+                // defensive only. The nested facts let messages describe the
+                // alternative that changed.
+                key: field.branch_key(module),
+                key_open,
+                key_shape,
+                closed_flags,
+                nested: Some(nested),
+                base: "OneOf".to_string(),
+                leaf: None,
+                computed: false,
+                opaque: field.branch_opaque(module),
+                table: None,
+                element: None,
+            })
+        }
+        _ => Ok(BranchFact {
             key,
-            key_open,
-            key_shape,
-            closed_flags,
-            nested: None,
-            base: "Array".to_string(),
-            leaf: None,
-            computed: false,
-            opaque: branch_fact(module, *element).opaque,
-            table: None,
-            element: Some(Box::new(branch_fact(module, *element))),
-        },
-        Some(Node::SchemaField { field }) => BranchFact {
-            // A nested disjunction is flattened by the parser; this is
-            // defensive only. The nested facts let messages describe the
-            // alternative that changed.
-            key: field.branch_key(module),
-            key_open,
-            key_shape,
-            closed_flags,
-            nested: Some(
-                field
-                    .one_of
-                    .iter()
-                    .map(|branch| branch_fact(module, *branch))
-                    .collect(),
-            ),
-            base: "OneOf".to_string(),
-            leaf: None,
-            computed: false,
-            opaque: field.branch_opaque(module),
-            table: None,
-            element: None,
-        },
-        _ => BranchFact {
-            key: "schema".to_string(),
             key_open,
             key_shape,
             closed_flags,
@@ -452,7 +463,7 @@ fn branch_fact(module: &Module, id: crate::ir::NodeId) -> BranchFact {
             opaque: true,
             table: None,
             element: None,
-        },
+        }),
     }
 }
 
@@ -553,7 +564,10 @@ fn widens(old: &BranchFact, new: &BranchFact) -> bool {
         && opt_text_ok(&o.blob_media, &n.blob_media)
 }
 
-fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
+fn constraints_of(
+    module: &Module,
+    field: &SchemaField,
+) -> Result<Constraints, crate::convert::schema_extract::ExtractError> {
     fn number(module: &Module, id: Option<crate::ir::NodeId>) -> (Option<Bound>, bool) {
         // A numeric bound can be written as an Int/Float literal, a
         // duration literal (canonical ms), or a static quantity
@@ -615,11 +629,10 @@ fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
     let one_of = if field.one_of.is_empty() {
         None
     } else {
-        let mut branches: Vec<BranchFact> = field
-            .one_of
-            .iter()
-            .map(|branch| branch_fact(module, *branch))
-            .collect();
+        let mut branches: Vec<BranchFact> = Vec::with_capacity(field.one_of.len());
+        for branch in &field.one_of {
+            branches.push(branch_fact(module, *branch)?);
+        }
         branches.sort_by(|a, b| a.key.cmp(&b.key));
         branches.dedup_by(|a, b| a == b);
         Some(branches)
@@ -639,7 +652,7 @@ fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
     let requires = field.requires.map(|id| {
         crate::ir::expr_signature(module, id).unwrap_or_else(|| "<computed>".to_string())
     });
-    Constraints {
+    Ok(Constraints {
         min,
         max,
         min_len,
@@ -653,7 +666,7 @@ fn constraints_of(module: &Module, field: &SchemaField) -> Constraints {
         default,
         requires,
         deprecated: field.deprecated.clone(),
-    }
+    })
 }
 
 /// True when `new` can reject a document `old` accepted.
@@ -781,7 +794,11 @@ fn describe_constraints(c: &Constraints) -> String {
     }
 }
 
-fn row_for_field(module: &Module, path: &str, field: &SchemaField) -> Row {
+fn row_for_field(
+    module: &Module,
+    path: &str,
+    field: &SchemaField,
+) -> Result<Row, crate::convert::schema_extract::ExtractError> {
     let blob = matches!(field.typ, crate::types::ActiveType::Blob).then(|| {
         (
             literal_int(module, field.blob_max_size),
@@ -794,22 +811,27 @@ fn row_for_field(module: &Module, path: &str, field: &SchemaField) -> Row {
         || field
             .blob_media_type
             .is_some_and(|id| literal_string(module, Some(id)).is_none());
-    Row {
+    Ok(Row {
         path: path.to_string(),
         signature: field.typ.name(),
-        constraints: constraints_of(module, field),
+        constraints: constraints_of(module, field)?,
         required: field_required(module, field),
         removed_in: field.removed_in.clone(),
         blob,
         blob_dynamic,
-    }
+    })
 }
 
 /// Collect every schema entry (tables and arrays included) as dotted
 /// rows in source order.
-fn collect_rows(module: &Module, root: crate::ir::NodeId, prefix: &str, out: &mut Vec<Row>) {
+fn collect_rows(
+    module: &Module,
+    root: crate::ir::NodeId,
+    prefix: &str,
+    out: &mut Vec<Row>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
     let Some(Node::SchemaTable { fields, .. }) = module.get(root) else {
-        return;
+        return Ok(());
     };
     for (key, id) in fields {
         let path = if prefix.is_empty() {
@@ -818,7 +840,9 @@ fn collect_rows(module: &Module, root: crate::ir::NodeId, prefix: &str, out: &mu
             format!("{prefix}.{key}")
         };
         match module.get(*id) {
-            Some(Node::SchemaField { field }) => out.push(row_for_field(module, &path, field)),
+            Some(Node::SchemaField { field }) => {
+                out.push(row_for_field(module, &path, field)?);
+            }
             Some(Node::SchemaTable { closed, .. }) => {
                 out.push(Row {
                     path: path.clone(),
@@ -835,7 +859,7 @@ fn collect_rows(module: &Module, root: crate::ir::NodeId, prefix: &str, out: &mu
                     blob: None,
                     blob_dynamic: false,
                 });
-                collect_rows(module, *id, &path, out);
+                collect_rows(module, *id, &path, out)?;
             }
             Some(Node::SchemaArray { element }) => {
                 out.push(Row {
@@ -851,17 +875,21 @@ fn collect_rows(module: &Module, root: crate::ir::NodeId, prefix: &str, out: &mu
                 // fields, nested arrays recurse, and a scalar element is
                 // a row at `path[]` (this is how Array<Blob> bounds and
                 // media changes become visible).
-                collect_element_rows(module, *element, &format!("{path}[]"), out);
+                collect_element_rows(module, *element, &format!("{path}[]"), out)?;
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn collect_fields(module: &Module, root: crate::ir::NodeId) -> Vec<Row> {
+fn collect_fields(
+    module: &Module,
+    root: crate::ir::NodeId,
+) -> Result<Vec<Row>, crate::convert::schema_extract::ExtractError> {
     let mut out = Vec::new();
-    collect_rows(module, root, "", &mut out);
-    out
+    collect_rows(module, root, "", &mut out)?;
+    Ok(out)
 }
 
 /// Rows inside an array element. Table elements expand to
@@ -872,7 +900,7 @@ fn collect_element_rows(
     element: crate::ir::NodeId,
     prefix: &str,
     out: &mut Vec<Row>,
-) {
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
     match module.get(element) {
         Some(Node::SchemaTable { closed, .. }) => {
             // L-P11: the element table's own row carries its closed flag;
@@ -890,7 +918,7 @@ fn collect_element_rows(
                 blob: None,
                 blob_dynamic: false,
             });
-            collect_rows(module, element, prefix, out);
+            collect_rows(module, element, prefix, out)?;
         }
         Some(Node::SchemaArray { element: inner }) => {
             out.push(Row {
@@ -902,11 +930,14 @@ fn collect_element_rows(
                 blob: None,
                 blob_dynamic: false,
             });
-            collect_element_rows(module, *inner, &format!("{prefix}[]"), out);
+            collect_element_rows(module, *inner, &format!("{prefix}[]"), out)?;
         }
-        Some(Node::SchemaField { field }) => out.push(row_for_field(module, prefix, field)),
+        Some(Node::SchemaField { field }) => {
+            out.push(row_for_field(module, prefix, field)?);
+        }
         _ => {}
     }
+    Ok(())
 }
 
 fn schema_meta(module: &Module) -> crate::ir::SchemaMeta {
@@ -1083,6 +1114,648 @@ fn one_of_closed_changes(old: &[BranchFact], new: &[BranchFact]) -> Vec<(String,
     changes
 }
 
+/// Whether a contract is EMPTY (L-P22): no fields, no check rules, and no
+/// metadata. Empty and absent are the same promise, so both emit no verdict
+/// and identical generator bytes.
+fn contract_is_empty(module: &Module, contract: &crate::ir::Contract) -> bool {
+    match module.get(contract.schema) {
+        Some(Node::SchemaTable { fields, meta, .. }) => {
+            fields.is_empty()
+                && meta.version.is_none()
+                && meta.min_reader.is_none()
+                && meta.min_writer.is_none()
+                && module
+                    .schema_checks
+                    .get(&contract.schema)
+                    .is_none_or(|rules| rules.is_empty())
+        }
+        _ => true,
+    }
+}
+
+fn contract_list(module: &Module, table: crate::ir::NodeId) -> Vec<crate::ir::Contract> {
+    match module.get(table) {
+        Some(Node::SchemaTable { contracts, .. }) => contracts.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The two documents and their analyzed material profiles, grouped so the
+/// contract walk stays below the argument ceiling.
+struct CompatDocs<'a> {
+    old: &'a Module,
+    new: &'a Module,
+}
+
+/// Compare the contracts conjoined on one table: identical identities pair
+/// first and emit nothing; the remainders pair in identity order for the
+/// field/check/metadata diff; unpaired old contracts are one C050 removal;
+/// unpaired new contracts follow the appearance composition rule.
+fn compare_contract_sets(
+    docs: &CompatDocs<'_>,
+    old_table: crate::ir::NodeId,
+    new_table: crate::ir::NodeId,
+    owning_path: &str,
+    findings: &mut Vec<CompatFinding>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
+    let mut old_entries: Vec<(String, crate::ir::Contract)> = Vec::new();
+    for contract in contract_list(docs.old, old_table) {
+        if contract_is_empty(docs.old, &contract) {
+            continue;
+        }
+        let key = crate::ir::contract_identity_key(docs.old, &contract)?;
+        old_entries.push((key, contract));
+    }
+    let mut new_entries: Vec<(String, crate::ir::Contract)> = Vec::new();
+    for contract in contract_list(docs.new, new_table) {
+        if contract_is_empty(docs.new, &contract) {
+            continue;
+        }
+        let key = crate::ir::contract_identity_key(docs.new, &contract)?;
+        new_entries.push((key, contract));
+    }
+    let mut old_paired = vec![false; old_entries.len()];
+    let mut new_paired = vec![false; new_entries.len()];
+    for (i, (key, _)) in old_entries.iter().enumerate() {
+        if let Some(j) = new_entries
+            .iter()
+            .enumerate()
+            .position(|(j, (new_key, _))| !new_paired[j] && new_key == key)
+        {
+            old_paired[i] = true;
+            new_paired[j] = true;
+        }
+    }
+    let mut old_rest: Vec<(String, crate::ir::Contract)> = old_entries
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !old_paired[*i])
+        .map(|(_, entry)| entry)
+        .collect();
+    let mut new_rest: Vec<(String, crate::ir::Contract)> = new_entries
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !new_paired[*i])
+        .map(|(_, entry)| entry)
+        .collect();
+    old_rest.sort_by(|left, right| left.0.cmp(&right.0));
+    new_rest.sort_by(|left, right| left.0.cmp(&right.0));
+    let paired = old_rest.len().min(new_rest.len());
+    for index in 0..paired {
+        compare_contract_pair(
+            docs,
+            &old_rest[index].1,
+            &new_rest[index].1,
+            owning_path,
+            findings,
+        )?;
+    }
+    for (_, contract) in old_rest.iter().skip(paired) {
+        compare_contract_removal(contract, owning_path, findings);
+    }
+    for (_, contract) in new_rest.iter().skip(paired) {
+        compare_contract_appearance(docs.new, contract, owning_path, findings)?;
+    }
+    Ok(())
+}
+
+/// One paired contract: metadata, fields and check rules.
+fn compare_contract_pair(
+    docs: &CompatDocs<'_>,
+    old_contract: &crate::ir::Contract,
+    new_contract: &crate::ir::Contract,
+    owning_path: &str,
+    findings: &mut Vec<CompatFinding>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
+    compare_contract_metadata(
+        docs.old,
+        old_contract,
+        docs.new,
+        new_contract,
+        owning_path,
+        findings,
+    );
+    // Fields (nested tables/arrays included) as dotted rows rooted at the
+    // owning table path.
+    let mut old_rows = Vec::new();
+    collect_rows(docs.old, old_contract.schema, owning_path, &mut old_rows)?;
+    let mut new_rows = Vec::new();
+    collect_rows(docs.new, new_contract.schema, owning_path, &mut new_rows)?;
+    let old_by_path: HashMap<&str, &Row> = old_rows
+        .iter()
+        .map(|row| (row.path.as_str(), row))
+        .collect();
+    let new_by_path: HashMap<&str, &Row> = new_rows
+        .iter()
+        .map(|row| (row.path.as_str(), row))
+        .collect();
+    for row in &old_rows {
+        let field_name = leaf_name(&row.path);
+        match new_by_path.get(row.path.as_str()) {
+            None => findings.push(CompatFinding::info(
+                code::CONTRACT_RELAXED,
+                &row.path,
+                format!(
+                    "contract key '{field_name}' removed: the promised key is no longer required"
+                ),
+            )),
+            Some(new_row) => {
+                if row.signature != new_row.signature {
+                    findings.push(CompatFinding::error(
+                        "C042",
+                        &row.path,
+                        format!(
+                            "contract key '{field_name}' type changed from {} to {}",
+                            row.signature, new_row.signature
+                        ),
+                    ));
+                }
+                if tightened(&row.constraints, &new_row.constraints) {
+                    findings.push(CompatFinding::error(
+                        "C042",
+                        &row.path,
+                        format!(
+                            "contract key '{field_name}' narrowed: {}",
+                            describe_constraints(&new_row.constraints)
+                        ),
+                    ));
+                } else if tightened(&new_row.constraints, &row.constraints) {
+                    findings.push(CompatFinding::info(
+                        code::CONTRACT_RELAXED,
+                        &row.path,
+                        format!(
+                            "contract key '{field_name}' loosened: {}",
+                            describe_constraints(&new_row.constraints)
+                        ),
+                    ));
+                } else if enum_widened(&row.constraints, &new_row.constraints) {
+                    findings.push(CompatFinding::info(
+                        code::CONTRACT_RELAXED,
+                        &row.path,
+                        format!("contract key '{field_name}' enum widened"),
+                    ));
+                }
+                match (row.constraints.closed, new_row.constraints.closed) {
+                    (Some(true), Some(false) | None) | (None, Some(false)) => {
+                        findings.push(CompatFinding::info(
+                            code::CONTRACT_RELAXED,
+                            &row.path,
+                            format!("contract closed flag removed at '{}'", row.path),
+                        ));
+                    }
+                    (Some(false) | None, Some(true)) => {
+                        findings.push(CompatFinding::error(
+                            "C046",
+                            &row.path,
+                            format!("contract table '{}' closed", row.path),
+                        ));
+                    }
+                    _ => {}
+                }
+                if row.required != new_row.required {
+                    if new_row.required {
+                        findings.push(CompatFinding::error(
+                            "C042",
+                            &row.path,
+                            format!("contract key '{field_name}' became required"),
+                        ));
+                    } else {
+                        findings.push(CompatFinding::info(
+                            code::CONTRACT_RELAXED,
+                            &row.path,
+                            format!("contract key '{field_name}' became optional"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for row in &new_rows {
+        if old_by_path.contains_key(row.path.as_str()) {
+            continue;
+        }
+        let field_name = leaf_name(&row.path);
+        if row.required {
+            findings.push(CompatFinding::error(
+                "C040",
+                &row.path,
+                format!("contract key '{field_name}' added: old documents fail the new contract"),
+            ));
+        } else {
+            findings.push(CompatFinding::info(
+                "C040",
+                &row.path,
+                format!("contract key '{field_name}' added with no required key"),
+            ));
+        }
+    }
+    // Deprecation notes are informational; the reason is never echoed.
+    let old_fields = contract_field_map(docs.old, old_contract.schema)?;
+    let new_fields = contract_field_map(docs.new, new_contract.schema)?;
+    for (name, old_field) in &old_fields {
+        let Some(new_field) = new_fields.get(name) else {
+            continue;
+        };
+        if old_field.deprecated != new_field.deprecated {
+            findings.push(CompatFinding::info(
+                "C047",
+                &owner_path_field(owning_path, name),
+                format!("contract key '{name}' deprecation note changed"),
+            ));
+        }
+    }
+    compare_contract_checks(
+        docs.old,
+        old_contract.schema,
+        docs.new,
+        new_contract.schema,
+        owning_path,
+        findings,
+    );
+    Ok(())
+}
+
+fn compare_contract_metadata(
+    old: &Module,
+    old_contract: &crate::ir::Contract,
+    new: &Module,
+    new_contract: &crate::ir::Contract,
+    owning_path: &str,
+    findings: &mut Vec<CompatFinding>,
+) {
+    let old_meta = schema_meta_of(old, old_contract.schema);
+    let new_meta = schema_meta_of(new, new_contract.schema);
+    let base = if owning_path.is_empty() {
+        "contract".to_string()
+    } else {
+        format!("{owning_path}.contract")
+    };
+    let old_version = old_meta.version.as_deref().and_then(parse_version);
+    let new_version = new_meta.version.as_deref().and_then(parse_version);
+    if let (Some(old_version), Some(new_version)) = (old_version, new_version) {
+        if new_version < old_version {
+            findings.push(CompatFinding::error(
+                "C043",
+                &format!("{base}.version"),
+                format!(
+                    "contract version regressed from {} to {}",
+                    old_meta.version.as_deref().unwrap_or(""),
+                    new_meta.version.as_deref().unwrap_or("")
+                ),
+            ));
+        }
+    }
+    if let Some(old_version) = old_version {
+        for (name, floor) in [
+            ("min_reader", &new_meta.min_reader),
+            ("min_writer", &new_meta.min_writer),
+        ] {
+            if let Some(version) = floor.as_deref().and_then(parse_version) {
+                if version > old_version {
+                    findings.push(CompatFinding::error(
+                        "C044",
+                        &format!("{base}.{name}"),
+                        format!(
+                            "contract {name} {} exceeds old contract version {}",
+                            floor.as_deref().unwrap_or(""),
+                            old_meta.version.as_deref().unwrap_or("")
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let removed = [
+        ("version", &old_meta.version, &new_meta.version),
+        ("min_reader", &old_meta.min_reader, &new_meta.min_reader),
+        ("min_writer", &old_meta.min_writer, &new_meta.min_writer),
+    ]
+    .iter()
+    .any(|(_, old_slot, new_slot)| old_slot.is_some() && new_slot.is_none());
+    if removed {
+        findings.push(CompatFinding::info(
+            code::CONTRACT_RELAXED,
+            owning_path,
+            format!(
+                "contract metadata removed at '{}'",
+                display_owner(owning_path)
+            ),
+        ));
+    }
+}
+
+fn compare_contract_checks(
+    old: &Module,
+    old_id: crate::ir::NodeId,
+    new: &Module,
+    new_id: crate::ir::NodeId,
+    owning_path: &str,
+    findings: &mut Vec<CompatFinding>,
+) {
+    let old_rules = old.schema_checks.get(&old_id).cloned().unwrap_or_default();
+    let new_rules = new.schema_checks.get(&new_id).cloned().unwrap_or_default();
+    let mut new_used = vec![false; new_rules.len()];
+    let mut old_unmatched = Vec::new();
+    for rule in &old_rules {
+        if let Some(j) = new_rules.iter().enumerate().position(|(j, candidate)| {
+            !new_used[j] && candidate.name == rule.name && candidate.source == rule.source
+        }) {
+            new_used[j] = true;
+            continue;
+        }
+        if let Some(j) = new_rules
+            .iter()
+            .enumerate()
+            .position(|(j, candidate)| !new_used[j] && candidate.name == rule.name)
+        {
+            new_used[j] = true;
+            findings.push(CompatFinding::error(
+                "C045",
+                owning_path,
+                format!("contract check '{}' changed", rule.name),
+            ));
+            continue;
+        }
+        old_unmatched.push(rule);
+    }
+    for rule in old_unmatched {
+        findings.push(CompatFinding::info(
+            code::CONTRACT_RELAXED,
+            owning_path,
+            format!("contract check '{}' removed", rule.name),
+        ));
+    }
+    for (j, rule) in new_rules.iter().enumerate() {
+        if !new_used[j] {
+            findings.push(CompatFinding::error(
+                "C045",
+                owning_path,
+                format!("contract check '{}' added", rule.name),
+            ));
+        }
+    }
+}
+
+/// An unpaired old contract: exactly one C050 at the owning table path.
+fn compare_contract_removal(
+    contract: &crate::ir::Contract,
+    owning_path: &str,
+    findings: &mut Vec<CompatFinding>,
+) {
+    let _ = contract;
+    findings.push(CompatFinding::info(
+        code::CONTRACT_RELAXED,
+        owning_path,
+        "contract removed: the table's contract promise is withdrawn".to_string(),
+    ));
+}
+
+/// An unpaired new contract: specific verdicts suppress C048; C048 appears
+/// only for an optional-only appearance with no specific verdict.
+fn compare_contract_appearance(
+    module: &Module,
+    contract: &crate::ir::Contract,
+    owning_path: &str,
+    findings: &mut Vec<CompatFinding>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
+    let mut has_optional = false;
+    let mut specific = false;
+    let mut rows = Vec::new();
+    collect_rows(module, contract.schema, owning_path, &mut rows)?;
+    for row in &rows {
+        let name = leaf_name(&row.path);
+        if row.required {
+            specific = true;
+            findings.push(CompatFinding::error(
+                "C040",
+                &row.path,
+                format!("contract key '{name}' added: old documents fail the new contract"),
+            ));
+        } else {
+            has_optional = true;
+        }
+    }
+    for (name, field) in contract_field_map(module, contract.schema)? {
+        let path = owner_path_field(owning_path, &name);
+        if field.requires.is_some() && !field_required(module, &field) {
+            specific = true;
+            findings.push(CompatFinding::error(
+                "C042",
+                &path,
+                format!("contract key '{name}' added as conditionally required"),
+            ));
+        }
+        if field.deprecated.is_some() {
+            specific = true;
+            findings.push(CompatFinding::info(
+                "C047",
+                &path,
+                format!("contract key '{name}' added as deprecated"),
+            ));
+        }
+    }
+    // Nested closed tables tighten the accepted set.
+    for row in &rows {
+        if row.constraints.closed == Some(true) {
+            specific = true;
+            findings.push(CompatFinding::error(
+                "C046",
+                &row.path,
+                format!("contract table '{}' closed", row.path),
+            ));
+        }
+    }
+    if let Some(rules) = module.schema_checks.get(&contract.schema) {
+        for rule in rules {
+            specific = true;
+            findings.push(CompatFinding::error(
+                "C045",
+                owning_path,
+                format!("contract check '{}' added", rule.name),
+            ));
+        }
+    }
+    if has_optional && !specific {
+        findings.push(CompatFinding::info(
+            "C048",
+            owning_path,
+            format!("a contract appeared at '{}'", display_owner(owning_path)),
+        ));
+    }
+    Ok(())
+}
+
+fn schema_meta_of(module: &Module, id: crate::ir::NodeId) -> crate::ir::SchemaMeta {
+    match module.get(id) {
+        Some(Node::SchemaTable { meta, .. }) => meta.clone(),
+        _ => crate::ir::SchemaMeta::default(),
+    }
+}
+
+/// Direct contract fields by name (the field-level map used for deprecation
+/// and appearance checks). Declared order: iterating a `HashMap` here made
+/// the C042/C047 row order depend on the per-process hash seed, so two runs
+/// of the same inputs disagreed (determinism invariant).
+fn contract_field_map(
+    module: &Module,
+    id: crate::ir::NodeId,
+) -> Result<indexmap::IndexMap<String, SchemaField>, crate::convert::schema_extract::ExtractError> {
+    let Some(Node::SchemaTable { fields, .. }) = module.get(id) else {
+        return Ok(indexmap::IndexMap::new());
+    };
+    let mut out = indexmap::IndexMap::new();
+    for (name, child) in fields {
+        if let Some(Node::SchemaField { field }) = module.get(*child) {
+            out.insert(name.clone(), field.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn enum_widened(old: &Constraints, new: &Constraints) -> bool {
+    match (&old.members, &new.members) {
+        (Some(old), Some(new)) => {
+            old.len() < new.len() && old.iter().all(|member| new.contains(member))
+        }
+        _ => false,
+    }
+}
+
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+fn owner_path_field(owning_path: &str, name: &str) -> String {
+    if owning_path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{owning_path}.{name}")
+    }
+}
+
+fn display_owner(path: &str) -> &str {
+    if path.is_empty() {
+        "<root>"
+    } else {
+        path
+    }
+}
+
+/// Pair schema tables in both documents by structure and compare their
+/// contracts. Added/removed tables stay the flat-row pass's business.
+fn walk_contract_tables(
+    docs: &CompatDocs<'_>,
+    old_id: crate::ir::NodeId,
+    new_id: crate::ir::NodeId,
+    path: &str,
+    findings: &mut Vec<CompatFinding>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
+    compare_contract_sets(docs, old_id, new_id, path, findings)?;
+    let (old_fields, new_fields) = match (docs.old.get(old_id), docs.new.get(new_id)) {
+        (
+            Some(Node::SchemaTable { fields: old, .. }),
+            Some(Node::SchemaTable { fields: new, .. }),
+        ) => (old.clone(), new.clone()),
+        _ => return Ok(()),
+    };
+    for (name, old_child) in &old_fields {
+        let Some(new_child) = new_fields.get(name) else {
+            continue;
+        };
+        let child_path = owner_path_field(path, name);
+        match (docs.old.get(*old_child), docs.new.get(*new_child)) {
+            (Some(Node::SchemaTable { .. }), Some(Node::SchemaTable { .. })) => {
+                walk_contract_tables(docs, *old_child, *new_child, &child_path, findings)?;
+            }
+            (
+                Some(Node::SchemaArray {
+                    element: old_element,
+                }),
+                Some(Node::SchemaArray {
+                    element: new_element,
+                }),
+            ) => {
+                walk_contract_element(docs, *old_element, *new_element, &child_path, findings)?;
+            }
+            (
+                Some(Node::SchemaField { field: old_field }),
+                Some(Node::SchemaField { field: new_field }),
+            ) if !old_field.one_of.is_empty() && !new_field.one_of.is_empty() => {
+                walk_contract_branches(
+                    docs,
+                    &old_field.one_of,
+                    &new_field.one_of,
+                    &child_path,
+                    findings,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn walk_contract_element(
+    docs: &CompatDocs<'_>,
+    old_id: crate::ir::NodeId,
+    new_id: crate::ir::NodeId,
+    path: &str,
+    findings: &mut Vec<CompatFinding>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
+    match (docs.old.get(old_id), docs.new.get(new_id)) {
+        (Some(Node::SchemaTable { .. }), Some(Node::SchemaTable { .. })) => {
+            walk_contract_tables(docs, old_id, new_id, path, findings)
+        }
+        (
+            Some(Node::SchemaArray {
+                element: old_element,
+            }),
+            Some(Node::SchemaArray {
+                element: new_element,
+            }),
+        ) => walk_contract_element(docs, *old_element, *new_element, path, findings),
+        (
+            Some(Node::SchemaField { field: old_field }),
+            Some(Node::SchemaField { field: new_field }),
+        ) if !old_field.one_of.is_empty() && !new_field.one_of.is_empty() => {
+            walk_contract_branches(docs, &old_field.one_of, &new_field.one_of, path, findings)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn walk_contract_branches(
+    docs: &CompatDocs<'_>,
+    old_branches: &[crate::ir::NodeId],
+    new_branches: &[crate::ir::NodeId],
+    path: &str,
+    findings: &mut Vec<CompatFinding>,
+) -> Result<(), crate::convert::schema_extract::ExtractError> {
+    let mut paired = vec![false; new_branches.len()];
+    for old_branch in old_branches {
+        let shape = crate::ir::schema_node_key_shape(docs.old, *old_branch)?;
+        if let Some(index) = new_branches
+            .iter()
+            .enumerate()
+            .position(|(index, new_branch)| {
+                !paired[index]
+                    && crate::ir::schema_node_key_shape(docs.new, *new_branch)
+                        .map(|other| other == shape)
+                        .unwrap_or(false)
+            })
+        {
+            paired[index] = true;
+            let new_branch = new_branches[index];
+            if matches!(docs.old.get(*old_branch), Some(Node::SchemaTable { .. }))
+                && matches!(docs.new.get(new_branch), Some(Node::SchemaTable { .. }))
+            {
+                walk_contract_tables(docs, *old_branch, new_branch, path, findings)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compare two documents' schema blocks. Deterministic: fields walk in
 /// source order, versions compare numerically, findings emit in a
 /// fixed order (root closed, removed, added, changed, version gates).
@@ -1093,8 +1766,10 @@ pub fn compare(old: &Module, new: &Module) -> Result<Vec<CompatFinding>, String>
     let new_root = new
         .schema
         .ok_or_else(|| "new document has no schema block".to_string())?;
-    let old_fields = collect_fields(old, old_root);
-    let new_fields = collect_fields(new, new_root);
+    let old_fields = collect_fields(old, old_root).map_err(|error| error.to_string())?;
+    let new_fields = collect_fields(new, new_root).map_err(|error| error.to_string())?;
+    let old_profile = crate::secret::SecretProfile::analyze(old);
+    let new_profile = crate::secret::SecretProfile::analyze(new);
     // Index by path: comparing two n-row schemas is O(n), not O(n²).
     let old_by_path: HashMap<&str, &Row> = old_fields
         .iter()
@@ -1326,6 +2001,12 @@ pub fn compare(old: &Module, new: &Module) -> Result<Vec<CompatFinding>, String>
     // Version gates from schema metadata.
     check_version_gates(old, new, &mut findings);
 
+    // L-P22 contracts: pair tables in both documents, compare their contract
+    // sets, then redact the whole finding set once below.
+    let docs = CompatDocs { old, new };
+    walk_contract_tables(&docs, old_root, new_root, "", &mut findings)
+        .map_err(|error| error.to_string())?;
+
     // Messages echo schema prose (versions, media types); redact with
     // L-P19: a cross-field check is behavior. Adding, removing, or
     // changing a rule can refuse a document that used to pass (or admit
@@ -1375,8 +2056,6 @@ pub fn compare(old: &Module, new: &Module) -> Result<Vec<CompatFinding>, String>
     }
 
     // both documents' material sets so neither side can leak a copy.
-    let old_profile = crate::secret::SecretProfile::analyze(old);
-    let new_profile = crate::secret::SecretProfile::analyze(new);
     for finding in &mut findings {
         if let Some(text) = old_profile.redact_authored_text(&finding.message) {
             finding.message = text;
@@ -1384,12 +2063,44 @@ pub fn compare(old: &Module, new: &Module) -> Result<Vec<CompatFinding>, String>
         if let Some(text) = new_profile.redact_authored_text(&finding.message) {
             finding.message = text;
         }
-        // Paths carry the rule name for C045; redact them with both
-        // documents' material models exactly like messages.
-        finding.path = new_profile.redact_path(&old_profile.redact_path(&finding.path));
+        // Paths carry field names (and the rule name for C045); every path
+        // segment is a whole-field surface under both documents' material
+        // models (L-P22 FIELD-NAME/PATH WHOLE-FIELD REDACTION).
+        finding.path = redact_compat_path(&old_profile, &new_profile, &finding.path);
     }
 
     Ok(findings)
+}
+
+/// Redact one compatibility path segment by segment with the any-length
+/// authored-text predicate, preserving array indices.
+fn redact_compat_path(
+    old: &crate::secret::SecretProfile,
+    new: &crate::secret::SecretProfile,
+    path: &str,
+) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(path.len());
+    for (index, segment) in path.split('.').enumerate() {
+        if index > 0 {
+            out.push('.');
+        }
+        let (key, indices) = match segment.find('[') {
+            Some(bracket) => (&segment[..bracket], &segment[bracket..]),
+            None => (segment, ""),
+        };
+        match old
+            .redact_authored_text(key)
+            .or_else(|| new.redact_authored_text(key))
+        {
+            Some(redacted) => out.push_str(&redacted),
+            None => out.push_str(key),
+        }
+        out.push_str(indices);
+    }
+    out
 }
 
 /// Blob constraint tightening is breaking for existing payloads:

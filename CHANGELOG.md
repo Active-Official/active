@@ -10,6 +10,21 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P22: gradual typing lands as per-table contracts. A reserved
+  `contract = Table { ... }` entry inside any schema table attaches an
+  additional schema that projects onto the keys it declares: it never
+  closes the outer table and never fills a missing key, so a passing
+  document's bytes are unchanged. Validation reports `T011 contract
+  violation at '<path>': <detail>` (value-free, unnamed contract), a
+  nested `closed = true` inside a contract keeps T005, and parse-time
+  misuse (non-table right-hand side, top-level `closed`, leaf `default`,
+  duplicate or nested `contract`) is E020. Contracts conjoin across
+  includes by an injective `contract_identity_key`, travel through the
+  schema form (version 3), the formatter, LSP hover and docgen, and
+  compatibility gains `C050 CONTRACT_RELAXED`. Vectors 0141-0145 travel
+  with the surface; `active explain --from` carries the T011 and C050
+  guidance, and the FFI maps T011 to the schema-fail class.
+
 - L-P56: the multi-modal view surface lands. `active-view
   human|agent|machine` renders one source as a formatter projection, a
   canonical JSON wrapper with metadata and `content_hash`, or a canonical

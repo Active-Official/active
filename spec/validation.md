@@ -415,3 +415,123 @@ field: the block forms are `check {` and `check:`, while a field is
 - **Conformance.** Vectors `0041-schema-check-pass` (clean) and
   `0042-schema-check-fail` (T009) run across the reference, WASM, C ABI,
   Python, and JS embeddings.
+
+## 12. Contracts (L-P22)
+
+A contract attaches an additional schema to one table, so a legacy document
+can gain typing one table at a time. The annotation is the reserved table
+entry `contract = Table { ... }` (spec/grammar.md section 2.10); it is stored
+on the table's schema node, never on a value.
+
+**Projection, not a close.** A contract `C` on table value `v` is the
+restriction `v|C` of `v` to the keys `C` declares. A key outside `C` is the
+outer schema's business: `C` never flags an extra key, and a top-level
+`closed` inside `C` is E020. A table nested inside `C` is a real
+sub-object, so its own `closed = true` keeps full force and reports T005 at
+its nested path. A contract never fills a missing key: a leaf `default`
+anywhere inside a contract is E020, so a passing document's value is
+byte-identical with and without the contract.
+
+**Placement.** The annotation may appear at the root schema, in a nested
+table, in a `OneOf` branch table, in an `Array` element table, and in an
+included schema. The projected path is the owning table's path: the root
+contract projects onto the document root (`<root>` in compatibility paths),
+a contract on field `server` onto `server`, a contract on the element table
+of `Array` field `servers` onto each element (`servers[0]`, ... in the
+diagnostic path), a contract on a `OneOf` branch table onto the field, and
+an included contract onto the path it merges onto. A `contract =` inside a
+contract is E020 at any depth. Schema entries inside a contract take the
+live per-type argument set minus `default`; `description` and `requires`
+attach to leaf entries only, never to a table entry. Contract metadata
+(`version` / `min_reader` / `min_writer`) belongs to the contract's schema
+node: it is parsed and compared as part of that contract and never sets the
+document version or triggers the reader floor.
+
+**Failure codes.**
+
+| Condition | Code | Message |
+|---|---|---|
+| Non-`Table` right-hand side, top-level `closed`, leaf `default`, repeated `contract`, contract-in-contract, or the colon form | E020 | parse-time schema error |
+| Extra key in a `Table { closed = true, ... }` nested inside a contract | T005 | `schema violation at '<nested-path>': unexpected key '<k>' in closed table` |
+| Any contract projection failure (missing required key, type mismatch, `Enum`/`OneOf`/constraint/check/`requires` failure) | T011 | `contract violation at '<path>': <detail>` |
+
+`<detail>` is the underlying schema message copied verbatim from what
+T002/T003/T004 would have said at that path, so no value, computed bound, or
+expression text is ever echoed (`<path>` is redacted through the document's
+material model). The diagnostic carries no contract name: contracts are
+unnamed, and path plus detail identify the failure. Every T011 span follows
+the T0xx span policy (section 8): the failing projected path's value node
+when the arena still lines up, otherwise the contract schema node for the
+failing field or table, otherwise none.
+
+**Order and counting.** Contracts on one table are tried in
+`contract_identity_key` order, and the first failing projection reports one
+T011. Inside one projection exactly one diagnostic is emitted: the first
+failure in deterministic depth-first traversal (contract fields in declared
+order, nested tables/arrays depth-first, contract check rules after fields
+in source order); a nested-closed failure keeps T005. Later failures in that
+projection and later contracts on the same table are not emitted. Outer
+diagnostics accumulate as in live validation and are not suppressed by a
+contract failure; across sibling tables, accumulation resumes. Root-schema
+checks run after validation, so a contract T011 precedes a root-check T009.
+
+**OneOf inside a contract.** A `OneOf` field's branch trials run exactly as
+live. If no branch wins, the live T002 becomes the projection's single T011
+at the field's projected path with the value-free branch-reason detail. A
+contract on a branch table is part of that branch's trial: its failure is
+rolled back with the trial, another branch may still win, and if every
+branch loses the outer verdict is the live single T002. A contract always
+projects with `resilient=false` semantics: no fill, coercion, or rename is
+ever queued from inside a contract.
+
+**Requires.** A contract field's `requires` resolves relative to its
+contract table; a dangling target is the projection's single T011 with the
+live T003 wording (never T003 and T011 together), and it consumes the
+projection's one-diagnostic slot. A `requires` trigger declared only inside
+a contract resolves at the projected path.
+
+**Checks.** A `check { ... }` block is admitted at the root schema and at a
+contract root. Contract check rules are evaluated against the projected
+table value (a `Match` scrutinee inside such a rule is root-anchored as
+L-P23 rules, never rebased), and a false, non-boolean, or unevaluable rule
+is the projection's single T011 with the value-free T009-style detail. A
+check in a nested table, in a nested table inside a contract, in a
+`OneOf`/`Array` table, or in an included root schema is E020; an included
+contract root check is admitted and runs.
+
+**Demand cone.** Under `Demand::Cone`, a contract field is validated iff its
+projected path or value node is in demand, by the same test outer fields
+use; a contract key outside the cone is not validated and never reports a
+missing-key T011 artifact. A demanded contract key validates exactly as in
+the full run, so cone contract diagnostics are an ordered subsequence of the
+full run's. A contract check runs only when its predicate's read paths,
+mapped to projected value paths, intersect the cone segment-aware; an empty
+or unresolvable footprint runs.
+
+**Secrets and budgets.** A contract path may traverse a secret subtree; the
+contract adds no rendering path, and `<path>`/`<detail>` are value-free and
+redacted exactly as T002-T010. A contract's schema nodes count in the arena
+(E029 at parse, X001 at evaluation), and projection walks only the keys it
+declares, charging each visited node into the accounting budget bounded by
+X006. An identity that cannot be encoded fails validation with one E020
+before any other diagnostic. Budget overruns fail closed with exit 1;
+`--resilient` never relaxes a contract (T011 is an Error in both modes).
+
+**Merge.** Two contracts conjoined by include/profile schema merge are a
+union deduplicated by `contract_identity_key`, in source/survivor order;
+the L-P09 winner rule never drops a contract. Validation, compatibility
+pairing, and JSON-Schema branch order are computed by sorting a copy by
+identity at that use; the stored list stays in source/survivor order.
+
+**Compatibility.** A contract appearance or removal is reported by
+`active compatibility`: an added required key is C040, a narrowed type or
+constraint is C042, a check added or changed is C045, nested closed
+added/tightened is C046, an appearing contract with only optional fields is
+C048, and a removed or loosened contract element is C050
+(`CONTRACT_RELAXED`). Empty and metadata-only contracts emit no verdict and
+generate no branch; C050 is informational and never fails a check or
+validate run.
+
+**Conformance.** Vectors 0141-0145 exercise opt-in clean, projection
+violation (T011), a sibling leak control, nested closed (T005), and include
+merge conjoin.

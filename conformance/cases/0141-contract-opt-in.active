@@ -1,0 +1,8 @@
+schema = {
+  server = Table {
+    host = String,
+    contract = Table { tls = Bool }
+  }
+}
+server = { host = "h", tls = true }
+other = { x = 1 }

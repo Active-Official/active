@@ -80,6 +80,7 @@ pub fn collect_items_with_profile(
         for (key, val) in map {
             walk_value(&ctx, val, key, 0, &mut items);
         }
+        push_contract_field_items(&ctx, module.schema, "", 0, &mut items);
     }
     items
 }
@@ -110,9 +111,11 @@ fn walk_value(
     } else {
         let raw = path.split('.').next().unwrap_or(path);
         let raw = raw.split('[').next().unwrap_or(raw);
-        // A section heading is a root key: material text renders the
-        // marker like any other copy.
-        profile.redact_text(raw).unwrap_or_else(|| raw.to_string())
+        // A section heading is a whole root field name, so it follows the
+        // field-name rule (any-length material), not the value-text rule.
+        profile
+            .redact_authored_text(raw)
+            .unwrap_or_else(|| raw.to_string())
     };
     let node = by_path.get(path).copied();
     let schema = schema_node_at(module, path);
@@ -166,6 +169,21 @@ fn walk_value(
     if let Some(lines) = comments.get(path) {
         description_parts.extend(lines.iter().cloned());
     }
+    // L-P22: a contract's check rules have no documentation form; say so
+    // once per table, exactly as the generator names its own gap.
+    if matches!(val, Value::Table(_)) {
+        if let Some(Node::SchemaTable { contracts, .. }) = schema.and_then(|id| module.get(id)) {
+            if contracts.iter().any(|contract| {
+                module
+                    .schema_checks
+                    .get(&contract.schema)
+                    .is_some_and(|rules| !rules.is_empty())
+            }) {
+                description_parts
+                    .push("contract check rules are not represented in documentation".to_string());
+            }
+        }
+    }
     // Bare `#` markers contribute nothing; drop empties so they
     // never widen paragraph spacing.
     description_parts.retain(|part| !part.trim().is_empty());
@@ -194,7 +212,7 @@ fn walk_value(
         profile.redact_text(&rendered).unwrap_or(rendered)
     };
     items.push(DocItem {
-        path: profile.redact_path(path),
+        path: redact_doc_path(profile, path),
         depth,
         section,
         is_table,
@@ -208,6 +226,10 @@ fn walk_value(
     });
     match val {
         Value::Table(nested) => {
+            // L-P22: name the contract's declared fields even when the
+            // value omits them (a contract key is optional or required,
+            // and documentation describes the promise).
+            push_contract_field_items(ctx, schema, path, depth, items);
             for (key, child) in nested {
                 walk_value(ctx, child, &format!("{path}.{key}"), depth + 1, items);
             }
@@ -219,6 +241,195 @@ fn walk_value(
         }
         _ => {}
     }
+}
+
+/// Add documentation items for a table's contract fields that the value
+/// does not carry, so the contract's promise is named. Present keys are
+/// already documented by the value walk.
+fn push_contract_field_items(
+    ctx: &DocContext<'_>,
+    table_schema: Option<NodeId>,
+    base_path: &str,
+    depth: usize,
+    items: &mut Vec<DocItem>,
+) {
+    let Some(id) = table_schema else {
+        return;
+    };
+    let Some(Node::SchemaTable { contracts, .. }) = ctx.module.get(id) else {
+        return;
+    };
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for contract in contracts {
+        push_contract_table_fields(ctx, contract.schema, base_path, depth, items, &mut emitted);
+    }
+}
+
+fn push_contract_table_fields(
+    ctx: &DocContext<'_>,
+    contract: NodeId,
+    base_path: &str,
+    depth: usize,
+    items: &mut Vec<DocItem>,
+    emitted: &mut std::collections::HashSet<String>,
+) {
+    let Some(Node::SchemaTable {
+        fields, contracts, ..
+    }) = ctx.module.get(contract)
+    else {
+        return;
+    };
+    for (name, field_id) in fields {
+        let child_path = if base_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{base_path}.{name}")
+        };
+        if ctx.by_path.contains_key(&child_path) || !emitted.insert(child_path.clone()) {
+            continue;
+        }
+        push_absent_schema_item(ctx, &child_path, *field_id, depth + 1, items, emitted);
+    }
+    for nested in contracts {
+        push_contract_table_fields(ctx, nested.schema, base_path, depth, items, emitted);
+    }
+}
+
+fn push_absent_schema_item(
+    ctx: &DocContext<'_>,
+    path: &str,
+    id: NodeId,
+    depth: usize,
+    items: &mut Vec<DocItem>,
+    emitted: &mut std::collections::HashSet<String>,
+) {
+    let module = ctx.module;
+    let profile = ctx.profile;
+    match module.get(id) {
+        Some(Node::SchemaField { .. }) => {
+            let (mut type_text, required, mut default_text, mut constraints, mut deprecated) =
+                describe_schema(module, Some(id), &Value::Null);
+            type_text = profile
+                .redact_authored_text(&type_text)
+                .unwrap_or(type_text);
+            if let Some(text) = default_text.as_mut() {
+                *text = profile
+                    .redact_authored_text(text)
+                    .unwrap_or_else(|| text.clone());
+            }
+            for constraint in constraints.iter_mut() {
+                *constraint = profile
+                    .redact_authored_text(constraint)
+                    .unwrap_or_else(|| constraint.clone());
+            }
+            if let Some(text) = deprecated.as_mut() {
+                *text = profile
+                    .redact_authored_text(text)
+                    .unwrap_or_else(|| text.clone());
+            }
+            let description = schema_description(module, Some(id))
+                .map(|text| profile.redact_authored_text(&text).unwrap_or(text))
+                .unwrap_or_default();
+            items.push(DocItem {
+                path: redact_doc_path(profile, path),
+                depth,
+                section: doc_section(profile, path),
+                is_table: false,
+                type_text,
+                required,
+                default_text,
+                value_text: String::new(),
+                description,
+                constraints,
+                deprecated,
+            });
+        }
+        Some(Node::SchemaTable { fields, .. }) => {
+            items.push(DocItem {
+                path: redact_doc_path(profile, path),
+                depth,
+                section: doc_section(profile, path),
+                is_table: true,
+                type_text: "Table".to_string(),
+                required: true,
+                default_text: None,
+                value_text: String::new(),
+                description: String::new(),
+                constraints: Vec::new(),
+                deprecated: None,
+            });
+            for (name, child) in fields {
+                let child_path = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}.{name}")
+                };
+                if ctx.by_path.contains_key(&child_path) || !emitted.insert(child_path.clone()) {
+                    continue;
+                }
+                push_absent_schema_item(ctx, &child_path, *child, depth + 1, items, emitted);
+            }
+        }
+        Some(Node::SchemaArray { .. }) => {
+            let (mut type_text, required, default_text, mut constraints, deprecated) =
+                describe_schema(module, Some(id), &Value::Null);
+            type_text = profile
+                .redact_authored_text(&type_text)
+                .unwrap_or(type_text);
+            for constraint in constraints.iter_mut() {
+                *constraint = profile
+                    .redact_authored_text(constraint)
+                    .unwrap_or_else(|| constraint.clone());
+            }
+            items.push(DocItem {
+                path: redact_doc_path(profile, path),
+                depth,
+                section: doc_section(profile, path),
+                is_table: false,
+                type_text,
+                required,
+                default_text,
+                value_text: String::new(),
+                description: String::new(),
+                constraints,
+                deprecated,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Whole-field path redaction (L-P22): every path segment is a field name
+/// decided by the any-length authored-text predicate, indices preserved.
+fn redact_doc_path(profile: &crate::secret::SecretProfile, path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(path.len());
+    for (index, segment) in path.split('.').enumerate() {
+        if index > 0 {
+            out.push('.');
+        }
+        let (key, indices) = match segment.find('[') {
+            Some(bracket) => (&segment[..bracket], &segment[bracket..]),
+            None => (segment, ""),
+        };
+        match profile.redact_authored_text(key) {
+            Some(redacted) => out.push_str(&redacted),
+            None => out.push_str(key),
+        }
+        out.push_str(indices);
+    }
+    out
+}
+
+fn doc_section(profile: &crate::secret::SecretProfile, path: &str) -> String {
+    let raw = path.split('.').next().unwrap_or(path);
+    let raw = raw.split('[').next().unwrap_or(raw);
+    // Whole root field name: the field-name rule, any-length material.
+    profile
+        .redact_authored_text(raw)
+        .unwrap_or_else(|| raw.to_string())
 }
 
 /// Schema `description` metadata for an item, if the schema node is a

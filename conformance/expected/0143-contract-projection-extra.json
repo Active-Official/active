@@ -1,0 +1,10 @@
+{
+  "server": {
+    "host": "h",
+    "tls": true,
+    "extra": 99
+  },
+  "sibling": {
+    "tls": "not-bool"
+  }
+}

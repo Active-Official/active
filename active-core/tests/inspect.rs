@@ -160,6 +160,7 @@ fn a_schema_past_the_depth_ceiling_reports_truncation() {
             fields,
             closed: false,
             meta: SchemaMeta::default(),
+            contracts: Vec::new(),
         });
     }
     module.schema = Some(id);

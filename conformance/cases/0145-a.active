@@ -1,0 +1,2 @@
+schema = { server = Table { contract = Table { tls = Bool, cert = String } } }
+server = { tls = true }

@@ -218,6 +218,8 @@ two secrets never compare equal.
 
 ---
 
+A contract (L-P22) is a projection onto declared keys, not a row close: it never closes the table and never flags an undeclared key.
+
 ## 3. Interaction with L-P09 unification
 
 There is **no single check point**, and this specification does not

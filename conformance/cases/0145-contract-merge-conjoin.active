@@ -1,0 +1,4 @@
+include "0145-a.active"
+include "0145-b.active"
+schema = { server = Table { host = String } }
+server = { host = "h" }

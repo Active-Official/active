@@ -1,0 +1,9 @@
+{
+  "server": {
+    "host": "h",
+    "net": {
+      "host": "a",
+      "extra": 1
+    }
+  }
+}

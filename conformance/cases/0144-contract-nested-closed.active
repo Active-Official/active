@@ -1,0 +1,9 @@
+schema = {
+  server = Table {
+    host = String,
+    contract = Table {
+      net = Table { host = String, closed = true }
+    }
+  }
+}
+server = { host = "h", net = { host = "a", extra = 1 } }

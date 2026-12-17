@@ -1052,3 +1052,32 @@ reason = "view surface: differential, WASM and shim embeddings do not render vie
 [[pins]]
 id = "0131-view-secret-redaction"
 reason = "view surface: differential, WASM and shim embeddings do not render views; active-view tests and the reference suite run it"
+
+[[cases]]
+id = "0141-contract-opt-in"
+file = "cases/0141-contract-opt-in.active"
+kind = "clean"
+
+[[cases]]
+id = "0142-contract-violation"
+file = "cases/0142-contract-violation.active"
+kind = "refused"
+
+[[cases]]
+id = "0143-contract-projection-extra"
+file = "cases/0143-contract-projection-extra.active"
+kind = "clean"
+
+[[cases]]
+id = "0144-contract-nested-closed"
+file = "cases/0144-contract-nested-closed.active"
+kind = "refused"
+
+[[cases]]
+id = "0145-contract-merge-conjoin"
+file = "cases/0145-contract-merge-conjoin.active"
+kind = "clean"
+
+[[pins]]
+id = "0145-contract-merge-conjoin"
+reason = "include-loader callback absent from shim v1 (F-016 native only)"

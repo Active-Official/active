@@ -217,9 +217,30 @@ fn build_parent_map(module: &Module) -> (Vec<Vec<(NodeId, EdgeKind)>>, HashSet<N
                 add_parent(&mut parents, id, *element, EdgeKind::Element);
                 add_parent(&mut parents, id, *source, EdgeKind::Source);
             }
-            Node::SchemaTable { fields, .. } => {
+            Node::SchemaTable {
+                fields, contracts, ..
+            } => {
                 for child in fields.values() {
                     add_parent(&mut parents, id, *child, EdgeKind::Other);
+                }
+                // L-P22: a contract schema node is a child of its owning
+                // table, and a contract check predicate is a child of the
+                // contract, so the owner path through a contract edge is
+                // explicit.
+                for contract in contracts {
+                    add_parent(&mut parents, id, contract.schema, EdgeKind::Other);
+                    if let Some(rules) = module.schema_checks.get(&contract.schema) {
+                        for rule in rules {
+                            if !crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                                add_parent(
+                                    &mut parents,
+                                    contract.schema,
+                                    rule.expr,
+                                    EdgeKind::Other,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Node::SchemaArray { element } => {
@@ -264,7 +285,9 @@ fn build_parent_map(module: &Module) -> (Vec<Vec<(NodeId, EdgeKind)>>, HashSet<N
     }
     for rules in module.schema_checks.values() {
         for rule in rules {
-            root_edges.push((rule.expr, EdgeKind::Other));
+            if !crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                root_edges.push((rule.expr, EdgeKind::Other));
+            }
         }
     }
     for body in module.profiles.values() {
@@ -367,6 +390,10 @@ struct RecursionCheck<'a> {
     memo: HashMap<String, BTreeSet<u32>>,
     visiting: HashSet<String>,
     cycle_seen: bool,
+    /// Comprehensions reached through a contract edge. Their value owner
+    /// is resolved by schema path, so the normal search only supplies let
+    /// owners for them (a field-owner hit here could name the wrong table).
+    contract_comprehensions: HashSet<NodeId>,
 }
 
 impl<'a> RecursionCheck<'a> {
@@ -383,6 +410,10 @@ impl<'a> RecursionCheck<'a> {
             names.sort();
         }
         let mut field_owners: HashMap<NodeId, Vec<(String, String)>> = HashMap::new();
+        let contract_comprehensions: HashSet<NodeId> = contract_owner_resolution(module)
+            .into_iter()
+            .map(|site| site.comprehension)
+            .collect();
         if let Some(root) = module.root {
             let mut stack = vec![(root, String::new())];
             let mut seen = HashSet::new();
@@ -425,6 +456,7 @@ impl<'a> RecursionCheck<'a> {
             memo: HashMap::new(),
             visiting: HashSet::new(),
             cycle_seen: false,
+            contract_comprehensions,
         }
     }
 
@@ -610,7 +642,16 @@ impl<'a> RecursionCheck<'a> {
             }
             self.charge()?;
             if node.0 != SYNTHETIC_ROOT {
-                let names = self.owner_names(node);
+                let names = if self.contract_comprehensions.contains(&comp) {
+                    // Contract comprehensions take only let owners here;
+                    // the schema-path pass names their projected owner.
+                    self.reverse_bindings
+                        .get(&node)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    self.owner_names(node)
+                };
                 if !names.is_empty() {
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         scan_cache.entry(set_id)
@@ -666,8 +707,302 @@ impl<'a> RecursionCheck<'a> {
                 }
             }
         }
+        // A contract comprehension may read an enclosing let directly (a
+        // free reference, not an ancestor path): the binding value is an
+        // owner by the ruling, and the ancestor walk cannot see it.
+        if best.is_none() && self.contract_comprehensions.contains(&comp) {
+            let mut element_seed = BTreeSet::new();
+            element_seed.insert(binder.clone());
+            let element_targets = self.scan_targets(element, &element_seed)?;
+            let source_targets = self.scan_targets(source, &BTreeSet::new())?;
+            for target in element_targets.iter().chain(source_targets.iter()) {
+                if let Some(names) = self.reverse_bindings.get(&NodeId(*target)) {
+                    if let Some(name) = names.first() {
+                        best = Some((1, NodeId(*target), name.clone()));
+                        break;
+                    }
+                }
+            }
+        }
         Ok(best)
     }
+    /// Whether one contract site's comprehension reads the owner value
+    /// node itself: a dotted reference to the owning table (or a let
+    /// aliasing it). A read of a projected sibling is legal.
+    fn site_targets_owner(&mut self, site: &ContractOwner) -> Result<bool, CheckTrip> {
+        let Some(owner) = site.owner else {
+            return Ok(false);
+        };
+        let (element, source, binder) = match self.module.get(site.comprehension) {
+            Some(Node::Comprehension {
+                element,
+                source,
+                binder,
+            }) => (*element, *source, binder.clone()),
+            _ => return Ok(false),
+        };
+        let mut element_binders = BTreeSet::new();
+        element_binders.insert(binder);
+        let element_targets = self.scan_targets(element, &element_binders)?;
+        if element_targets.contains(&owner.0) {
+            return Ok(true);
+        }
+        let source_targets = self.scan_targets(source, &BTreeSet::new())?;
+        Ok(source_targets.contains(&owner.0))
+    }
+}
+
+/// One comprehension's projected owner in a contract (L-P22 E061 owner
+/// search): the owning table's nearest named-field value node, the
+/// distance naming uses, and whether the comprehension sits in a check
+/// predicate or a contract field slot.
+#[derive(Debug, Clone)]
+pub(crate) struct ContractOwner {
+    pub comprehension: NodeId,
+    pub contract: NodeId,
+    pub owner: Option<NodeId>,
+    pub owner_name: Option<String>,
+    pub owner_path: String,
+    pub distance: usize,
+    pub slot: bool,
+}
+
+struct OwnerState {
+    schema: NodeId,
+    owner: Option<NodeId>,
+    owner_name: Option<String>,
+    owner_path: String,
+    named_path: String,
+    segments: usize,
+}
+
+/// Resolve every contract-reached comprehension to its projected owner by
+/// a bounded breadth-first walk over (schema node, owner value node)
+/// states, starting at (root schema, root value). States are recorded on
+/// first visit; a repeat is cut, while the same schema node under a
+/// different owner is a new state, so a shared table at two paths checks
+/// both owners.
+pub(crate) fn contract_owner_resolution(module: &Module) -> Vec<ContractOwner> {
+    let Some(root_schema) = module.schema else {
+        return Vec::new();
+    };
+    let root_value = module.root.map(|id| deref_value_node(module, id));
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue: VecDeque<OwnerState> = VecDeque::new();
+    queue.push_back(OwnerState {
+        schema: root_schema,
+        owner: root_value,
+        owner_name: None,
+        owner_path: String::new(),
+        named_path: String::new(),
+        segments: 0,
+    });
+    while let Some(state) = queue.pop_front() {
+        if !visited.insert((state.schema.0, state.owner.map(|id| id.0))) {
+            continue;
+        }
+        let Some(node) = module.get(state.schema) else {
+            continue;
+        };
+        match node {
+            Node::SchemaTable {
+                fields, contracts, ..
+            } => {
+                for contract in contracts {
+                    if let Some(rules) = module.schema_checks.get(&contract.schema) {
+                        for rule in rules {
+                            if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                                continue;
+                            }
+                            for comprehension in collect_comprehensions(module, rule.expr) {
+                                out.push(ContractOwner {
+                                    comprehension,
+                                    contract: contract.schema,
+                                    owner: state.owner,
+                                    owner_name: state.owner_name.clone(),
+                                    owner_path: state.owner_path.clone(),
+                                    distance: state.segments + 1,
+                                    slot: false,
+                                });
+                            }
+                        }
+                    }
+                    for comprehension in contract_slot_comprehensions(module, contract.schema) {
+                        out.push(ContractOwner {
+                            comprehension,
+                            contract: contract.schema,
+                            owner: state.owner,
+                            owner_name: state.owner_name.clone(),
+                            owner_path: state.owner_path.clone(),
+                            distance: state.segments + 1,
+                            slot: true,
+                        });
+                    }
+                    // The contract step is transparent for owner inheritance
+                    // but counts one segment.
+                    queue.push_back(OwnerState {
+                        schema: contract.schema,
+                        owner: state.owner,
+                        owner_name: state.owner_name.clone(),
+                        owner_path: state.owner_path.clone(),
+                        named_path: state.named_path.clone(),
+                        segments: state.segments + 1,
+                    });
+                }
+                for (name, child) in fields {
+                    let named_path = join_owner_path(&state.named_path, name);
+                    let resolved = module
+                        .resolve_value_path(&named_path)
+                        .map(|id| deref_value_node(module, id));
+                    let (owner, owner_name, owner_path) = match resolved {
+                        Some(id) => (Some(id), Some(name.clone()), named_path.clone()),
+                        None => (
+                            state.owner,
+                            state.owner_name.clone(),
+                            state.owner_path.clone(),
+                        ),
+                    };
+                    queue.push_back(OwnerState {
+                        schema: *child,
+                        owner,
+                        owner_name,
+                        owner_path,
+                        named_path,
+                        segments: state.segments + 1,
+                    });
+                }
+            }
+            Node::SchemaField { field } => {
+                for branch in &field.one_of {
+                    queue.push_back(OwnerState {
+                        schema: *branch,
+                        owner: state.owner,
+                        owner_name: state.owner_name.clone(),
+                        owner_path: state.owner_path.clone(),
+                        named_path: state.named_path.clone(),
+                        segments: state.segments + 1,
+                    });
+                }
+            }
+            Node::SchemaArray { element } => {
+                queue.push_back(OwnerState {
+                    schema: *element,
+                    owner: state.owner,
+                    owner_name: state.owner_name.clone(),
+                    owner_path: state.owner_path.clone(),
+                    named_path: state.named_path.clone(),
+                    segments: state.segments + 1,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The E061 message for a contract owner: the root table has its own
+/// verbatim spelling; a named owner uses the binding template.
+fn contract_owner_message(module: &Module, site: &ContractOwner) -> String {
+    match &site.owner_name {
+        Some(name) => format!(
+            "comprehension recursion through binding '{}' is forbidden (E061)",
+            safe_owner_name(module, name)
+        ),
+        None => "comprehension recursion through the root table is forbidden (E061)".to_string(),
+    }
+}
+
+fn join_owner_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+/// Resolve `Ref`/`Semantic`/`ApplyConstraint` wrappers to the value node
+/// they denote, with a visited cut for host-built cycles.
+fn deref_value_node(module: &Module, mut id: NodeId) -> NodeId {
+    let mut seen = HashSet::new();
+    while seen.insert(id) {
+        match module.get(id) {
+            Some(Node::Ref(target)) => id = *target,
+            Some(Node::Semantic { inner, .. }) => id = *inner,
+            Some(Node::ApplyConstraint { target, .. }) => id = *target,
+            _ => break,
+        }
+    }
+    id
+}
+
+/// Every comprehension reachable from an expression, in arena order.
+fn collect_comprehensions(module: &Module, root: NodeId) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    let mut out = Vec::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::Comprehension {
+                element, source, ..
+            }) => {
+                out.push(id);
+                stack.push(*element);
+                stack.push(*source);
+            }
+            Some(node) => stack.extend(secret::node_children(node)),
+            None => {}
+        }
+    }
+    out.sort_by_key(|id| id.0);
+    out.dedup();
+    out
+}
+
+/// Every comprehension in a constraint slot of any field inside one
+/// contract subtree, in arena order.
+fn contract_slot_comprehensions(module: &Module, contract: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![contract];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::SchemaTable { fields, .. }) => stack.extend(fields.values().copied()),
+            Some(Node::SchemaField { field }) => {
+                for slot in [
+                    field.min,
+                    field.max,
+                    field.min_len,
+                    field.max_len,
+                    field.pattern,
+                    field.format,
+                    field.description,
+                    field.enum_descriptions,
+                    field.requires,
+                    field.default,
+                    field.blob_media_type,
+                    field.blob_max_size,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    out.extend(collect_comprehensions(module, slot));
+                }
+                stack.extend(field.one_of.iter().copied());
+            }
+            Some(Node::SchemaArray { element }) => stack.push(*element),
+            _ => {}
+        }
+    }
+    out.sort_by_key(|id| id.0);
+    out.dedup();
+    out
 }
 
 fn run_recursion_check(
@@ -678,6 +1013,7 @@ fn run_recursion_check(
     wall_limit: u64,
 ) -> Result<(), EvalError> {
     let dead: HashSet<NodeId> = dead_check_comprehension_ids(module).into_iter().collect();
+    let contract_sites = contract_owner_resolution(module);
     let mut check = RecursionCheck::new(module, cap, deadline, wall_limit);
     for index in 0..module.arena.len() {
         let id = NodeId(index as u32);
@@ -717,7 +1053,56 @@ fn run_recursion_check(
                     id,
                 ));
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let mut sites: Vec<&ContractOwner> = contract_sites
+                    .iter()
+                    .filter(|site| site.comprehension == id)
+                    .collect();
+                // Shortest owner distance first; a field-slot site (the
+                // field half of a projection) precedes a check site.
+                sites.sort_by(|left, right| {
+                    left.distance
+                        .cmp(&right.distance)
+                        .then_with(|| right.slot.cmp(&left.slot))
+                });
+                let mut seen_sites: HashSet<(u32, String)> = HashSet::new();
+                for site in sites {
+                    if !seen_sites.insert((site.contract.0, site.owner_path.clone())) {
+                        continue;
+                    }
+                    match check.site_targets_owner(site) {
+                        Ok(true) => {
+                            return Err(EvalError::expansion_refused(
+                                "E061",
+                                contract_owner_message(module, site),
+                                module,
+                                id,
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(CheckTrip::StateCap) => {
+                            return Err(EvalError::expansion_refused(
+                                "X001",
+                                format!(
+                                    "comprehension recursion check exceeded the state limit ({} states)",
+                                    check.cap
+                                ),
+                                module,
+                                id,
+                            ));
+                        }
+                        Err(CheckTrip::Clock) => {
+                            return Err(EvalError::BudgetExceeded {
+                                kind: BudgetKind::WallClock,
+                                limit: check.wall_limit,
+                                warnings: Vec::new(),
+                                span: module.node_spans.get(&id).cloned(),
+                                file: module.node_files.get(&id).cloned(),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -1954,5 +2339,557 @@ mod tests {
             "the trip names the comprehension clause being checked"
         );
         assert_ne!(error.code(), "E061", "the cap never proves recursion");
+    }
+    // ------------------------------------------------------------------
+    // L-P22 contract validation precedence, OneOf, demand cone, E061.
+    // ------------------------------------------------------------------
+
+    fn eval_codes(source: &str) -> Vec<String> {
+        let module = crate::parse(source, "precedence").expect("parse");
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        match engine.evaluate(&module) {
+            Ok((_, diagnostics)) => diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect(),
+            Err(crate::EvalError::ValidationFailed { diagnostics }) => diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect(),
+            Err(error) => vec![error.code().to_string()],
+        }
+    }
+
+    fn eval_result(source: &str) -> Result<(), crate::EvalError> {
+        let module = crate::parse(source, "precedence").expect("parse");
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        engine.evaluate(&module).map(|_| ())
+    }
+
+    fn cone_diagnostics(source: &str, path: &str) -> Vec<crate::Diagnostic> {
+        let module = crate::parse(source, "cone").expect("parse");
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        match engine.evaluate_demanded(&module, &crate::Demand::Cone(path.to_string())) {
+            Ok(outcome) => outcome.diagnostics,
+            Err(crate::EvalError::ValidationFailed { diagnostics }) => diagnostics,
+            Err(error) => panic!("cone evaluation failed: {error:?}"),
+        }
+    }
+
+    fn cone_codes(source: &str, path: &str) -> Vec<String> {
+        let module = crate::parse(source, "cone").expect("parse");
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        match engine.evaluate_demanded(&module, &crate::Demand::Cone(path.to_string())) {
+            Ok(outcome) => outcome
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect(),
+            Err(crate::EvalError::ValidationFailed { diagnostics }) => diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect(),
+            Err(error) => vec![error.code().to_string()],
+        }
+    }
+
+    fn e061(error: &crate::EvalError) -> Option<String> {
+        match error {
+            crate::EvalError::ExpansionRefused { code, message, .. } if *code == "E061" => {
+                Some(message.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn add_field(module: &mut crate::Module, typ: crate::types::ActiveType) -> crate::NodeId {
+        module.add_node(crate::Node::SchemaField {
+            field: crate::ir::SchemaField::bare(typ, None),
+        })
+    }
+
+    fn add_table(
+        module: &mut crate::Module,
+        fields: Vec<(&str, crate::NodeId)>,
+        contracts: Vec<crate::ir::Contract>,
+    ) -> crate::NodeId {
+        let mut map = indexmap::IndexMap::new();
+        for (name, id) in fields {
+            map.insert(name.to_string(), id);
+        }
+        module.add_node(crate::Node::SchemaTable {
+            fields: map,
+            closed: false,
+            meta: crate::ir::SchemaMeta::default(),
+            contracts,
+        })
+    }
+
+    fn rule(name: &str, expr: crate::NodeId) -> crate::ir::CheckRule {
+        crate::ir::CheckRule {
+            name: name.to_string(),
+            source: "true".to_string(),
+            expr,
+            span: crate::diag::Span {
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 2,
+            },
+        }
+    }
+
+    #[test]
+    fn contract_validation_precedence_total() {
+        // (1) outer T002, then contract T011, then root check T009.
+        let ordered = "schema = {\n  n = Int,\n  contract = Table { tls = Bool },\n  check { c = n > 0 }\n}\nn = \"x\"\n";
+        assert_eq!(eval_codes(ordered), vec!["T002", "T011", "T009"]);
+        // (2) one projection emits exactly one diagnostic at the first
+        // nested failure.
+        let one_projection = "schema = { s = Table { contract = Table { net = Table { a = Int, b = Int } } } }\ns = { net = {} }\n";
+        let codes = eval_codes(one_projection);
+        assert_eq!(codes, vec!["T011"]);
+        // (3) two failing contracts on one table emit one T011.
+        let two_contracts = "include \"two-a.active\"\ninclude \"two-b.active\"\ns = {}\n";
+        let dir = std::env::temp_dir().join(format!("active-precedence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("two-a.active"),
+            "schema = { s = Table { contract = Table { a = Int } } }\n",
+        )
+        .expect("a");
+        std::fs::write(
+            dir.join("two-b.active"),
+            "schema = { s = Table { contract = Table { b = Int } } }\n",
+        )
+        .expect("b");
+        let main = dir.join("two-main.active");
+        std::fs::write(&main, two_contracts).expect("main");
+        let module = crate::parser::parse_file(&main, crate::parser::ParseOptions::default())
+            .expect("parse");
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        let (_, diagnostics) = engine.evaluate(&module).expect("evaluate");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "T011")
+                .count(),
+            1,
+            "{diagnostics:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // (4) sibling tables each emit their own contract failure.
+        let siblings = "schema = {\n  a = Table { contract = Table { x = Int } },\n  b = Table { contract = Table { y = Int } }\n}\na = {}\nb = {}\n";
+        assert_eq!(
+            eval_codes(siblings)
+                .into_iter()
+                .filter(|code| code == "T011")
+                .count(),
+            2
+        );
+        // (5) an identity refusal pre-empts every outer diagnostic.
+        let mut module = crate::parse(
+            "schema = { n = Int, contract = Table { a = Int } }\nn = \"x\"\n",
+            "identity",
+        )
+        .expect("parse");
+        let root = module.schema.expect("root");
+        let contract = match module.get(root) {
+            Some(crate::Node::SchemaTable { contracts, .. }) => contracts[0].schema,
+            _ => panic!("root"),
+        };
+        let broken = add_field(&mut module, crate::types::ActiveType::OneOf);
+        if let Some(crate::Node::SchemaField { field }) = module.get_mut(broken) {
+            field.one_of.clear();
+        }
+        if let Some(crate::Node::SchemaTable { fields, .. }) = module.get_mut(contract) {
+            fields.insert("broken".to_string(), broken);
+        }
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        match engine.evaluate(&module) {
+            Err(crate::EvalError::ValidationFailed { diagnostics }) => {
+                assert_eq!(
+                    diagnostics
+                        .into_iter()
+                        .map(|diagnostic| diagnostic.code)
+                        .collect::<Vec<_>>(),
+                    vec!["E020"]
+                );
+            }
+            other => panic!("expected the identity E020: {other:?}"),
+        }
+        // (6) a OneOf field inside a contract: all branches failing is one
+        // T011 and no T002.
+        let oneof_field = "schema = { contract = Table { f = OneOf(Int, String) } }\nf = true\n";
+        assert_eq!(eval_codes(oneof_field), vec!["T011"]);
+        // (7) a contract on a losing OneOf branch with a winning sibling is
+        // clean.
+        let losing_branch = "schema = { s = Table { f = OneOf(Table { contract = Table { x = Int } }, Table { y = String }) } }\ns = { f = { y = \"ok\" } }\n";
+        assert!(eval_codes(losing_branch).is_empty());
+        // (8) every branch failing is one outer T002 and no T011.
+        let all_fail = "schema = { s = Table { f = OneOf(Table { contract = Table { a = Int } }, Table { contract = Table { b = Int } }) } }\ns = { f = {} }\n";
+        let codes = eval_codes(all_fail);
+        assert!(codes.contains(&"T002".to_string()), "{codes:?}");
+        assert!(!codes.contains(&"T011".to_string()), "{codes:?}");
+        // (9) resilient mode never fills a contract key.
+        let resilient = "schema = { contract = Table { tls = Bool } }\n";
+        let codes = eval_codes(resilient);
+        assert_eq!(codes, vec!["T011"]);
+        assert!(!codes.contains(&"W005".to_string()));
+        // (10) demand-cone contract sub-cases (through the real cone path).
+        let cone_doc = "schema = { server = Table { host = String, contract = Table { tls = Bool } }, other = Table { x = Int } }\nserver = { host = \"h\", tls = \"no\" }\nother = { x = 1 }\n";
+        assert!(cone_codes(cone_doc, "server.host").is_empty());
+        assert_eq!(cone_codes(cone_doc, "server.tls"), vec!["T011"]);
+        let cone_check = "schema = { server = Table { host = String, contract = Table { tls = Bool, check { on = tls } } }, other = Table { x = Int } }\nserver = { host = \"h\", tls = false }\nother = { x = 1 }\n";
+        assert!(cone_codes(cone_check, "server.host").is_empty());
+        assert_eq!(cone_codes(cone_check, "server.tls"), vec!["T011"]);
+        // M2: a check's bare read of an undeclared outer key is
+        // unresolvable, so an uncontracted key cannot satisfy the
+        // contract; the same read is clean once the contract declares it.
+        let undeclared = "schema = { server = Table { host = String, contract = Table { tls = Bool, check { on = host == \"h\" } } } }\nserver = { host = \"h\", tls = true }\n";
+        assert_eq!(eval_codes(undeclared), vec!["T011"]);
+        let declared = "schema = { server = Table { host = String, contract = Table { host = String, tls = Bool, check { on = host == \"h\" } } } }\nserver = { host = \"h\", tls = true }\n";
+        assert!(eval_codes(declared).is_empty(), "the declared key resolves");
+        // A contract key's constraint slot materialises under the cone:
+        // a literal bound and a `let`-bound bound both report the full
+        // run's T011, and an unrelated cone stays clean (H1).
+        let cone_literal = "schema = { server = Table { contract = Table { port = Int(min = 10) } }, other = Table { x = Int } }\nserver = { port = 5 }\nother = { x = 1 }\n";
+        assert_eq!(eval_codes(cone_literal), vec!["T011"]);
+        assert_eq!(cone_codes(cone_literal, "server.port"), vec!["T011"]);
+        assert!(cone_codes(cone_literal, "other.x").is_empty());
+        let cone_bound = "let limit = 10\nschema = { server = Table { contract = Table { port = Int(min = limit) } }, other = Table { x = Int } }\nserver = { port = 5 }\nother = { x = 1 }\n";
+        assert_eq!(eval_codes(cone_bound), vec!["T011"]);
+        assert_eq!(cone_codes(cone_bound, "server.port"), vec!["T011"]);
+        assert!(cone_codes(cone_bound, "other.x").is_empty());
+        // Array elements and OneOf branches share the owning table's path
+        // prefix, so a contract's mapped checks and slots land inside the
+        // demanded cone (M4).
+        let cone_array = "schema = { servers = Array<Table { contract = Table { port = Int(min = 1) } }> }\nservers = [{ port = 0 }]\n";
+        assert_eq!(eval_codes(cone_array), vec!["T011"]);
+        assert_eq!(cone_codes(cone_array, "servers"), vec!["T011"]);
+        let cone_oneof = "schema = { s = Table { f = OneOf(Table { contract = Table { port = Int(min = 1) } }, String) } }\ns = { f = { port = 0 } }\n";
+        // A contract inside a OneOf branch participates in branch
+        // matching: every branch failing is the field's one T002, in the
+        // full run and under the cone alike (the contract's T011 is folded
+        // into the branch verdict).
+        assert_eq!(eval_codes(cone_oneof), vec!["T002"]);
+        assert_eq!(cone_codes(cone_oneof, "s.f"), vec!["T002"]);
+        let cone_oneof_ok = "schema = { s = Table { f = OneOf(Table { contract = Table { port = Int(min = 1) } }, String) } }\ns = { f = { port = 1 } }\n";
+        assert!(eval_codes(cone_oneof_ok).is_empty());
+        assert!(cone_codes(cone_oneof_ok, "s.f").is_empty());
+        // A contract check reading two projected paths runs when either is
+        // demanded and materialises both, so the verdict matches the full
+        // run.
+        let cone_two_reads = "schema = { server = Table { contract = Table { a = Int, b = Int, check { on = a + b > 0 } } }, other = Table { x = Int } }\nserver = { a = 1, b = -5 }\nother = { x = 1 }\n";
+        assert_eq!(eval_codes(cone_two_reads), vec!["T011"]);
+        assert_eq!(cone_codes(cone_two_reads, "server.a"), vec!["T011"]);
+        assert!(cone_codes(cone_two_reads, "other.x").is_empty());
+        let cone_two_reads_ok = "schema = { server = Table { contract = Table { a = Int, b = Int, check { on = a + b > 0 } } }, other = Table { x = Int } }\nserver = { a = 1, b = 5 }\nother = { x = 1 }\n";
+        assert!(eval_codes(cone_two_reads_ok).is_empty());
+        assert!(cone_codes(cone_two_reads_ok, "server.a").is_empty());
+        // A contract key's `requires` trigger resolves under the cone the
+        // same way it does in the full run (H1). The whole-table cone sees
+        // the trigger either way; a key cone that cannot see it must not
+        // invent a T011 the full run would only report on a present-but-
+        // disabled trigger.
+        let cone_requires = "schema = { server = Table { contract = Table { tls = Bool(requires = \"enable\"), enable = Bool } }, other = Table { x = Int } }\nserver = { tls = true }\nother = { x = 1 }\n";
+        assert_eq!(eval_codes(cone_requires), vec!["T011"]);
+        assert_eq!(cone_codes(cone_requires, "server"), vec!["T011"]);
+        assert!(cone_codes(cone_requires, "other.x").is_empty());
+        let cone_requires_visible = "schema = { server = Table { contract = Table { tls = Bool(requires = \"enable\"), enable = Bool } }, other = Table { x = Int } }\nserver = { tls = true, enable = false }\nother = { x = 1 }\n";
+        assert_eq!(eval_codes(cone_requires_visible), vec!["T011"]);
+        assert_eq!(cone_codes(cone_requires_visible, "server"), vec!["T011"]);
+        // The requires chain materialises the trigger's value, so a key
+        // cone sees the same disabled trigger the full run does (the
+        // closure-construction ruling: target undemanded but present).
+        assert_eq!(
+            cone_codes(cone_requires_visible, "server.tls"),
+            vec!["T011"]
+        );
+        let cone_requires_ok = "schema = { server = Table { contract = Table { tls = Bool(requires = \"enable\"), enable = Bool } }, other = Table { x = Int } }\nserver = { tls = true, enable = true }\nother = { x = 1 }\n";
+        assert!(eval_codes(cone_requires_ok).is_empty());
+        assert!(cone_codes(cone_requires_ok, "server").is_empty());
+        let absolute = "schema = { server = Table { host = String, tls = Bool }, other = Table { contract = Table { check { on = server.tls } } } }\nserver = { host = \"h\", tls = false }\nother = {}\n";
+        assert_eq!(cone_codes(absolute, "server.tls"), vec!["T011"]);
+        assert!(cone_codes(absolute, "other").is_empty());
+        // A check-demanded table does not drag its undemanded contract
+        // keys into the cone.
+        let absolute_clean = "schema = { server = Table { host = String, tls = Bool }, other = Table { contract = Table { x = Int, check { on = server.tls } } } }\nserver = { host = \"h\", tls = true }\nother = {}\n";
+        assert!(
+            cone_codes(absolute_clean, "server.tls").is_empty(),
+            "an undemanded contract key is not validated"
+        );
+        let unresolvable = "schema = { s = Table { contract = Table { check { on = env.FLAG == \"yes\" } } } }\ns = {}\n";
+        assert_eq!(cone_codes(unresolvable, "s"), vec!["T011"]);
+        let absent = "schema = { server = Table { host = String, contract = Table { tls = Bool } } }\nserver = { host = \"h\" }\n";
+        assert!(cone_codes(absent, "server.host").is_empty());
+        // An absent path is not cone-resolvable; the live fallback W020 is
+        // the only other code, and the missing-key verdict is the single
+        // T011 at the missing key.
+        let absent_diagnostics = cone_diagnostics(absent, "server.tls");
+        let absent_codes: Vec<String> = absent_diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.clone())
+            .collect();
+        assert_eq!(absent_codes, vec!["T011", "W020"]);
+        let t011 = absent_diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "T011")
+            .expect("missing-key verdict");
+        assert_eq!(t011.path.as_deref(), Some("server.tls"));
+        // (11) identity pre-pass cone: an undemanded malformed contract
+        // does not fail a cone run.
+        let mut cone_identity = crate::parse(
+                "schema = {\n  server = Table { host = String },\n  other = Table { x = Int }\n}\nserver = { host = \"h\" }\nother = { x = 1 }\n",
+                "cone-identity",
+            )
+            .expect("parse");
+        let root = cone_identity.schema.expect("root");
+        let other = match cone_identity.get(root) {
+            Some(crate::Node::SchemaTable { fields, .. }) => *fields.get("other").expect("other"),
+            _ => panic!("root"),
+        };
+        let broken_contract = add_table(&mut cone_identity, vec![], vec![]);
+        let broken_field = add_field(&mut cone_identity, crate::types::ActiveType::OneOf);
+        if let Some(crate::Node::SchemaField { field }) = cone_identity.get_mut(broken_field) {
+            field.one_of.clear();
+        }
+        if let Some(crate::Node::SchemaTable { fields, .. }) =
+            cone_identity.get_mut(broken_contract)
+        {
+            fields.insert("broken".to_string(), broken_field);
+        }
+        if let Some(crate::Node::SchemaTable { contracts, .. }) = cone_identity.get_mut(other) {
+            contracts.push(crate::ir::Contract {
+                schema: broken_contract,
+                span: None,
+            });
+        }
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        assert!(
+            engine.evaluate(&cone_identity).is_err(),
+            "the full run reports the identity refusal"
+        );
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        let cone = engine
+            .evaluate_demanded(
+                &cone_identity,
+                &crate::Demand::Cone("server.host".to_string()),
+            )
+            .expect("undemanded malformed contract is not computed");
+        assert!(
+            cone.diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code != "E020"),
+            "{:?}",
+            cone.diagnostics
+        );
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        assert!(
+            engine
+                .evaluate_demanded(&cone_identity, &crate::Demand::Cone("other.x".to_string()),)
+                .is_err(),
+            "a demanded malformed contract is the single E020"
+        );
+        // (12) X006 ordering: the earlier traversal event is the sole
+        // verdict.
+        let big_text = "d".repeat(2000);
+        let huge = add_table(&mut cone_identity, vec![], vec![]);
+        let huge_field = add_field(&mut cone_identity, crate::types::ActiveType::Int);
+        let huge_literal =
+            cone_identity.add_node(crate::Node::Literal(crate::Value::String(big_text.clone())));
+        if let Some(crate::Node::SchemaField { field }) = cone_identity.get_mut(huge_field) {
+            field.description = Some(huge_literal);
+        }
+        if let Some(crate::Node::SchemaTable { fields, .. }) = cone_identity.get_mut(huge) {
+            fields.insert("huge".to_string(), huge_field);
+        }
+        let huge_contract = crate::ir::Contract {
+            schema: huge,
+            span: None,
+        };
+        let broken = crate::ir::Contract {
+            schema: broken_contract,
+            span: None,
+        };
+        if let Some(crate::Node::SchemaTable { contracts, .. }) = cone_identity.get_mut(root) {
+            *contracts = vec![huge_contract.clone(), broken.clone()];
+        }
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        engine.budget.max_total_value_size = 3000;
+        match engine.evaluate(&cone_identity) {
+            Err(error) => assert_eq!(error.code(), "X006", "{error:?}"),
+            Ok(_) => panic!("the huge identity must cross X006 first"),
+        }
+        if let Some(crate::Node::SchemaTable { contracts, .. }) = cone_identity.get_mut(root) {
+            *contracts = vec![broken, huge_contract];
+        }
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        engine.budget.max_total_value_size = 3000;
+        match engine.evaluate(&cone_identity) {
+            Err(crate::EvalError::ValidationFailed { diagnostics }) => {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(diagnostics[0].code, "E020");
+            }
+            other => panic!("the identity refusal must come first: {other:?}"),
+        }
+        // (13) E061 owners and distances.
+        let server_owner = "schema = { server = Table { contract = Table { tls = Bool, check { c = [x for x in server] } } } }\nserver = { tls = true }\n";
+        let error = eval_result(server_owner).expect_err("server owner recursion");
+        assert!(e061(&error).is_some_and(|message| message.contains("binding 'server'")));
+        let let_owner = "let items = [1]\nschema = { s = Table { contract = Table { check { c = [x for x in items] } } } }\ns = {}\n";
+        let error = eval_result(let_owner).expect_err("let owner recursion");
+        assert!(e061(&error).is_some_and(|message| message.contains("binding 'items'")));
+        let sibling = "schema = { server = Table { contract = Table { tls = Bool, check { c = [x for x in tls] } } } }\nserver = { tls = true }\n";
+        let error = eval_result(sibling).expect_err("a sibling read is E050");
+        assert!(e061(&error).is_none(), "{error:?}");
+        let root_field = "schema = { contract = Table { tls = Bool, check { c = [x for x in tls] } } }\ntls = true\n";
+        let error = eval_result(root_field).expect_err("a root field read is E050");
+        assert!(e061(&error).is_none());
+        let array_owner = "schema = { servers = Array<Table { contract = Table { tls = Bool, check { c = [x for x in servers] } } }> }\nservers = [{ tls = true }]\n";
+        let error = eval_result(array_owner).expect_err("array owner recursion");
+        assert!(e061(&error).is_some_and(|message| message.contains("binding 'servers'")));
+        let oneof_owner = "schema = { f = OneOf(Table { contract = Table { tls = Bool, check { c = [x for x in f] } } }, Int) }\nf = { tls = true }\n";
+        let error = eval_result(oneof_owner).expect_err("branch owner recursion");
+        assert!(e061(&error).is_some_and(|message| message.contains("binding 'f'")));
+        let slot_owner = "schema = { server = Table { contract = Table { port = Int(min = [x for x in server]) } } }\nserver = { port = 1 }\n";
+        let error = eval_result(slot_owner).expect_err("slot owner recursion");
+        assert!(e061(&error).is_some_and(|message| message.contains("binding 'server'")));
+        // Owner distances from the crate-private resolution.
+        let module = crate::parse(array_owner, "distance").expect("parse");
+        let sites = contract_owner_resolution(&module);
+        let site = sites
+            .iter()
+            .find(|site| site.owner_name.as_deref() == Some("servers"))
+            .expect("array site");
+        assert_eq!(site.distance, 3, "field + Array step + predicate edge");
+        assert!(!site.slot);
+        let module = crate::parse(oneof_owner, "distance").expect("parse");
+        let sites = contract_owner_resolution(&module);
+        let site = sites
+            .iter()
+            .find(|site| site.owner_name.as_deref() == Some("f"))
+            .expect("branch site");
+        assert_eq!(site.distance, 3, "field + OneOf step + predicate edge");
+        let module = crate::parse(slot_owner, "distance").expect("parse");
+        let sites = contract_owner_resolution(&module);
+        let site = sites.iter().find(|site| site.slot).expect("slot site");
+        assert_eq!(site.distance, 2, "field + slot edge");
+        // A named-schema-only contract has no value owner. The named
+        // table carries the same contract (and check comprehension) that
+        // produced an E061 site at the root, so an owner-inventing walk
+        // would report a site here.
+        let mut named = crate::parse(
+            "let items = [1]\nschema = { contract = Table { check { c = [x for x in items] } } }\n",
+            "named",
+        )
+        .expect("parse");
+        let root = named.schema.expect("root");
+        let moved = match named.get(root) {
+            Some(crate::Node::SchemaTable { contracts, .. }) => contracts[0].clone(),
+            _ => panic!("root contract"),
+        };
+        if let Some(crate::Node::SchemaTable { contracts, .. }) = named.get_mut(root) {
+            contracts.clear();
+        }
+        let named_table = add_table(&mut named, vec![], vec![]);
+        if let Some(crate::Node::SchemaTable { contracts, .. }) = named.get_mut(named_table) {
+            contracts.push(moved);
+        }
+        named.schemas.insert("orphan".to_string(), named_table);
+        let sites = contract_owner_resolution(&named);
+        assert!(
+            sites.is_empty(),
+            "no invented owner for a named-only schema"
+        );
+        // A shared table at two schema paths checks both owners.
+        let mut shared = crate::parse(
+            "schema = {}\nserver = { tls = true }\nclient = { tls = true }\n",
+            "shared",
+        )
+        .expect("parse");
+        let root = shared.schema.expect("root");
+        let contract = add_table(&mut shared, vec![], vec![]);
+        let tls = add_field(&mut shared, crate::types::ActiveType::Bool);
+        if let Some(crate::Node::SchemaTable { fields, .. }) = shared.get_mut(contract) {
+            fields.insert("tls".to_string(), tls);
+        }
+        let server = shared.resolve_value_path("server").expect("server");
+        let element = shared.add_node(crate::Node::Ident("x".to_string()));
+        let source = shared.add_node(crate::Node::Ref(server));
+        let comp = shared.add_node(crate::Node::Comprehension {
+            element,
+            binder: "x".to_string(),
+            source,
+        });
+        shared.schema_checks.insert(contract, vec![rule("c", comp)]);
+        let shared_table = add_table(
+            &mut shared,
+            vec![],
+            vec![crate::ir::Contract {
+                schema: contract,
+                span: None,
+            }],
+        );
+        if let Some(crate::Node::SchemaTable { fields, .. }) = shared.get_mut(root) {
+            fields.insert("server".to_string(), shared_table);
+            fields.insert("client".to_string(), shared_table);
+        }
+        let sites = contract_owner_resolution(&shared);
+        let owners: Vec<&str> = sites
+            .iter()
+            .filter(|site| site.comprehension == comp)
+            .filter_map(|site| site.owner_name.as_deref())
+            .collect();
+        assert!(owners.contains(&"server"), "{owners:?}");
+        assert!(owners.contains(&"client"), "{owners:?}");
+        let module = shared;
+        let mut engine = crate::Engine::hermetic();
+        engine.budget.max_wall_ms = 60_000;
+        let error = engine
+            .evaluate(&module)
+            .expect_err("the shared owner reference refuses");
+        assert!(e061(&error).is_some_and(|message| message.contains("server")));
+        // A host-built cyclic schema terminates.
+        let mut cyclic =
+            crate::parse("schema = {}\nloop = { tls = true }\n", "cyclic").expect("parse");
+        let root = cyclic.schema.expect("root");
+        let contract = add_table(&mut cyclic, vec![], vec![]);
+        let tls = add_field(&mut cyclic, crate::types::ActiveType::Bool);
+        if let Some(crate::Node::SchemaTable { fields, .. }) = cyclic.get_mut(contract) {
+            fields.insert("tls".to_string(), tls);
+        }
+        let loop_value = cyclic.resolve_value_path("loop").expect("loop");
+        let element = cyclic.add_node(crate::Node::Ident("x".to_string()));
+        let source = cyclic.add_node(crate::Node::Ref(loop_value));
+        let comp = cyclic.add_node(crate::Node::Comprehension {
+            element,
+            binder: "x".to_string(),
+            source,
+        });
+        cyclic.schema_checks.insert(contract, vec![rule("c", comp)]);
+        if let Some(crate::Node::SchemaTable {
+            fields, contracts, ..
+        }) = cyclic.get_mut(root)
+        {
+            contracts.push(crate::ir::Contract {
+                schema: contract,
+                span: None,
+            });
+            fields.insert("back".to_string(), root);
+        }
+        let sites = contract_owner_resolution(&cyclic);
+        assert!(!sites.is_empty(), "the cycle terminates with a site");
     }
 }

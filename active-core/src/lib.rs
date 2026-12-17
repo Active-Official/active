@@ -46,8 +46,8 @@ pub use eval::{
     IncrementalMemo, StepEvent,
 };
 pub use ir::{
-    Annotation, AnnotationKind, Attachment, BinOp, DependsOn, IncludeStmt, InterpPart, Mode,
-    Module, Node, NodeId, Origin, PatchOp, SchemaField, SchemaMeta, SemanticTag, Style,
+    Annotation, AnnotationKind, Attachment, BinOp, Contract, DependsOn, IncludeStmt, InterpPart,
+    Mode, Module, Node, NodeId, Origin, PatchOp, SchemaField, SchemaMeta, SemanticTag, Style,
     TriviaComment, UnOp, Value,
 };
 pub use lineage::{

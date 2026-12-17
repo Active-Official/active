@@ -138,6 +138,7 @@ const TRUNCATED_CODE: &str = "W014";
 const TRUNCATED_MESSAGE: &str =
     "further diagnostics truncated: the 1024-diagnostic output budget was reached";
 
+use crate::convert::schema_extract::ExtractError;
 use crate::diag::{thresholds, Diagnostic, Repair, RepairKind, Severity, Span};
 use crate::ir::{NodeId, SchemaField, SemanticTag, *};
 use crate::types::{ActiveType, Unit};
@@ -767,6 +768,7 @@ fn parse_recovering_impl(
         block_depth: 0,
         value_table_depth: 0,
         schema_depth: 0,
+        schema_context: SchemaContext::OrdinaryNested,
         comments: lexed.comments,
         comment_files: vec![root_stamp; n_comments],
         statements: Vec::new(),
@@ -1236,6 +1238,56 @@ fn own_fields(fields: SharedFields) -> FieldMap {
     std::rc::Rc::try_unwrap(fields).unwrap_or_else(|shared| (*shared).clone())
 }
 
+/// The schema-placement state (L-P22): exactly five states replace the live
+/// `root_schema` boolean for every placement decision (spec/grammar.md
+/// §2.10, spec/validation.md §12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaContext {
+    /// The effective root schema of the local document.
+    RootLocal,
+    /// The root schema of an included document.
+    RootIncluded,
+    /// The root entries of a contract table, wherever the contract sits.
+    ContractRoot,
+    /// Any table nested inside a contract (OneOf/Array tables included).
+    InContractNested,
+    /// Any other nested schema table (OneOf/Array tables included).
+    OrdinaryNested,
+}
+
+impl SchemaContext {
+    /// A contract annotation is admitted at the document roots and in any
+    /// ordinary nested table; a contract cannot declare a contract.
+    fn admits_contract(self) -> bool {
+        matches!(
+            self,
+            SchemaContext::RootLocal | SchemaContext::RootIncluded | SchemaContext::OrdinaryNested
+        )
+    }
+
+    /// A check block is admitted only at the root schema and a contract root.
+    fn admits_check(self) -> bool {
+        matches!(self, SchemaContext::RootLocal | SchemaContext::ContractRoot)
+    }
+
+    /// Whether this context is inside a contract (a leaf `default` is E020).
+    fn in_contract(self) -> bool {
+        matches!(
+            self,
+            SchemaContext::ContractRoot | SchemaContext::InContractNested
+        )
+    }
+}
+
+/// The parsed entries of one schema table, including its reserved entries.
+struct ParsedSchema {
+    fields: IndexMap<String, NodeId>,
+    closed: bool,
+    meta: crate::ir::SchemaMeta,
+    checks: Vec<crate::ir::CheckRule>,
+    contracts: Vec<crate::ir::Contract>,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -1296,6 +1348,8 @@ struct Parser {
     /// value table is not the document's root schema.
     value_table_depth: usize,
     schema_depth: usize,
+    /// Schema placement state (L-P22): root, contract root or nested.
+    schema_context: SchemaContext,
     /// Comments from the lexer, awaiting attachment computation.
     comments: Vec<(String, Span)>,
     /// Source file per comment, parallel to `comments`: `None` for the
@@ -1720,7 +1774,18 @@ impl Parser {
                         }
                         let overwrite = new_local && !old_local;
                         let mut marks = std::collections::HashSet::new();
-                        self.merge_schemas_inner(old, inc_node, &child_path, &mut marks, overwrite);
+                        match self.merge_schemas_inner(
+                            old,
+                            inc_node,
+                            &child_path,
+                            &mut marks,
+                            overwrite,
+                        ) {
+                            Ok(_) => {}
+                            Err(message) => {
+                                self.record_merge_identity_error(message, inc_node);
+                            }
+                        }
                         continue;
                     }
                     let both_tables = matches!(self.module.get(old), Some(Node::Table { .. }))
@@ -3953,8 +4018,13 @@ impl Parser {
                 if local_id != inc_id
                     && matches!(self.module.get(local_id), Some(Node::SchemaTable { .. }))
                 {
-                    if self.merge_schemas_inner(local_id, inc_id, key, spliced, overwrite) {
-                        spliced.insert(key.to_string());
+                    match self.merge_schemas_inner(local_id, inc_id, key, spliced, overwrite) {
+                        Ok(changed) => {
+                            if changed {
+                                spliced.insert(key.to_string());
+                            }
+                        }
+                        Err(message) => self.record_merge_identity_error(message, inc_id),
                     }
                     return;
                 }
@@ -4045,8 +4115,19 @@ impl Parser {
                         )
                     ) {
                         let sub_overwrite = overwrite && spliced.contains(&child);
-                        if self.merge_schemas_inner(sub_local, *v, &child, spliced, sub_overwrite) {
-                            changed = true;
+                        match self.merge_schemas_inner(
+                            sub_local,
+                            *v,
+                            &child,
+                            spliced,
+                            sub_overwrite,
+                        ) {
+                            Ok(changed_here) => {
+                                if changed_here {
+                                    changed = true;
+                                }
+                            }
+                            Err(message) => self.record_merge_identity_error(message, *v),
                         }
                         continue;
                     }
@@ -4133,8 +4214,19 @@ impl Parser {
                         )
                     ) {
                         let sub_overwrite = overwrite && spliced.contains(&child);
-                        if self.merge_schemas_inner(sub_local, *v, &child, spliced, sub_overwrite) {
-                            changed = true;
+                        match self.merge_schemas_inner(
+                            sub_local,
+                            *v,
+                            &child,
+                            spliced,
+                            sub_overwrite,
+                        ) {
+                            Ok(changed_here) => {
+                                if changed_here {
+                                    changed = true;
+                                }
+                            }
+                            Err(message) => self.record_merge_identity_error(message, *v),
                         }
                         continue;
                     }
@@ -4186,24 +4278,24 @@ impl Parser {
         path: &str,
         spliced: &mut std::collections::HashSet<String>,
         overwrite: bool,
-    ) -> bool {
-        let (local_fields, local_closed, _) = match self.module.get(local_id) {
+    ) -> Result<bool, ExtractError> {
+        let (local_fields, local_closed, local_contracts) = match self.module.get(local_id) {
             Some(Node::SchemaTable {
                 fields,
                 closed,
-                meta,
+                contracts,
                 ..
-            }) => (fields.clone(), *closed, meta.clone()),
-            _ => return false,
+            }) => (fields.clone(), *closed, contracts.clone()),
+            _ => return Ok(false),
         };
-        let (inc_fields, inc_closed, inc_meta) = match self.module.get(inc_id) {
+        let (inc_fields, inc_closed, inc_meta, inc_contracts) = match self.module.get(inc_id) {
             Some(Node::SchemaTable {
                 fields,
                 closed,
                 meta,
-                ..
-            }) => (fields.clone(), *closed, meta.clone()),
-            _ => return false,
+                contracts,
+            }) => (fields.clone(), *closed, meta.clone(), contracts.clone()),
+            _ => return Ok(false),
         };
         let mut merged = local_fields;
         let mut merged_closed = local_closed;
@@ -4234,7 +4326,13 @@ impl Parser {
                     );
                     if both_schema {
                         let sub_overwrite = overwrite && spliced.contains(&child);
-                        if self.merge_schemas_inner(sub_local, *v, &child, spliced, sub_overwrite) {
+                        if self.merge_schemas_inner(
+                            sub_local,
+                            *v,
+                            &child,
+                            spliced,
+                            sub_overwrite,
+                        )? {
                             changed = true;
                         }
                         continue;
@@ -4268,18 +4366,66 @@ impl Parser {
                 meta_changed = true;
             }
         }
-        if changed {
+        // Contracts conjoin (L-P22): the union deduped by
+        // contract_identity_key, in source/survivor order. The highest
+        // priority source supplies the surviving span; an overwriting
+        // duplicate replaces the earlier entry at its appended position.
+        let local_snapshot = local_contracts.clone();
+        let mut merged_contracts = local_contracts;
+        for inc_contract in &inc_contracts {
+            let inc_key = crate::ir::contract_identity_key(&self.module, inc_contract)?;
+            let mut duplicate = None;
+            for (index, existing) in merged_contracts.iter().enumerate() {
+                let existing_key = crate::ir::contract_identity_key(&self.module, existing)?;
+                if existing_key == inc_key {
+                    duplicate = Some(index);
+                    break;
+                }
+            }
+            match duplicate {
+                None => merged_contracts.push(inc_contract.clone()),
+                Some(index) => {
+                    if overwrite {
+                        merged_contracts.remove(index);
+                        merged_contracts.push(inc_contract.clone());
+                    }
+                }
+            }
+        }
+        let contracts_changed = !Self::contracts_same_impl(&merged_contracts, &local_snapshot);
+        if changed || contracts_changed {
             if let Some(Node::SchemaTable {
                 fields: slot,
                 closed,
+                contracts,
                 ..
             }) = self.module.get_mut(local_id)
             {
                 *slot = merged;
                 *closed = merged_closed;
+                *contracts = merged_contracts;
             }
         }
-        changed || meta_changed
+        Ok(changed || meta_changed || contracts_changed)
+    }
+
+    /// Structural equality of two conjoined contract lists: node identity
+    /// plus the survivor span (spans are not `PartialEq`).
+    fn contracts_same_impl(left: &[crate::ir::Contract], right: &[crate::ir::Contract]) -> bool {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(a, b)| {
+                a.schema == b.schema
+                    && match (&a.span, &b.span) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a.line == b.line
+                                && a.column == b.column
+                                && a.end_line == b.end_line
+                                && a.end_column == b.end_column
+                        }
+                        _ => false,
+                    }
+            })
     }
 
     /// True when a table subtree contains any local (unmarked) content.
@@ -4531,6 +4677,23 @@ impl Parser {
         });
     }
 
+    /// Map a failed contract identity encoding during schema merge to one
+    /// E020 parse refusal carrying the exact identity message.
+    fn record_merge_identity_error(&mut self, message: ExtractError, id: NodeId) {
+        let span = self.module.node_spans.get(&id).cloned();
+        let file = self.module.node_files.get(&id).cloned();
+        self.push_diag(Diagnostic {
+            severity: Severity::Error,
+            code: "E020".into(),
+            message: message.to_string(),
+            path: None,
+            span,
+            repair: None,
+            confidence: 1.0,
+            file,
+        });
+    }
+
     /// A repeated *schema* header still replaces the whole earlier schema
     /// (schema contracts union separately at value extraction); value
     /// table bodies merge under L-P09 and never reach this warning.
@@ -4679,6 +4842,7 @@ impl Parser {
                     fields: IndexMap::new(),
                     closed: false,
                     meta: crate::ir::SchemaMeta::default(),
+                    contracts: Vec::new(),
                 });
                 schema_id = Some(id);
                 id
@@ -5328,17 +5492,24 @@ impl Parser {
         // treating `[schema]` as data let a formatter change its meaning by
         // emitting the indented form (fuzz seed crash-504a8155).
         if leaf == "schema" && !self.in_profile && self.array_depth == 0 {
-            let root_schema = !self.in_include
-                && !self.in_profile
-                && self.value_table_depth == 0
-                && segments.len() == 1;
-            let (fields, closed, meta, checks) =
-                self.parse_schema_entries(SchemaEnd::Header(header_level), root_schema);
+            let context = if !self.in_profile && self.value_table_depth == 0 && segments.len() == 1
+            {
+                if self.in_include {
+                    SchemaContext::RootIncluded
+                } else {
+                    SchemaContext::RootLocal
+                }
+            } else {
+                SchemaContext::OrdinaryNested
+            };
+            let parsed = self.parse_schema_entries(SchemaEnd::Header(header_level), context);
             let schema_id = self.module.add_node(Node::SchemaTable {
-                fields,
-                closed,
-                meta,
+                fields: parsed.fields,
+                closed: parsed.closed,
+                meta: parsed.meta,
+                contracts: parsed.contracts,
             });
+            let checks = parsed.checks;
             if !checks.is_empty() {
                 self.module.schema_checks.insert(schema_id, checks);
             }
@@ -5861,6 +6032,7 @@ impl Parser {
             block_depth: 0,
             value_table_depth: self.value_table_depth,
             schema_depth: self.schema_depth,
+            schema_context: self.schema_context,
             array_depth: self.array_depth,
             comments: Vec::new(),
             comment_files: Vec::new(),
@@ -7099,23 +7271,18 @@ impl Parser {
         let open = self
             .expect(TokenKind::LBrace)
             .unwrap_or_else(|| key_tok.clone());
-        let root_schema = !self.in_include
-            && !self.in_profile
-            && self.array_depth == 0
-            && self.value_table_depth == 0
-            && self.current_path.is_empty();
-        let (fields, closed, meta, checks) =
-            self.parse_schema_entries(SchemaEnd::Brace, root_schema);
+        let parsed = self.parse_schema_entries(SchemaEnd::Brace, self.document_schema_context());
         let id = self.add_spanned(
             Node::SchemaTable {
-                fields,
-                closed,
-                meta,
+                fields: parsed.fields,
+                closed: parsed.closed,
+                meta: parsed.meta,
+                contracts: parsed.contracts,
             },
             &open,
         );
-        if !checks.is_empty() {
-            self.module.schema_checks.insert(id, checks);
+        if !parsed.checks.is_empty() {
+            self.module.schema_checks.insert(id, parsed.checks);
         }
         id
     }
@@ -7126,48 +7293,63 @@ impl Parser {
             .expect(TokenKind::LBrace)
             .unwrap_or_else(|| key_tok.clone());
         self.brace_tables += 1;
-        let root_schema = !self.in_include
-            && !self.in_profile
-            && self.array_depth == 0
-            && self.value_table_depth == 0
-            && self.current_path.is_empty();
-        let (fields, closed, meta, checks) =
-            self.parse_schema_entries(SchemaEnd::Brace, root_schema);
+        let parsed = self.parse_schema_entries(SchemaEnd::Brace, self.document_schema_context());
         let id = self.add_spanned(
             Node::SchemaTable {
-                fields,
-                closed,
-                meta,
+                fields: parsed.fields,
+                closed: parsed.closed,
+                meta: parsed.meta,
+                contracts: parsed.contracts,
             },
             &open,
         );
-        if !checks.is_empty() {
-            self.module.schema_checks.insert(id, checks);
+        if !parsed.checks.is_empty() {
+            self.module.schema_checks.insert(id, parsed.checks);
         }
         id
     }
 
     /// Parse a `schema:` indented body (the Indent is next).
     fn parse_schema_indent(&mut self, key_tok: &Token, _level: usize) -> NodeId {
-        let root_schema = !self.in_include
-            && !self.in_profile
-            && self.array_depth == 0
-            && self.value_table_depth == 0
-            && self.current_path.is_empty();
-        let (fields, closed, meta, checks) =
-            self.parse_schema_entries(SchemaEnd::Indent, root_schema);
+        let parsed = self.parse_schema_entries(SchemaEnd::Indent, self.document_schema_context());
         let id = self.add_spanned(
             Node::SchemaTable {
-                fields,
-                closed,
-                meta,
+                fields: parsed.fields,
+                closed: parsed.closed,
+                meta: parsed.meta,
+                contracts: parsed.contracts,
             },
             key_tok,
         );
-        if !checks.is_empty() {
-            self.module.schema_checks.insert(id, checks);
+        if !parsed.checks.is_empty() {
+            self.module.schema_checks.insert(id, parsed.checks);
         }
         id
+    }
+
+    /// The placement state of a `schema` block: a document root (local or
+    /// included) at table depth zero, otherwise an ordinary nested table.
+    fn document_schema_context(&self) -> SchemaContext {
+        if self.in_profile
+            || self.array_depth != 0
+            || self.value_table_depth != 0
+            || !self.current_path.is_empty()
+        {
+            SchemaContext::OrdinaryNested
+        } else if self.in_include {
+            SchemaContext::RootIncluded
+        } else {
+            SchemaContext::RootLocal
+        }
+    }
+
+    /// The placement state of a nested `Table { ... }` type.
+    fn nested_schema_context(&self) -> SchemaContext {
+        if self.schema_context.in_contract() {
+            SchemaContext::InContractNested
+        } else {
+            SchemaContext::OrdinaryNested
+        }
     }
 
     /// `major.minor.patch` with all-numeric parts (PROPOSAL §2.4):
@@ -7182,24 +7364,19 @@ impl Parser {
                 .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     }
 
-    /// Parse `name = type` entries (plus the reserved `closed` flag
-    /// and schema-evolution metadata `version` / `min_reader` /
-    /// `min_writer`) until the terminator. Returns the fields, the
-    /// closed flag, and the evolution metadata.
-    fn parse_schema_entries(
-        &mut self,
-        end: SchemaEnd,
-        root_schema: bool,
-    ) -> (
-        IndexMap<String, NodeId>,
-        bool,
-        crate::ir::SchemaMeta,
-        Vec<crate::ir::CheckRule>,
-    ) {
+    /// Parse `name = type` entries (plus the reserved `closed` flag,
+    /// schema-evolution metadata, `contract = Table { ... }` annotations and
+    /// `check` blocks) until the terminator. `context` decides the placement
+    /// rules (spec/grammar.md §2.10, spec/validation.md §12).
+    fn parse_schema_entries(&mut self, end: SchemaEnd, context: SchemaContext) -> ParsedSchema {
+        let saved_context = self.schema_context;
+        self.schema_context = context;
         let mut fields = IndexMap::new();
         let mut closed = false;
         let mut meta = crate::ir::SchemaMeta::default();
         let mut checks: Vec<crate::ir::CheckRule> = Vec::new();
+        let mut contracts: Vec<crate::ir::Contract> = Vec::new();
+        let mut saw_contract = false;
         loop {
             if self.check_parse_budget() {
                 break;
@@ -7257,13 +7434,13 @@ impl Parser {
                     }
                     let name_tok = self.bump();
                     let name = name_tok.text.clone();
-                    // L-P19: a root-schema `check { ... }` / `check:`
-                    // block. The brace/colon forms are distinct from a
-                    // field (`check = Type`), so they stay additive.
+                    // L-P19: a root-schema or contract-root `check { ... }` /
+                    // `check:` block. The brace/colon forms are distinct from
+                    // a field (`check = Type`), so they stay additive.
                     if name == "check" {
                         match self.peek_kind() {
                             TokenKind::LBrace => {
-                                self.parse_schema_checks(&name_tok, root_schema, &mut checks);
+                                self.parse_schema_checks(&name_tok, context, &mut checks);
                                 self.skip_newlines();
                                 if matches!(self.peek_kind(), TokenKind::Comma) {
                                     self.bump();
@@ -7271,28 +7448,68 @@ impl Parser {
                                 continue;
                             }
                             TokenKind::Colon => {
-                                self.parse_schema_checks_indent(
-                                    &name_tok,
-                                    root_schema,
-                                    &mut checks,
-                                );
+                                self.parse_schema_checks_indent(&name_tok, context, &mut checks);
                                 continue;
                             }
                             _ => {}
                         }
                     }
                     if self.expect(TokenKind::Assign).is_none() {
+                        // The colon form of a reserved entry is E020 as well
+                        // as the ordinary E001.
+                        if name == "contract" {
+                            self.error_at("E020", "contract must be a table schema", &name_tok);
+                        }
+                        continue;
+                    }
+                    if name == "contract" {
+                        if self.in_profile {
+                            self.error_at(
+                                "E020",
+                                "a contract cannot be declared inside a profile",
+                                &name_tok,
+                            );
+                            let _ = self.parse_contract_table(&name_tok);
+                        } else if !context.admits_contract() {
+                            self.error_at(
+                                "E020",
+                                "a contract cannot declare a contract",
+                                &name_tok,
+                            );
+                            let _ = self.parse_contract_table(&name_tok);
+                        } else if saw_contract {
+                            self.error_at(
+                                "E020",
+                                "duplicate 'contract' entry in table schema",
+                                &name_tok,
+                            );
+                            let _ = self.parse_contract_table(&name_tok);
+                        } else {
+                            saw_contract = true;
+                            if let Some(contract) = self.parse_contract_table(&name_tok) {
+                                contracts.push(contract);
+                            }
+                        }
+                        self.skip_newlines();
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                        }
                         continue;
                     }
                     if name == "closed" {
                         match self.peek_kind() {
-                            TokenKind::True => {
+                            TokenKind::True | TokenKind::False => {
+                                let value = matches!(self.peek_kind(), TokenKind::True);
                                 self.bump();
-                                closed = true;
-                            }
-                            TokenKind::False => {
-                                self.bump();
-                                closed = false;
+                                if context == SchemaContext::ContractRoot {
+                                    self.error_at(
+                                        "E020",
+                                        "a contract projects; it does not close the table",
+                                        &name_tok,
+                                    );
+                                } else {
+                                    closed = value;
+                                }
                             }
                             _ => {
                                 let tok = self.peek().clone();
@@ -7308,7 +7525,7 @@ impl Parser {
                     // Schema evolution metadata (PROPOSAL §2.4,
                     // CHECKLIST SC.005): reserved string keys holding
                     // `major.minor.patch` versions. Only a plain string
-                    // literal is metadata — a type expression under the
+                    // literal is metadata - a type expression under the
                     // same name (e.g. `version = String(...)`) is an
                     // ordinary field, so existing schemas keep working.
                     // Malformed versions are E020 schema bugs, never silent.
@@ -7387,7 +7604,52 @@ impl Parser {
                 }
             }
         }
-        (fields, closed, meta, checks)
+        self.schema_context = saved_context;
+        ParsedSchema {
+            fields,
+            closed,
+            meta,
+            checks,
+            contracts,
+        }
+    }
+
+    /// Parse the right-hand side of `contract = ...` as a table schema and
+    /// build its schema node. A non-table right-hand side is E020; the type
+    /// is still parsed for recovery and discarded.
+    fn parse_contract_table(&mut self, starter: &Token) -> Option<crate::ir::Contract> {
+        let rhs = self.peek().clone();
+        if !(matches!(rhs.kind, TokenKind::Ident)
+            && rhs.text == "Table"
+            && matches!(self.peek_kind_at(1), TokenKind::LBrace))
+        {
+            self.error_at("E020", "contract must be a table schema", &rhs);
+            let _ = self.parse_schema_type(&rhs);
+            return None;
+        }
+        self.bump(); // `Table`
+        self.expect(TokenKind::LBrace);
+        if self.enter_schema_depth(&rhs) {
+            return None;
+        }
+        let parsed = self.parse_schema_entries(SchemaEnd::Brace, SchemaContext::ContractRoot);
+        self.exit_schema_depth();
+        let id = self.add_spanned(
+            Node::SchemaTable {
+                fields: parsed.fields,
+                closed: false,
+                meta: parsed.meta,
+                contracts: Vec::new(),
+            },
+            starter,
+        );
+        if !parsed.checks.is_empty() {
+            self.module.schema_checks.insert(id, parsed.checks);
+        }
+        Some(crate::ir::Contract {
+            schema: id,
+            span: Some(span_of(starter)),
+        })
     }
 
     /// Guard one level of schema-type recursion (`Array<…>` nesting,
@@ -7503,13 +7765,13 @@ impl Parser {
     fn parse_schema_checks(
         &mut self,
         header: &Token,
-        root_schema: bool,
+        context: SchemaContext,
         checks: &mut Vec<crate::ir::CheckRule>,
     ) {
-        if !root_schema {
+        if !context.admits_check() {
             self.error_at(
                 "E020",
-                "check blocks are only allowed in the document's root schema",
+                "check blocks are only allowed in the document's root schema or a contract root",
                 header,
             );
         }
@@ -7536,7 +7798,7 @@ impl Parser {
                     self.bump();
                     continue;
                 }
-                TokenKind::Ident => self.parse_schema_check_rule(root_schema, checks),
+                TokenKind::Ident => self.parse_schema_check_rule(context.admits_check(), checks),
                 _ => {
                     let tok = self.peek().clone();
                     self.error_at("E001", "expected a check name", &tok);
@@ -7551,13 +7813,13 @@ impl Parser {
     fn parse_schema_checks_indent(
         &mut self,
         header: &Token,
-        root_schema: bool,
+        context: SchemaContext,
         checks: &mut Vec<crate::ir::CheckRule>,
     ) {
-        if !root_schema {
+        if !context.admits_check() {
             self.error_at(
                 "E020",
-                "check blocks are only allowed in the document's root schema",
+                "check blocks are only allowed in the document's root schema or a contract root",
                 header,
             );
         }
@@ -7591,7 +7853,7 @@ impl Parser {
                     self.bump();
                     continue;
                 }
-                TokenKind::Ident => self.parse_schema_check_rule(root_schema, checks),
+                TokenKind::Ident => self.parse_schema_check_rule(context.admits_check(), checks),
                 _ => {
                     let tok = self.peek().clone();
                     self.error_at("E001", "expected a check name", &tok);
@@ -7716,6 +7978,14 @@ impl Parser {
                             let arg = arg_tok.text.clone();
                             self.bump();
                             let value = self.parse_expression();
+                            if arg == "default" && self.schema_context.in_contract() {
+                                self.error_at(
+                                    "E020",
+                                    "a contract checks; it does not fill",
+                                    &arg_tok,
+                                );
+                                continue;
+                            }
                             if !Self::store_schema_arg(&mut field, &proxy, &arg, value) {
                                 self.error_at(
                                     "E020",
@@ -7752,14 +8022,14 @@ impl Parser {
             if self.enter_schema_depth(&tok) {
                 return self.fallback_schema_field(&tok);
             }
-            let (fields, closed, meta, _checks) =
-                self.parse_schema_entries(SchemaEnd::Brace, false);
+            let parsed = self.parse_schema_entries(SchemaEnd::Brace, self.nested_schema_context());
             self.exit_schema_depth();
             return self.add_spanned(
                 Node::SchemaTable {
-                    fields,
-                    closed,
-                    meta,
+                    fields: parsed.fields,
+                    closed: parsed.closed,
+                    meta: parsed.meta,
+                    contracts: parsed.contracts,
                 },
                 &open,
             );
@@ -7883,6 +8153,14 @@ impl Parser {
                             );
                         } else {
                             let value = self.parse_expression();
+                            if arg == "default" && self.schema_context.in_contract() {
+                                self.error_at(
+                                    "E020",
+                                    "a contract checks; it does not fill",
+                                    &arg_tok,
+                                );
+                                continue;
+                            }
                             if !Self::store_schema_arg(&mut field, &ActiveType::OneOf, &arg, value)
                             {
                                 self.error_at(
@@ -7987,12 +8265,21 @@ impl Parser {
             let mut deduped: Vec<NodeId> = Vec::new();
             let mut seen: Vec<String> = Vec::new();
             for branch in flattened {
-                let key = crate::ir::schema_node_key(&self.module, branch);
-                if seen.iter().any(|seen| seen == &key) {
-                    continue;
+                match crate::ir::schema_node_key(&self.module, branch) {
+                    Ok(key) => {
+                        if seen.iter().any(|seen| seen == &key) {
+                            continue;
+                        }
+                        seen.push(key);
+                        deduped.push(branch);
+                    }
+                    Err(message) => {
+                        // A failed key never dedupes: keep the branch and
+                        // record exactly one E020 for this dedupe.
+                        self.error_at("E020", message.to_string(), &open);
+                        deduped.push(branch);
+                    }
                 }
-                seen.push(key);
-                deduped.push(branch);
             }
             field.one_of = deduped;
             return self.add_spanned(Node::SchemaField { field }, &tok);
@@ -8079,6 +8366,10 @@ impl Parser {
                         continue;
                     }
                     let value = self.parse_expression();
+                    if arg == "default" && self.schema_context.in_contract() {
+                        self.error_at("E020", "a contract checks; it does not fill", &arg_tok);
+                        continue;
+                    }
                     // `removed_in` is static text on every leaf type
                     // (PROPOSAL §2.4): a `major.minor.patch` version
                     // string — never an expression.
@@ -8475,6 +8766,7 @@ impl Parser {
             block_depth: 0,
             value_table_depth: self.value_table_depth,
             schema_depth: self.schema_depth,
+            schema_context: self.schema_context,
             comments: Vec::new(),
             comment_files: Vec::new(),
             statements: Vec::new(),

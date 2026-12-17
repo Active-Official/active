@@ -63,6 +63,29 @@ schema = {
   `active compatibility` diff (LANG-F-008): a removal schedule that exists
   only in a planning tool cannot retire fields from the wire.
 
+### 1.1 The reserved `contract` entry (L-P22 migration)
+
+`contract` is reserved unconditionally inside a schema table, exactly like
+`closed`: `contract = Table { ... }` is the per-table contract annotation
+and a field literally named `contract` must be renamed. This is the one
+migration the annotation requires: a document that used `contract` as an
+ordinary schema field renames it (for example `contract_field`), and a
+repeated `contract =` in one table is E020 rather than last-wins. The colon
+form (`contract:`) is E020.
+
+Metadata written inside a contract (`version` / `min_reader` /
+`min_writer`) belongs to that contract's schema node: it participates in
+the contract's identity and compatibility comparison, never sets the
+document's `version`, and never triggers the reader floor T007. Such a
+contract's metadata is compared at `<table>.contract.version`,
+`<table>.contract.min_reader`, and `<table>.contract.min_writer` (root
+table: `contract.version`): a version regression is C043, a raised floor
+above the old contract version is C044, and removed metadata is C050.
+Contract field/check changes use the schema-shape codes C040/C042/C045/
+C046/C048 in the same direction as ordinary schema changes, and any
+removal or loosening inside a contract is C050 `CONTRACT_RELAXED`
+(spec/validation.md section 12).
+
 ## 2. Compatibility semantics (SC.006)
 
 `active compatibility old.active new.active` compares the two schema blocks:

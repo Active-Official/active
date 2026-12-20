@@ -535,3 +535,297 @@ validate run.
 **Conformance.** Vectors 0141-0145 exercise opt-in clean, projection
 violation (T011), a sibling leak control, nested closed (T005), and include
 merge conjoin.
+
+## 13. Exhaustive match (L-P23)
+
+`match` is a contextual primary (`spec/grammar.md` §2.4) over a
+root-anchored dotted path. Its scrutinee is typed, its arms are checked
+exhaustive, and it is refused with E055 before evaluation when the type,
+arm set, secret posture, or transform stability cannot be proved. Match is
+one expression form: there are no guards, patterns beyond string members
+and `_`, lambdas, or recursion.
+
+**Resolution.** The scrutinee path is resolved in lockstep through the
+final document root and the root schema. The document root is dereferenced
+through any interleaving of `Ref`, `Semantic`, and `ApplyConstraint`
+wrappers first; a wrapper cycle is E055 message 13. Each segment must name
+a key of a value `Table` and a field of the corresponding `SchemaTable`;
+a missing schema field is message 1, any other document/schema mismatch
+(including a wrapper that is not a table) is message 13. The resolver never
+consults `let` bindings, sibling scopes, named schemas, `OneOf` branches,
+contracts, or array elements. The terminal schema node must be a
+`SchemaField`; a terminal table or array is message 2 (`Table` or
+`Array`), a bare Table-typed field is message 2, and any other non-enum
+leaf is message 2 with its type label. Contract-declared fields are not
+schema fields: a segment present only in a contract is message 1.
+
+**Members.** `Enum(members)` contributes its members; `OneOf` contributes
+the union of all-enum branches; a `Secret` branch anywhere in a `OneOf`
+(or a terminal `Secret` type) is message 3, while a non-enum branch, an
+empty branch list, or a branch cycle is message 2. A mixed or optional
+enum is not inferred from a `OneOf`. Members are deduplicated in
+first-schema-occurrence order. Arm
+members must belong to that set (message 5), a repeated member is message
+6, a second wildcard is message 8, and an arm after a wildcard is message
+7. Every member must be covered unless a wildcard is present; missing
+members are message 4 in schema order, at most eight named with a
+`(+N more)` suffix.
+
+**E055 closed messages.** `<path>` is the authored dotted spelling,
+`<type>` a type label, `<m>` a schema member or authored pattern. No
+evaluated value is rendered. Every authored component (path segment,
+member, check name) is redacted at construction with the any-length
+authored-text rule, not the four-byte value rule.
+
+| # | Trigger |
+|---|---|
+| 1 | `match scrutinee '<path>' names no schema path` |
+| 2 | `match scrutinee '<path>' has no enum type (it is <type>)` |
+| 3 | `cannot match on a secret value: the member would be an oracle` |
+| 4 | `match scrutinee '<path>' is missing member '<m>'` / `is missing members '<m1>', '<m2>'` |
+| 5 | `match arm '<m>' is not a member of the enum` |
+| 6 | `duplicate arm for member '<m>'` |
+| 7 | `wildcard arm must be last` |
+| 8 | `duplicate wildcard arm` |
+| 9 | `match on '<path>' cannot prove its input and result are stable under a profile or patch` |
+| 10 | `match scrutinee '<path>' evaluated to a non-member` |
+| 11 | `match scrutinee '<path>' is null or missing` |
+| 12 | `match scrutinee '<path>' did not evaluate to a string` |
+| 13 | `match scrutinee '<path>' does not resolve to the same document and schema path` |
+
+Messages 1, 2, 3, 4, 9, 10, 11, 12, 13 use the whole match node's span;
+5 and 6 the offending arm pattern; 7 the first arm after the wildcard; 8
+the second wildcard. The file is the match node's file. Static E055
+refusals are fatal in strict and resilient modes.
+
+**Static order.** For each match in arena order: resolution (1/13),
+classification (3 then 2), transform stability (9), wildcard cardinality
+(8), wildcard position (7), arm source order (5 then 6), uncovered members
+(4). Only the first failure is reported. The static check runs once per
+`evaluate_walk` call, after reference-aware DP bounds and before schema
+validation executes, so E055 precedes T002-T009/T011. It judges the whole
+arena: root and nested values, let bindings (demanded or not), profile
+bodies, patch values, constraint slots, root and contract check predicates
+(live or dead), annotations, envelope subtrees, and nested matches. An
+undemanded match is still statically checked; it is evaluated only if its
+context is evaluated. Expansion copies carry the authored span and file,
+so one report never duplicates E055 from copies.
+
+**Eager evaluation.** Every arm is an ordinary evaluated dependency:
+counted by static node budgets, graphed, secret/effect/demand-scanned, and
+evaluated in topological order. A type error, blob refusal, budget trip,
+or diagnostic in a non-selected arm fails the run. The `Match` DP bound is
+the maximum over arm bodies with no wrapper increment; the scrutinee is
+bounded at its own node; every arm charges its own evaluation; only the
+selected arm's clone is charged, through the same measured-clone rule as
+`Ref` (a top-level blob payload is charged; a nested blob payload is not).
+Selection returns exactly the selected arm's already-evaluated value.
+
+**Runtime selection.** A structurally static secret scrutinee (secret
+node/ancestor, profile-material node or path, or a `Secret` schema) or a
+runtime `Value::Secret` (including a value containing one) is message 3
+before any member comparison. Environment names are canonicalized to
+uppercase at every secret-identity seed, propagation, and profile
+comparison, so mixed-case `secret.env`/`env` spellings guard identically.
+A plain string is never compared against
+the secret text set to decide refusal: a guess equal to a secret must
+not produce a different diagnostic than any other guess, which would be
+an equality oracle. An exact member arm wins; a non-member string falls to `_`
+when present, otherwise message 10; `Null` or no value at the path is
+message 11; any other kind is message 12. A wildcard covers only
+non-member strings: post-walk schema validation still reports the bad
+scrutinee. In the main value walk a selected arm with no evaluated value
+is S003. In predicate scope the same helper evaluates every arm in source
+order with its own account; a non-selected missing value is not fatal, a
+selected unevaluable value (missing, material, or over-depth) makes the
+predicate unevaluable (T009, or an annotation is unevaluable) rather than
+fatal, non-selected warnings are kept, and error-severity diagnostics are
+fatal. Predicates evaluate the scrutinee from the final root tree; a
+contract-projected arm name resolves against the projected table and maps
+back to its root path.
+
+**Transform stability.** Profiles and patches rewrite the result after
+the walk, so a match must prove its selection remains explained by the
+final tree. With no profile and no patch the check is a no-op. Otherwise
+every match whose context cannot prove stability is refused message 9
+(profile bodies, patch Set values, undemanded lets, annotation
+predicates, and other non-root contexts). Patch targets and rename
+destinations are canonicalized through `validate_patch_path` and
+`render_path` before overlap (invalid host-built paths fail closed), so
+`code[01]` and `code[+1]` overlap the footprint `code[1]`. A host-built
+root profile body that cannot be proven to have a concrete write set
+(Env, Array, empty root table, non-table, wrapper cycle) fails closed as
+unbounded; an empty root write overlaps every non-empty footprint. A
+root-walked match is refused
+when a profile/patch write path overlaps its footprint: the authored
+scrutinee path, every touched path of the Match and the dereferenced
+scrutinee target, and every arm-body dependency (transitively through
+lets). A root or contract check predicate whose scrutinee is read from
+the final transformed tree is stable by construction and is refused only
+on a footprint overlap; its arm dependencies are mapped from the
+projected table to root paths, with lets resolved in their definition
+scope. A single-segment contract arm Ref resolves to the projected
+table field even when a same-named root key exists, and its footprint
+records the owner-qualified path; a root field that is itself a
+transparent wrapper (for example `tls = other`) keeps its own document
+path before dereferencing, so the footprint still records `server.tls`.
+Check predicate Ref resolution prefers the unwrapped inner Ref's
+document path over an authored relative spelling (the relative spelling
+is used only when no qualified path exists), so a nested let alias
+resolves to `server.tls` even when a same-named root key exists, and an
+unscoped secret arm stays silent. An unbounded footprint (computed
+path or let cycle) refuses
+message 9 fail-closed. The refusal is a conservative "cannot prove",
+never a claim of proven instability.
+
+**Determinism and costs.** Arm source order, schema order, arena order,
+and profile/patch source order are the only ordering inputs. Eager
+evaluation makes charges independent of the selected member. The
+whole-arena first-failure rule is the same for strict, resilient,
+eval, and active check. Check sites are ordered by schema node and
+propagated in 64-site bitset blocks; a Match result path is read from a
+node-indexed map, runtime seed text is merged from a high-water mark,
+and Match selections are appended in O(1), then sorted once at each
+replay/finalization boundary.
+Annotation predicate recursion carries one depth/visit state: host-built
+graphs stop at the parser's expression depth 64 and 1,000,000 visits,
+returning the existing unevaluable-predicate result instead of
+exhausting the host stack. Check-predicate visits are budgeted per rule,
+so one shared expression DAG is re-walked independently by each rule.
+Static plans require the runtime `scrutinee` node to resolve to the same
+terminal as the authored path before classification, so a host-built
+mismatch is message 13 even when the terminal is secret-typed. Host-built
+Match paths are shape-checked like the parser and schema-form decoder
+(non-empty, no empty or dotted segment, at most 256 segments) and fail
+closed as message 13; path descent is ticked per segment. Let aliases
+resolve to their real document paths for both footprint and predicate
+reads. Enum member sets are classified once per terminal
+schema node and shared by every Match plan; member classification is
+charged to the static work counter before cloning, and plan lookup uses
+the shared O(1) member set (one `Arc<str>` allocation per member). The
+static work ceiling is linear in arena size, rule count, and owner
+projections, never a match-count product; shared closure footprints are
+memoized by child NodeId and overlap is checked per cached component.
+Arm loops and missing-member collection are metered (the diagnostic
+collects at most eight redacted names plus a count). Footprint path
+selection uses real document paths (root tables and arrays), never
+HashMap-order binding labels; duplicate binding labels are resolved
+deterministically by smallest name. A Secret branch nested anywhere
+inside a `OneOf` is message 3 (never an empty plan), and the E055 path
+text redacts the joined dotted path as well as each segment. Post-walk
+selected-arm finalization is memoized by selected body NodeId, shares
+body-local relative material paths through `Arc`, shares the
+locally-material text list when no path-specific text is added, dedups
+text sources before cloning, and byte-charges each text clone (the
+printed charge adds a constant per clone so secret length never
+appears). Predicate-scope Match adapters borrow the scrutinee from the
+result/overlay instead of cloning it, and annotation Ref/Ident arm
+clones charge actual-minus-DP-bound before cloning. Each eager
+predicate-scope Match arm's materialization is also byte-charged (with a
+constant printed report) before it is retained, so many host-built arms
+sharing one body cannot bypass the total-size budget. Closure reads are
+memoized per node with an iterative DAG-safe Enter/Exit walk (cycles
+fall back to the seen-guarded full walk for that root); wrapper tables
+with no direct paths reuse a single child's Arc pointer, and identical
+components dedup by Arc pointer identity; overlap ticks per component
+comparison and descendant checks allocate no prefix strings. Static
+closure/read walks and check-site reachability tick every node and every
+child edge, including duplicate/shared edges before a seen set or cache
+can skip them, so host-built fan-out cannot spend O(edges) work
+unticketed or evade a short wall budget. Root-registered footprint
+canonicalization, direct-name assembly, and closure merges tick every
+arm edge, wrapper hop, and sort/merge input; the write-path and value-path
+maps bound depth, cycles, and path entries (failing closed as msg9 on
+truncation, and skipping write traversal entirely when no profile or
+patch exists); contract ownership is skipped when there are no check
+rules and otherwise computed once under the metered counter with a
+bounded distinct-path count and O(1) owner dedup; owner membership and
+clone work is ticked. Wrapper dereferences in the static check are
+metered per hop and memoized per node; classification's cached
+terminal/secret verdict is carried in the MatchPlan so runtime
+`scrutinee_is_secret` is O(1) profile lookups plus the runtime
+kind/structural value check and never rescans OneOf branches or wrapper
+chains per Match. Static value paths retain every document path per node
+(so shared-node aliases all enter check footprints), and profile/check
+footprint walks key `seen` without copying long owner/path strings while
+charging path and join bytes before allocation. Schema-default path
+collection marks default-free subtrees once, so a shared schema DAG with
+no defaults costs O(nodes) and cycles/depth are bounded. Overlap checks
+charge write-path bytes, per-comparison common-prefix bytes, and each
+segment-prefix search; descendants are tested before ancestors and path
+byte/segment counts are capped fail-closed. Nested
+`Value::Secret` texts inside host-built literal tables/arrays seed
+recursively in both cold and memo-hit evaluation and in static profile
+analysis; a 1-3 byte secret is exact-only in the substring redactor
+(exact whole-value copies still redact) so a short value never rewrites
+benign text, and short profile-fallback values follow the same gate.
+Analyze-only doc generation marks every affected result path in the
+reverse value-dependency closure of a Match (Binary, interpolation, Env
+fallback, comprehension, wrappers, root Match) via a dedicated prefix
+set that covers each result path's descendants; transparent
+Ref/Semantic/ApplyConstraint wrappers are dereferenced before skipping
+an enclosing Table/Array container, so an alias of a Match-containing
+table keeps benign siblings visible, and only an affected root value
+uses the empty prefix (`""`), which covers every descendant. Truncation
+fails closed. Check predicate `Ref` targets that are let-binding nodes
+unwrap the binding and prefer the inner Ref root path, using the authored
+relative spelling only when no qualified path exists; arm lookup tries
+the resolved candidates before an expression spelling, in both contract
+and root checks. LSP
+inlay hints build their secret profile with the walk's value seeds and
+Match context, so a material Match result path publishes no normalized
+value hint. Check-site alias resolution ticks every wrapper hop and
+charges each alias path before inserting all of them; a non-path Ref arm
+resolves through a one-time inverse binding-target map (smallest name)
+instead of scanning bindings per arm. Check-site owner paths and contract
+key sets are shared per contract via `Arc`, with path/key bytes charged
+once and total retained bytes capped. The contract-owner walk charges
+path-copy bytes before every clone; the demand-cone caller skips owner
+collection when there are no check rules and otherwise routes through the
+finite-capped budgeted walk with deadline sampling, passing the
+precomputed value-path map into contract predicate path resolution.
+The plan-less secret identity scan follows nested `OneOf` branches
+recursively. `path_is_secret` has an allocation-free fast path for dotted
+paths without indices and a segment-boundary prefix-set lookup for Match
+result paths. A double-quoted Match arm pattern containing unescaped
+`${` is refused as E002 rather than accepted as literal text.
+The demand-cone closure charges cone-path bytes and segments, arena-scale
+allocations, every profile/patch/merge/secret/annotation/binding loop,
+path-index builds and sorts, and contract fixpoint rule/owner/candidate
+comparisons; its schema-input, `requires`-chain, and all-path walks are
+iterative with cycle/depth/entry/byte caps failing closed, and all
+retained alias paths are kept per node so a shared alias produces a
+complete cone. `Module::value_paths` expands each node once with depth
+256, a 32 MB byte cap, and deterministic smallest binding names; static
+Match paths add a 16 MB byte cap. The validator shares the value-path
+map, inverse binding targets, material profile/redactor, and per-schema
+contract rules, declared keys, identity, table, and list caches;
+contract read-path walks poll the deadline with a byte cap, and the
+contract identity pre-pass fails closed on schema cycles, depth, entries,
+or bytes. A cone cost-model budget failure is reported explicitly
+(`fallback_reason`) instead of silently widening to the whole document.
+Host-built Match paths cap each segment at 1 MB and the whole path at
+2 MB, and segment bytes are charged before the authored join, redaction,
+or lookup. The runtime Match scrutinee guard treats only a top-level
+`Value::Secret` or tainted blob as a runtime secret (a composite
+scrutinee is already a message-12 non-string refusal), and the
+structural secret containment scan is iterative with an allocation-free
+scalar path. The runtime secret-text collector is iterative with in-place
+scalar inspection. Validation's inverse binding targets are a cloned-name-
+free id set built under deadline/accountant charges; Ref-arm resolution
+returns borrowed paths and charges chain hops and path bytes against a
+1 MB per-arm cap and the accountant before lookups. Contract read-path
+derivation shares one cumulative 32 MB node/byte budget across the whole
+validation pass, and check/annotation Match adapters charge the authored
+join before constructing it. Static Match reverse/direct/closure index
+builds charge every cloned path and cap each retained bucket at 16 MB.
+Schema-form v4 Match encode and decode enforce the shared 1 MB segment and
+2 MB total path caps. Schema-input and contract-owner pending stacks cap
+pushes at 65,536 entries before allocating child paths.
+
+**Schema forms.** A Match actually encoded in the schema closure raises
+the form feature floor to 4 (contracts/per-table checks raise it to 3,
+Clock/Instant to 5). A Match inside a check predicate is source-only and
+never encoded; a Match redacted to the structural marker or outside the
+schema closure does not raise the floor. A form-4 contract-free table
+still carries a zero contract count.

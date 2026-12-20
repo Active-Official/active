@@ -84,6 +84,115 @@ Design rules:
   report, not a reason to raise the rate: the clock is the guard, and
   `--parse-wall-ms` (or `ParseOptions::max_wall_ms`) is the escape hatch for
   a machine measured slower than the reference.
+- **Match secret-guard ordering.** A document containing a Match uses a
+  deterministic topological order that retains every dependency and pulls
+  only the ancestor closure of `Secret` nodes ahead of the Match. This
+  makes structural/kind secret values (including `Value::Secret`
+  descendants) available before the member comparison without adding
+  graph edges or reordering unrelated nodes. The guard never compares a
+  plaintext string against the secret text set, so a guess cannot probe
+  a secret through a diagnostic. The ordinary topological order remains
+  the tie-breaker, so traces and costs stay deterministic.
+- **Static Match work.** The whole-arena match check runs under the same
+  evaluation deadline as the walk. Static index construction, check-site
+  reachability, write-path collection, and both transform-footprint walks
+  sample that deadline and a bounded work counter, so a pathological
+  host-built shape fails closed instead of running past the ceiling.
+  Check sites are ordered deterministically and reachability is
+  propagated in 64-site bitset blocks over one shared child adjacency.
+  The work ceiling scales with arena size, site blocks, and rule count,
+  so a large shared check DAG is charged for its actual traversals
+  rather than rejected by a fixed synthetic X001. Transform stability
+  collects the write set once, sorts the footprint once, and performs a
+  segment-aware metered join, so write×footprint comparisons cannot run
+  outside the work bound. The check-predicate visit budget applies per
+  rule, including contract projections, so independently re-walking one
+  shared expression DAG in twelve checks does not consume a
+  document-global allowance. Static Match indexes are built lazily only
+  when a profile or patch makes transform stability relevant. Direct
+  path membership is indexed once, closure reads are memoized per node
+  with an iterative DAG-safe walk (a cycle falls back to the
+  seen-guarded full walk for that root), and a wrapper/table that adds
+  no direct path and reaches one child reuses the child's Arc pointer,
+  so many inline wrapper tables around one shared closure add O(1) work
+  per Match. Identical closure components are deduplicated by Arc
+  pointer identity (no per-Match content re-hashing), and overlap ticks
+  per component comparison with allocation-free descendant checks.
+  Duplicate and shared child edges are ticked before any seen set,
+  cache, or pointer dedup can skip them in the closure, read, and
+  check-site reachability walks; host-built Match paths are shape-checked
+  (at most 256 segments) and ticked per segment. Write-path and
+  value-path maps bound cycles, depth (256), and path entries (65,536)
+  before allocating child paths, skipping the write walk when there is
+  no profile or patch; root-registered footprint canonicalization and
+  closure merges tick per arm edge, wrapper hop, and sort/merge input;
+  contract ownership is skipped without check rules and otherwise
+  metered once with a bounded distinct-path count and O(1) owner dedup;
+  static wrapper dereferences are ticked per hop and memoized per node;
+  the cached MatchPlan terminal/secret verdict makes the runtime secret
+  guard O(1) per Match with no OneOf rescan; profile/check footprint
+  `seen` keys avoid copying long owner/path strings and path/join bytes
+  are charged before allocation; and overlap checks charge path bytes,
+  common-prefix comparison bytes, and each prefix search (with path
+  byte/segment caps). Check-site alias resolution ticks wrapper hops and
+  charges per alias path; non-path Ref arms use a one-time inverse
+  binding map; check-site owner/key sets are shared per contract via Arc
+  with byte charges and a retained-byte cap; owner-walk path copies are
+  byte-charged; and the demand-cone caller skips owner collection without
+  check rules and otherwise uses the finite-capped budgeted walk with
+  deadline sampling and the precomputed value-path map. Schema-default
+  path collection memoizes default-free subtrees and bounds cycles/depth.
+  The static work ceiling is linear in arena size, rule count, and
+  contract owner projections (never a match-count * arena product), so
+  clock-less targets fail closed with X001 instead of permitting
+  quadratic work. Footprint path selection uses real document paths
+  only; duplicate binding labels resolve deterministically to the
+  smallest name. Enum member classification and deduplication tick per
+  member before cloning; the parser caps one `Enum(...)` at 4096 members
+  (E020). Arm validation and missing-member collection tick per arm or
+  missing member, and only the first eight redacted missing names are
+  collected. Post-walk Match selection finalization charges each
+  classified node/leaf to the accountant, byte-charges each deduplicated
+  text clone with a constant printed report, samples the shared wall
+  deadline every 256 steps, and classifies each distinct selected body
+  once, sharing body-local relative material paths and locally-material
+  texts through `Arc` when no path-specific text is added. Predicate
+  Match adapters borrow their scrutinee; annotation Ref/Ident arm clones
+  charge actual-minus-DP-bound before cloning, and every eager
+  predicate-scope arm materialization is byte-charged (constant printed
+  report) before retention. Nested `Value::Secret` texts in host-built
+  literal containers seed recursively in cold and memo-hit paths; short
+  profile-fallback and structural values stay exact-only in substring
+  seeding. The demand-cone closure meters cone-path resolution, allocations,
+  profile/patch/merge/secret/annotation/binding loops, path-index builds and
+  sorts, schema-input and `requires` walks (iterative, with cycle, depth
+  256, 65,536-entry, and 16 MB caps that fail closed), all-path alias maps
+  (same caps), and contract fixpoint rule/owner/candidate/scope
+  comparisons; a cone cost-model budget failure surfaces as an explicit
+  failure model with `fallback_reason` rather than an all-document model.
+  `Module::value_paths` expands each table node once with depth 256 and a
+  32 MB byte cap; static Match value paths add a 16 MB byte cap and a
+  metered one-pass inverse binding map; budgeted static walks charge path
+  bytes against a 32 MB cap. Host-built Match paths cap segments at 1 MB
+  and the whole path at 2 MB, charging segment bytes before authored text
+  construction. The validator caches shared contract rules, declared keys,
+  identities, tables, and lists per schema plus the material
+  profile/redactor per validation pass, and its contract identity
+  pre-pass bounds cycles, depth 256, 65,536 entries, and 16 MB and samples
+  the deadline every node. The runtime secret-text collector is iterative
+  (in-place scalar inspection); validation inverse binding targets are a
+  cloned-name-free id set built under deadline/accountant charges; Ref-arm
+  resolution borrows paths and charges hops and path bytes against a 1 MB
+  per-arm cap and the accountant before lookups; contract read-path
+  derivation uses one cumulative 32 MB node/byte budget across the pass;
+  check/annotation Match joins charge their bytes before construction;
+  static reverse/direct/closure index builds charge every cloned path and
+  cap each retained bucket at 16 MB; schema-form v4 encode/decode enforce
+  the 1 MB segment and 2 MB total Match path caps; and schema-input and
+  contract-owner pending stacks cap pushes at 65,536 entries before
+  allocating child paths. Clock-less
+  targets rely on the work counter and the ordinary node, depth, and
+  size budgets.
 - **Clock-less targets have no parse clock.** `wasm32-unknown-unknown`
   and miri return no deadline (`Budget::wall_supported()` is false), and
   the size and node caps still bound the parse there. Termination never
@@ -216,6 +325,18 @@ when read:
   over the values it renders (references followed), everything else
   contributes nothing. A long `${…}` chain therefore trips X003
   instead of exhausting the process stack.
+- A `match` adds no wrapper depth or size: its bound is the maximum
+  over its arm bodies (the selected arm is one of them), never the sum of
+  all arms. The scrutinee is bounded at its own node and is never added
+  into the match. The cumulative total still sums the match bound in
+  addition to every arm body, which is the conservative over-count the
+  reference model already uses for reference-shaped containers.
+  Every arm body is evaluated and charges its own work. Selecting an arm
+  clones that arm's evaluated value through the same measured-clone rule
+  as a `Ref`: the charge is the actual size above the arm's DP bound, and
+  a top-level blob payload is charged while nested blob payloads are not.
+  This clone charge applies in the main evaluator and in predicate scope;
+  non-selected arms charge evaluation only, never a clone.
 - Both saturate at `limit + 1`, so the numbers stay tiny and the
   pass stays linear even for exponential shapes; memoization makes
   shared subtrees O(1).

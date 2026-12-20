@@ -8,7 +8,10 @@
 //! default fills (W005), key renames (H005), string coercions (H007) —
 //! and revalidates each repaired subtree like a written one.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::diag::{thresholds, Diagnostic, Repair, RepairKind, Severity, Span};
 use crate::eval::{
@@ -30,12 +33,16 @@ pub(crate) struct AnnotationRuntime<'a> {
     pub max_value_size: u64,
     /// Per-node static DP bounds (the seed already counted them).
     pub dp_bounds: &'a [u64],
+    /// The one static Match plan set, shared by annotation predicates.
+    pub match_plans: &'a crate::match_check::MatchPlans,
     /// The walk's combined env view: the engine snapshot plus any value it
     /// pinned from a lazy fallback for a material name.
     pub env: &'a HashMap<String, String>,
     /// Whether the engine has a lazy host fallback. When it does not, an
     /// absent read is genuinely its authored default or null.
     pub fallback_present: bool,
+    /// Runtime seeds (including selected Match arms) from the walk.
+    pub seeds: Option<&'a crate::secret::SecretRedactor>,
 }
 
 impl Engine {
@@ -43,6 +50,7 @@ impl Engine {
     /// Runs only when the document declares one; otherwise a no-op.
     /// Strict mode collects every violation and fails; resilient mode
     /// appends them to `diagnostics` and succeeds with the tree as-is.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_schema(
         &self,
         module: &Module,
@@ -51,6 +59,7 @@ impl Engine {
         diagnostics: &mut Vec<Diagnostic>,
         cx: BudgetCx<'_>,
         demand: &Closure,
+        value_paths: Option<&Arc<HashMap<NodeId, String>>>,
     ) -> Result<(), EvalError> {
         let Some(schema_id) = module.schema else {
             return Ok(());
@@ -65,8 +74,38 @@ impl Engine {
         } else {
             std::borrow::Cow::Owned(result.clone())
         };
+        // Contract checks compare material through this profile, so it
+        // must carry the walk's selected Match arms. Other validator
+        // paths already use the structural profile they were given.
+        let selected_material = cx.seeds.map(|_| {
+            post_transform_profile_with_seeds(
+                module,
+                self.profile_override.as_deref(),
+                cx.env,
+                values,
+                self.env_fallback.is_some(),
+                cx.seeds,
+            )
+        });
+        let shared_paths = value_paths
+            .cloned()
+            .unwrap_or_else(|| Arc::new(module.value_paths()));
+        let binding_targets =
+            binding_target_set(module, cx.deadline, cx.wall_limit, &mut *cx.account)?;
         let mut validator = Validator {
             module,
+            value_paths: shared_paths,
+            binding_targets,
+            material_state_cache: RefCell::new(None),
+            contract_context_cache: RefCell::new(HashMap::new()),
+            contract_identity_cache: RefCell::new(HashMap::new()),
+            contract_table_cache: RefCell::new(HashMap::new()),
+            contract_list_cache: RefCell::new(HashMap::new()),
+            contract_path_budget: RefCell::new(crate::eval::demand::ContractPathBudget::new(
+                cx.deadline,
+                cx.wall_limit,
+                32_000_000,
+            )),
             values,
             root,
             demand,
@@ -79,12 +118,14 @@ impl Engine {
             coercions: Vec::new(),
             contract_active: false,
             contract_failed: false,
+            match_plans: cx.match_plans,
+            dp_bounds: cx.dp_bounds,
             deadline: cx.deadline,
             wall_limit: cx.wall_limit,
             ticks: 0,
             account: cx.account,
             material_guard: None,
-            material: cx.material,
+            material: selected_material.as_ref().or(cx.material),
             env: cx.env,
         };
         validator.contract_identity_pre_pass(schema_id)?;
@@ -192,8 +233,10 @@ impl Engine {
             account,
             max_value_size,
             dp_bounds,
+            match_plans,
             env,
             fallback_present,
+            seeds,
         } = runtime;
         let mut items: Vec<(NodeId, &crate::ir::Annotation)> = module
             .annotations
@@ -226,17 +269,18 @@ impl Engine {
         // does.
         let needs_merge = items.iter().any(|(_, ann)| match &ann.kind {
             AnnotationKind::Constraint { expr, .. } => {
-                subtree_needs_material_profile(module, *expr)
+                subtree_needs_material_profile(module, *expr) || subtree_has_match(module, *expr)
             }
             _ => false,
         });
         let merge_profile: Option<crate::secret::SecretProfile> = needs_merge.then(|| {
-            post_transform_profile(
+            post_transform_profile_with_seeds(
                 module,
                 self.profile_override.as_deref(),
                 env,
                 values,
                 fallback_present,
+                seeds,
             )
         });
         let merge_paths: Option<HashMap<NodeId, String>> =
@@ -252,6 +296,9 @@ impl Engine {
             limits: &merge_limits,
             max_value_size,
             dp_bounds,
+            match_plans,
+            deadline,
+            wall_limit,
         };
         for (node_id, ann) in items {
             // Wall-clock sampling for long annotation lists.
@@ -286,21 +333,21 @@ impl Engine {
             let shown_source = render_source(module, source, *expr);
             let mut conflicts: Vec<Diagnostic> = Vec::new();
             let outcome = predicate_value(&predicate_ctx, *expr, account, &mut conflicts)?;
-            // A conflict created by a patch exists only in the predicate
-            // re-evaluation; report E046 for it (strict then fails), skipping
-            // one the walk already reported for the same path and span.
-            for conflict in conflicts {
+            // Predicate-scope diagnostics are appended to the same set as the
+            // walk's, skipping one the walk already reported for the same
+            // code/path/span (E046 conflicts and arm-local W001 warnings).
+            for diagnostic in conflicts {
                 let already = diagnostics.iter().chain(local.iter()).any(|d| {
-                    d.code == "E046"
-                        && d.path == conflict.path
-                        && match (&d.span, &conflict.span) {
+                    d.code == diagnostic.code
+                        && d.path == diagnostic.path
+                        && match (&d.span, &diagnostic.span) {
                             (Some(a), Some(b)) => a.line == b.line && a.column == b.column,
                             (None, None) => true,
                             _ => false,
                         }
                 });
                 if !already {
-                    local.push(conflict);
+                    local.push(diagnostic);
                 }
             }
             // A passing predicate needs no material analysis; every
@@ -410,6 +457,10 @@ impl Engine {
         demand: &Closure,
         account: &mut Accountant,
         env: &HashMap<String, String>,
+        match_plans: &crate::match_check::MatchPlans,
+        dp_bounds: &[u64],
+        seeds: Option<&crate::secret::SecretRedactor>,
+        value_paths: Option<&Arc<HashMap<NodeId, String>>>,
     ) -> Result<(), EvalError> {
         const MAX_CHECK_DIAGNOSTICS: usize = 1024;
         let Some(schema_id) = module.schema else {
@@ -421,18 +472,26 @@ impl Engine {
         if rules.is_empty() {
             return Ok(());
         }
-        let paths = module.value_paths();
-        let profile = post_transform_profile(
+        let shared_paths = value_paths
+            .cloned()
+            .unwrap_or_else(|| Arc::new(module.value_paths()));
+        let binding_targets = binding_target_set(module, deadline, wall_limit, account)?;
+        let paths = shared_paths.as_ref();
+        let profile = post_transform_profile_with_seeds(
             module,
             self.profile_override.as_deref(),
             env,
             values,
             self.env_fallback.is_some(),
+            seeds,
         );
         let redactor = runtime_secret_redactor(values, &profile);
         let mut local: Vec<Diagnostic> = Vec::new();
-        let mut visited = 0u64;
         for rule in rules {
+            // Each rule is an independent predicate. A shared DAG is
+            // intentionally re-walked per rule; the visit cap bounds one
+            // rule, not the document's rule count.
+            let mut visited = 0u64;
             // A decoded check entry is a structural placeholder (zero
             // expression, zero span): it carries identity and description
             // only, never a predicate. Evaluating node 0 as a rule would
@@ -462,7 +521,11 @@ impl Engine {
             account.charge(module, Some(rule.expr), rule.source.len() as u64)?;
             let cx = CheckEval {
                 module,
-                paths: &paths,
+                paths,
+                binding_targets: &binding_targets,
+                dp_bounds,
+                match_plans,
+                match_arm_depth: 0,
                 result,
                 scope: None,
                 env,
@@ -472,7 +535,10 @@ impl Engine {
                 deadline,
                 wall_limit,
             };
-            let outcome = check_value(&cx, &mut visited, account, rule.expr, 0)?;
+            let mut warnings = Vec::new();
+            let outcome =
+                check_value_inner(&cx, &mut visited, account, rule.expr, 0, &mut warnings)?;
+            append_predicate_warnings(&mut local, warnings);
             if matches!(outcome, Some(Value::Bool(true))) {
                 continue;
             }
@@ -580,6 +646,19 @@ struct CheckScope<'a> {
 struct CheckEval<'a> {
     module: &'a Module,
     paths: &'a HashMap<NodeId, String>,
+    /// Inverse binding target -> smallest binding name, built once per
+    /// validation pass so Ref resolution never scans `module.bindings`.
+    binding_targets: &'a HashSet<NodeId>,
+    /// Per-node DP bounds for the invocation's clone charge. The selected
+    /// arm body reads its own bound; an absent slot falls back to 1, the
+    /// same live-predicate parity the empty table had.
+    dp_bounds: &'a [u64],
+    /// The one static Match plan set.
+    match_plans: &'a crate::match_check::MatchPlans,
+    /// Nonzero while evaluating a Match arm in predicate scope. Arm-local
+    /// unresolved-name warnings are attached only here, never at the top
+    /// level of a check.
+    match_arm_depth: usize,
     result: &'a Value,
     scope: Option<&'a CheckScope<'a>>,
     env: &'a HashMap<String, String>,
@@ -590,16 +669,327 @@ struct CheckEval<'a> {
     wall_limit: u64,
 }
 
-fn check_value(
+/// Append predicate-scope warning diagnostics, deduped exactly like the
+/// walker's own warnings (same code/path/span tuple).
+fn append_predicate_warnings(into: &mut Vec<Diagnostic>, warnings: Vec<Diagnostic>) {
+    for warning in warnings {
+        append_predicate_warning(into, warning);
+    }
+}
+
+/// One warning, deduped by the same code/path/span tuple.
+fn append_predicate_warning(into: &mut Vec<Diagnostic>, warning: Diagnostic) {
+    let duplicate = into.iter().any(|existing| {
+        existing.code == warning.code
+            && existing.path == warning.path
+            && match (&existing.span, &warning.span) {
+                (Some(a), Some(b)) => a.line == b.line && a.column == b.column,
+                (None, None) => true,
+                _ => false,
+            }
+    });
+    if !duplicate {
+        into.push(warning);
+    }
+}
+
+/// Resolve a Ref target to the authored document path. A let-binding
+/// target node is mapped to its binding label by `value_paths()`, so
+/// unwrap the binding first: prefer the binding node's `resolved_spellings`
+/// (its authored RHS spelling), then the inner Ref target's root path.
+/// Non-binding targets use their ordinary value path.
+fn binding_target_set(
+    module: &Module,
+    deadline: Option<std::time::Instant>,
+    wall_limit: u64,
+    account: &mut Accountant,
+) -> Result<HashSet<NodeId>, EvalError> {
+    let mut targets: HashSet<NodeId> = HashSet::new();
+    let mut sampled = 0u64;
+    for (name, id) in &module.bindings {
+        sampled = sampled.saturating_add(1);
+        // The map holds ids only (no name clones); the charge covers the
+        // hash/insert work and the deadline is sampled independently of
+        // the accountant's byte-driven clock.
+        let name_charge = name.len() as u64 / 64;
+        if name_charge > 0 {
+            account.charge(module, Some(*id), name_charge)?;
+        }
+        if sampled == 1 || sampled.is_multiple_of(256) || name.len() > 1024 {
+            if let Some(end) = deadline {
+                if std::time::Instant::now() >= end {
+                    return Err(EvalError::budget_exceeded(
+                        BudgetKind::WallClock,
+                        wall_limit,
+                        module,
+                        Some(*id),
+                    ));
+                }
+            }
+        }
+        targets.insert(*id);
+    }
+    Ok(targets)
+}
+
+fn resolve_ref_target_paths<'a>(
+    module: &'a Module,
+    paths: &'a HashMap<NodeId, String>,
+    binding_targets: &HashSet<NodeId>,
+    target: NodeId,
+) -> (Vec<&'a str>, u64) {
+    fn push_unique<'a>(
+        candidates: &mut Vec<&'a str>,
+        seen: &mut HashSet<&'a str>,
+        path: Option<&'a str>,
+    ) {
+        if let Some(path) = path {
+            if !path.is_empty() && seen.insert(path) {
+                candidates.push(path);
+            }
+        }
+    }
+    let mut candidates: Vec<&'a str> = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    if !binding_targets.contains(&target) {
+        push_unique(
+            &mut candidates,
+            &mut seen,
+            paths.get(&target).map(String::as_str),
+        );
+        return (candidates, 1);
+    }
+    // A let chain's unwrapped inner document path is the authoritative
+    // path (a nested let inside `server` resolves `chosen = tls` to
+    // `server.tls`, never to an unrelated same-named root `tls`). Keep
+    // authored relative spellings only as a fallback when no document
+    // path exists.
+    let mut qualified: Vec<&'a str> = Vec::new();
+    let mut fallback: Vec<&'a str> = Vec::new();
+    let mut current = target;
+    let mut visited = std::collections::HashSet::new();
+    let mut hops = 0u64;
+    for _ in 0..=256 {
+        hops = hops.saturating_add(1);
+        if !visited.insert(current) {
+            break;
+        }
+        push_unique(
+            &mut fallback,
+            &mut seen,
+            module.resolved_spellings.get(&current).map(String::as_str),
+        );
+        match module.get(current) {
+            Some(Node::Ref(inner)) => {
+                let inner_is_binding = binding_targets.contains(inner);
+                if !inner_is_binding {
+                    push_unique(
+                        &mut qualified,
+                        &mut seen,
+                        paths.get(inner).map(String::as_str),
+                    );
+                    push_unique(
+                        &mut fallback,
+                        &mut seen,
+                        module.resolved_spellings.get(inner).map(String::as_str),
+                    );
+                    break;
+                }
+                current = *inner;
+            }
+            // A non-Ref binding (a let literal/expression) keeps the old
+            // binding-label path: a root check still reads the final root
+            // key of that name (which a profile may supply), and a check
+            // with no such key remains T009.
+            _ => break,
+        }
+    }
+    if !qualified.is_empty() {
+        return (qualified, hops);
+    }
+    if !fallback.is_empty() {
+        return (fallback, hops);
+    }
+    push_unique(
+        &mut candidates,
+        &mut seen,
+        paths.get(&target).map(String::as_str),
+    );
+    (candidates, hops)
+}
+
+/// Record an unresolved name used by a Match arm. The arm's scope decides
+/// resolution exactly as it does for an ordinary check value: a contract
+/// arm reads its projected table; any other arm reads the final root tree
+/// through the same path lookup as a `Ref`. A selected arm that resolves
+/// therefore never warns. The warning is emitted once per arm node and
+/// deduped across arms by the same code/path/span tuple as the evaluator.
+fn arm_unresolved_warning(
+    cx: &CheckEval<'_>,
+    expr: NodeId,
+    name: &str,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    let shown = cx
+        .profile
+        .redact_authored_text(name)
+        .unwrap_or_else(|| name.to_string());
+    append_predicate_warning(
+        warnings,
+        Diagnostic {
+            severity: Severity::Warning,
+            code: "W001".into(),
+            message: format!("unresolved identifier '{shown}'"),
+            path: Some(name.to_string()),
+            span: cx.module.node_spans.get(&expr).cloned(),
+            repair: None,
+            confidence: 1.0,
+            file: cx.module.node_files.get(&expr).cloned(),
+        },
+    );
+}
+
+/// The mutable per-walk state a predicate Match adapter needs. Grouping
+/// it keeps the recursive adapter below clippy's argument ceiling
+/// without a suppression.
+struct PredicateMatchState<'a> {
+    visited: &'a mut u64,
+    warnings: &'a mut Vec<Diagnostic>,
+    account: &'a mut Accountant,
+    depth: usize,
+}
+
+/// Evaluate a Match inside a check/annotation predicate. The helper is
+/// the one selection implementation; this adapter supplies the predicate
+/// evaluation/charging semantics.
+fn check_match_value(
+    cx: &CheckEval<'_>,
+    state: PredicateMatchState<'_>,
+    expr: NodeId,
+    path: &[String],
+    arms: &[crate::ir::MatchArm],
+) -> Result<Option<Value>, EvalError> {
+    let PredicateMatchState {
+        visited,
+        warnings,
+        account,
+        depth,
+    } = state;
+    let (span, file) = (
+        cx.module.node_spans.get(&expr).cloned(),
+        cx.module.node_files.get(&expr).cloned(),
+    );
+    // The authored join is charged before it is built: a host-built long
+    // Match path repeated through a shared check DAG pays for its bytes
+    // every visit instead of allocating them outside the accountant.
+    let path_bytes = path
+        .iter()
+        .map(String::len)
+        .fold(0usize, |acc, len| acc.saturating_add(len))
+        .saturating_add(path.len().saturating_sub(1));
+    account.charge(cx.module, Some(expr), path_bytes as u64)?;
+    let authored = path.join(".");
+    let scrutinee = lookup_result_path(cx.result, &authored);
+    let plan = crate::match_check::plan_for(cx.match_plans, expr);
+    let scrutinee_secret = crate::match_check::scrutinee_is_secret(
+        cx.profile,
+        cx.module,
+        plan,
+        cx.module.root,
+        cx.module.schema,
+        path,
+        &authored,
+        scrutinee,
+    );
+    let context = crate::match_check::MatchEvalContext {
+        match_id: expr,
+        authored_path: &authored,
+        span,
+        file,
+        scrutinee_secret,
+        predicate_scope: true,
+    };
+    let evaluation = crate::match_check::evaluate_match_selection(
+        &context,
+        scrutinee,
+        arms,
+        cx.profile,
+        account,
+        |body, account| {
+            let mut arm_cx = *cx;
+            arm_cx.match_arm_depth = arm_cx.match_arm_depth.saturating_add(1);
+            let value = check_value_inner(&arm_cx, visited, account, body, depth + 1, warnings)?;
+            if let Some(value) = value.as_ref() {
+                let bytes = crate::eval::measure_value(value);
+                // Eager predicate arms are retained together; charge each
+                // materialisation before it enters the arm list (report 1,
+                // so a material arm never leaks its length).
+                account.charge_scoped(cx.module, Some(body), bytes, 1)?;
+            }
+            Ok(value.map(std::borrow::Cow::Owned))
+        },
+    )?;
+    let Some(selected_value) = evaluation else {
+        return Ok(None);
+    };
+    let selected_body = match scrutinee {
+        Some(Value::String(text)) => {
+            crate::match_check::selected_arm_index(cx.match_plans.get(&expr), arms, text)
+                .and_then(|index| arms.get(index))
+                .map(|arm| arm.body)
+                .unwrap_or(expr)
+        }
+        _ => expr,
+    };
+    let actual = crate::eval::measure_value(selected_value.as_ref());
+    let bound = cx
+        .dp_bounds
+        .get(selected_body.0 as usize)
+        .copied()
+        .unwrap_or(1);
+    let mut charge = crate::match_check::CloneCharge {
+        module: cx.module,
+        account,
+        actual,
+        dp_bound: bound,
+        report: actual.saturating_sub(bound),
+        taint_probe: false,
+        clone_node: expr,
+    };
+    let charged = match selected_value {
+        std::borrow::Cow::Borrowed(value) => {
+            crate::match_check::clone_ref_with_charge(&mut charge, value)?
+        }
+        std::borrow::Cow::Owned(value) => {
+            crate::match_check::clone_value_with_charge(charge, value)?
+        }
+    };
+    // The outer predicate must see material from the SELECTED arm, not
+    // the Match wrapper. Redact with the selected body's own node/path
+    // identity; an unselected arm contributes nothing here.
+    let redacted = crate::eval::redact_operand(
+        cx.module,
+        &charged,
+        selected_body,
+        cx.profile,
+        Some(cx.paths),
+    )
+    .value;
+    Ok(Some(redacted))
+}
+
+fn check_value_inner(
     cx: &CheckEval<'_>,
     visited: &mut u64,
     account: &mut Accountant,
     expr: NodeId,
     depth: usize,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<Option<Value>, EvalError> {
     let CheckEval {
         module,
         paths,
+        binding_targets,
         result,
         scope,
         env,
@@ -608,12 +998,17 @@ fn check_value(
         redactor,
         deadline,
         wall_limit,
+        match_arm_depth,
+        ..
     } = *cx;
     const MAX_DEPTH: usize = 256;
     if depth > MAX_DEPTH {
         return Ok(None);
     }
     *visited = visited.saturating_add(1);
+    if *visited > 1_000_000 {
+        return Ok(None);
+    }
     if visited.is_multiple_of(256) {
         if let Some(end) = deadline {
             if std::time::Instant::now() >= end {
@@ -630,6 +1025,20 @@ fn check_value(
         Some(node) => node,
         None => return Ok(None),
     };
+    if let Node::Match { path, arms, .. } = node {
+        return check_match_value(
+            cx,
+            PredicateMatchState {
+                visited,
+                warnings,
+                account,
+                depth,
+            },
+            expr,
+            path,
+            arms,
+        );
+    }
     match node {
         Node::Literal(value) => Ok(Some(value.clone())),
         Node::Ident(name) => {
@@ -638,6 +1047,43 @@ fn check_value(
             // contract check is scoped: a bare identifier resolves in the
             // projected table and never falls back to the root.
             if profile.path_is_secret(name) {
+                return Ok(None);
+            }
+            // L-P23: a Match arm can carry an unresolved name. The
+            // arm's own scope decides whether it resolves, exactly as
+            // it does for an ordinary check value: a contract arm reads
+            // its projected table, every other arm reads the final root
+            // tree through the ordinary dotted-path lookup (a bare root
+            // key and a `server.tls` path both count). A selected arm
+            // that resolves never warns.
+            if match_arm_depth > 0 {
+                if let Some(scope) = scope {
+                    if !scope.declared.contains(name.as_str()) {
+                        arm_unresolved_warning(cx, expr, name, warnings);
+                        return Ok(None);
+                    }
+                    return match scope.value {
+                        Value::Table(map) => match map.get(name).cloned() {
+                            Some(value) => {
+                                rate_check_value(module, profile, redactor, account, expr, value)
+                            }
+                            None => {
+                                arm_unresolved_warning(cx, expr, name, warnings);
+                                Ok(None)
+                            }
+                        },
+                        _ => {
+                            arm_unresolved_warning(cx, expr, name, warnings);
+                            Ok(None)
+                        }
+                    };
+                }
+                if let Some(value) = lookup_result_path(result, name).cloned() {
+                    return rate_check_value(module, profile, redactor, account, expr, value);
+                }
+                // Keep the authored spelling in the warning, as the
+                // evaluator's own W001 does.
+                arm_unresolved_warning(cx, expr, name, warnings);
                 return Ok(None);
             }
             if let Some(scope) = scope {
@@ -665,47 +1111,113 @@ fn check_value(
             }
         }
         Node::Ref(target) => {
-            if profile.node_is_secret(*target) {
+            // Ordinary checks suppress material references entirely. A
+            // Match arm instead resolves the final value and redacts it
+            // through the selected body's identity, so a material arm
+            // cannot become an equality oracle and a benign arm stays
+            // usable by the predicate.
+            let in_match_arm = match_arm_depth > 0;
+            if profile.node_is_secret(*target) && !in_match_arm {
                 return Ok(None);
             }
-            // A single-segment authored path is a bare identifier: inside
-            // a contract it reads the projected table. A dotted path is
-            // root-anchored and resolves in the final tree.
-            if let Some(scope) = scope {
-                if let Some(path) = paths.get(target) {
-                    if !path.contains('.') && !path.contains('[') {
-                        if !scope.declared.contains(path.as_str()) {
-                            return Ok(None);
-                        }
-                        return match scope.value {
-                            Value::Table(map) => match map.get(path.as_str()).cloned() {
-                                Some(value) => rate_check_value(
-                                    module, profile, redactor, account, expr, value,
-                                ),
-                                None => Ok(None),
-                            },
-                            _ => Ok(None),
-                        };
+            // L-P23: the parser preserves the authored spelling of a
+            // Ref. A profile/fill can serve that path with a different
+            // node than the static target, so resolve through the final
+            // tree first, exactly as an ordinary Ref does.
+            let (mut arm_paths, ref_hops) =
+                resolve_ref_target_paths(module, paths, binding_targets, *target);
+            *visited = visited.saturating_add(ref_hops);
+            if in_match_arm {
+                // The resolved document path wins; an authored relative
+                // spelling is only a fallback, never ahead of a binding's
+                // qualified path (a nested let must not read a same-named
+                // root key first).
+                if let Some(spelled) = module.resolved_spellings.get(&expr) {
+                    if !spelled.is_empty() && !arm_paths.contains(&spelled.as_str()) {
+                        arm_paths.push(spelled.as_str());
                     }
                 }
             }
-            match paths.get(target) {
-                Some(path) => {
-                    if profile.path_is_secret(path) {
+            // Path text is borrowed, but every later lookup, comparison,
+            // and warning pays for its bytes; one arm cannot carry an
+            // unbounded path and the accountant bounds the cumulative
+            // total across arms.
+            const MAX_REF_ARM_PATH_BYTES: usize = 1_000_000;
+            let arm_bytes: usize = arm_paths.iter().map(|path| path.len()).sum();
+            if arm_bytes > MAX_REF_ARM_PATH_BYTES {
+                return Err(EvalError::budget_exceeded(
+                    BudgetKind::Nodes,
+                    MAX_REF_ARM_PATH_BYTES as u64,
+                    module,
+                    Some(expr),
+                ));
+            }
+            account.charge(module, Some(expr), arm_bytes as u64)?;
+            *visited = visited.saturating_add(arm_paths.len() as u64);
+            if *visited > 1_000_000 {
+                return Ok(None);
+            }
+            if !arm_paths.is_empty() {
+                let mut resolved_value: Option<Value> = None;
+                for path in &arm_paths {
+                    if !in_match_arm && profile.path_is_secret(path) {
                         return Ok(None);
                     }
-                    match lookup_result_path(result, path).cloned() {
-                        Some(value) => {
-                            rate_check_value(module, profile, redactor, account, expr, value)
+                    let scoped_value = if let Some(scope) = scope {
+                        if !path.contains('.') && !path.contains('[') {
+                            if !scope.declared.contains(*path) {
+                                None
+                            } else {
+                                match scope.value {
+                                    Value::Table(map) => map.get(*path).cloned(),
+                                    _ => None,
+                                }
+                            }
+                        } else {
+                            lookup_result_path(result, path).cloned()
                         }
-                        None => Ok(None),
+                    } else {
+                        lookup_result_path(result, path).cloned()
+                    };
+                    if let Some(value) = scoped_value {
+                        resolved_value = Some(value);
+                        break;
                     }
                 }
-                // A reference with no authored value path is a let or an
-                // expression node; checks are document-level, so it is
-                // not resolvable (T009).
-                None => Ok(None),
+                if let Some(value) = resolved_value {
+                    if in_match_arm {
+                        let redacted = crate::eval::redact_operand(
+                            module,
+                            &value,
+                            *target,
+                            profile,
+                            Some(paths),
+                        )
+                        .value;
+                        return rate_check_value(
+                            module, profile, redactor, account, expr, redacted,
+                        );
+                    }
+                    return rate_check_value(module, profile, redactor, account, expr, value);
+                }
+                if in_match_arm {
+                    // A secret arm resolves (it is never an unresolved
+                    // name) but has no ordinary value in the projected
+                    // table; suppress it silently, matching the ordinary
+                    // check path.
+                    if profile.node_is_secret(*target)
+                        || arm_paths.iter().any(|path| profile.path_is_secret(path))
+                    {
+                        return Ok(None);
+                    }
+                    arm_unresolved_warning(cx, expr, arm_paths[0], warnings);
+                    return Ok(None);
+                }
             }
+            // A reference with no authored value path is a let or an
+            // expression node; checks are document-level, so it is
+            // not resolvable (T009).
+            Ok(None)
         }
         Node::Env { name, default } => {
             let key = crate::eval::canonical_env_name(name);
@@ -734,7 +1246,9 @@ fn check_value(
                 );
             }
             match default {
-                Some(default) => check_value(cx, visited, account, *default, depth + 1),
+                Some(default) => {
+                    check_value_inner(cx, visited, account, *default, depth + 1, warnings)
+                }
                 // Evaluation maps a missing env to null; a check sees the
                 // same value.
                 None => Ok(Some(Value::Null)),
@@ -746,7 +1260,8 @@ fn check_value(
                 match part {
                     crate::ir::InterpPart::Literal(text) => out.push_str(text),
                     crate::ir::InterpPart::Expr(id) => {
-                        let value = check_value(cx, visited, account, *id, depth + 1)?;
+                        let value =
+                            check_value_inner(cx, visited, account, *id, depth + 1, warnings)?;
                         match value {
                             Some(Value::String(text)) => {
                                 if check_material_text(profile, redactor, &text) {
@@ -778,8 +1293,8 @@ fn check_value(
             Ok(Some(Value::String(out)))
         }
         Node::Binary { op, lhs, rhs } => {
-            let left = check_value(cx, visited, account, *lhs, depth + 1)?;
-            let right = check_value(cx, visited, account, *rhs, depth + 1)?;
+            let left = check_value_inner(cx, visited, account, *lhs, depth + 1, warnings)?;
+            let right = check_value_inner(cx, visited, account, *rhs, depth + 1, warnings)?;
             let (Some(left), Some(right)) = (left, right) else {
                 return Ok(None);
             };
@@ -794,7 +1309,7 @@ fn check_value(
             Ok(eval_binary(*op, &left, &right).ok())
         }
         Node::Unary { op, expr } => {
-            let value = check_value(cx, visited, account, *expr, depth + 1)?;
+            let value = check_value_inner(cx, visited, account, *expr, depth + 1, warnings)?;
             match value {
                 Some(value) => Ok(eval_unary(*op, &value).ok()),
                 None => Ok(None),
@@ -802,7 +1317,7 @@ fn check_value(
         }
         Node::Secret { .. } => Ok(None),
         Node::Quantity { value, unit } => {
-            let amount = check_value(cx, visited, account, *value, depth + 1)?;
+            let amount = check_value_inner(cx, visited, account, *value, depth + 1, warnings)?;
             match amount {
                 Some(Value::Int(number)) => Ok(Some(Value::Quantity(number as f64, unit.clone()))),
                 Some(Value::Float(number)) => Ok(Some(Value::Quantity(number, unit.clone()))),
@@ -863,8 +1378,41 @@ struct CoerceRequest {
     file: Option<String>,
 }
 
+struct ContractCheckContext {
+    rules: Vec<crate::ir::CheckRule>,
+    declared: Arc<std::collections::HashSet<String>>,
+}
+
+type ContractTableFields = (indexmap::IndexMap<String, NodeId>, bool);
+
 struct Validator<'a> {
     module: &'a Module,
+    /// Shared across the whole validation pass so contract demand checks
+    /// and check evaluation never rebuild `module.value_paths()`.
+    value_paths: Arc<HashMap<NodeId, String>>,
+    /// Inverse binding target -> smallest binding name, built once.
+    binding_targets: HashSet<NodeId>,
+    /// Material profile and runtime redactor shared by every contract
+    /// check invocation (built lazily once).
+    material_state_cache: RefCell<
+        Option<(
+            Rc<crate::secret::SecretProfile>,
+            Rc<crate::secret::SecretRedactor>,
+        )>,
+    >,
+    /// Rules/declared keys shared per contract schema (shared contracts
+    /// over many owner tables clone once).
+    contract_context_cache: RefCell<HashMap<NodeId, Arc<ContractCheckContext>>>,
+    /// Identity key per contract schema node: a shared contract hashed
+    /// once instead of once per owning table.
+    contract_identity_cache: RefCell<HashMap<NodeId, Result<String, &'static str>>>,
+    /// Contract field maps shared per contract schema node.
+    contract_table_cache: RefCell<HashMap<NodeId, Option<Arc<ContractTableFields>>>>,
+    /// Contract lists shared per owner schema node.
+    contract_list_cache: RefCell<HashMap<NodeId, Arc<Vec<crate::ir::Contract>>>>,
+    /// Cumulative contract read-path budget for the whole validation pass;
+    /// per-owner calls share one allowance instead of resetting it.
+    contract_path_budget: RefCell<crate::eval::demand::ContractPathBudget>,
     values: &'a HashMap<NodeId, Value>,
     /// The evaluated root, with any patch edits applied. The per-node
     /// `values` map is pre-patch (patches rewrite the result tree, not
@@ -914,6 +1462,13 @@ struct Validator<'a> {
     /// pending: a rename may not move a material value to a target
     /// path the taint walk cannot follow.
     material_guard: Option<crate::secret::SecretProfile>,
+    /// L-P23: the per-arena-index plans produced by the one static
+    /// `check_matches` pass. The runtime uses them; it never re-derives
+    /// the enum from the arm list.
+    match_plans: &'a crate::match_check::MatchPlans,
+    /// Per-node static DP bounds for this invocation. Predicate clone
+    /// charges read the selected arm body's bound from here.
+    dp_bounds: &'a [u64],
     /// Runtime-aware secret analysis and the engine's environment
     /// snapshot. A filled schema default is charged for enforcement at
     /// its real size and for the report at its redaction-safe size, so
@@ -2915,9 +3470,34 @@ impl<'a> Validator<'a> {
     /// every demanded contract's identity is computed once, charged by its
     /// binary byte length, and a refusal is the whole validation verdict.
     fn contract_identity_pre_pass(&mut self, schema_id: NodeId) -> Result<(), EvalError> {
+        // Host-built schema graphs can contain cycles or shared DAGs with
+        // exponentially many paths; the pre-pass is depth/entry/byte
+        // bounded and observes the deadline at every node.
+        const MAX_PREPASS_DEPTH: usize = 256;
+        const MAX_PREPASS_ENTRIES: usize = 1_000_000;
+        const MAX_PREPASS_BYTES: usize = 16_000_000;
         let mut computed = std::collections::HashSet::new();
-        let mut stack: Vec<(NodeId, String)> = vec![(schema_id, String::new())];
-        while let Some((id, path)) = stack.pop() {
+        let mut visited: std::collections::HashSet<(NodeId, String)> =
+            std::collections::HashSet::new();
+        let mut stack: Vec<(NodeId, String, usize)> = vec![(schema_id, String::new(), 0)];
+        let mut entries = 0usize;
+        let mut total_bytes = 0usize;
+        let mut pending = 1usize;
+        while let Some((id, path, depth)) = stack.pop() {
+            pending = pending.saturating_sub(1);
+            self.tick(id)?;
+            if depth > MAX_PREPASS_DEPTH || entries >= MAX_PREPASS_ENTRIES {
+                return Err(EvalError::budget_exceeded(
+                    BudgetKind::Nodes,
+                    MAX_PREPASS_ENTRIES as u64,
+                    self.module,
+                    Some(id),
+                ));
+            }
+            entries += 1;
+            if !visited.insert((id, path.clone())) {
+                continue;
+            }
             let Some(node) = self.module.get(id) else {
                 continue;
             };
@@ -2931,13 +3511,13 @@ impl<'a> Validator<'a> {
                     // does not inherit its parent's demand.
                     let table_demanded = self.contract_path_demanded(&path);
                     for contract in contracts {
-                        if !table_demanded && !self.contract_checks_demand(contract, &path) {
+                        if !table_demanded && !self.contract_checks_demand(contract, &path)? {
                             continue;
                         }
                         if !computed.insert(contract.schema) {
                             continue;
                         }
-                        let key = match crate::ir::contract_identity_key(self.module, contract) {
+                        let key = match self.contract_identity(contract.schema) {
                             Ok(key) => key,
                             Err(message) => {
                                 return Err(self.contract_identity_refusal(message, contract));
@@ -2949,28 +3529,185 @@ impl<'a> Validator<'a> {
                             (key.len() / 2) as u64,
                         )?;
                     }
+                    if children.len().saturating_add(fields.len()) > MAX_PREPASS_ENTRIES
+                        || depth >= MAX_PREPASS_DEPTH
+                    {
+                        return Err(EvalError::budget_exceeded(
+                            BudgetKind::Nodes,
+                            MAX_PREPASS_ENTRIES as u64,
+                            self.module,
+                            Some(id),
+                        ));
+                    }
                     for (name, child) in fields {
+                        let bytes = path.len().saturating_add(name.len()).saturating_add(1);
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        if total_bytes > MAX_PREPASS_BYTES {
+                            return Err(EvalError::budget_exceeded(
+                                BudgetKind::Nodes,
+                                MAX_PREPASS_BYTES as u64,
+                                self.module,
+                                Some(*child),
+                            ));
+                        }
                         children.push((*child, join_schema_path(&path, name)));
                     }
                     for contract in contracts {
+                        total_bytes = total_bytes.saturating_add(path.len());
+                        if total_bytes > MAX_PREPASS_BYTES {
+                            return Err(EvalError::budget_exceeded(
+                                BudgetKind::Nodes,
+                                MAX_PREPASS_BYTES as u64,
+                                self.module,
+                                Some(contract.schema),
+                            ));
+                        }
                         children.push((contract.schema, path.clone()));
                     }
                 }
                 Node::SchemaField { field } => {
+                    if children.len().saturating_add(field.one_of.len()) > MAX_PREPASS_ENTRIES
+                        || depth >= MAX_PREPASS_DEPTH
+                    {
+                        return Err(EvalError::budget_exceeded(
+                            BudgetKind::Nodes,
+                            MAX_PREPASS_ENTRIES as u64,
+                            self.module,
+                            Some(id),
+                        ));
+                    }
                     for branch in &field.one_of {
+                        total_bytes = total_bytes.saturating_add(path.len());
+                        if total_bytes > MAX_PREPASS_BYTES {
+                            return Err(EvalError::budget_exceeded(
+                                BudgetKind::Nodes,
+                                MAX_PREPASS_BYTES as u64,
+                                self.module,
+                                Some(*branch),
+                            ));
+                        }
                         children.push((*branch, path.clone()));
                     }
                 }
                 Node::SchemaArray { element } => {
+                    if depth >= MAX_PREPASS_DEPTH {
+                        return Err(EvalError::budget_exceeded(
+                            BudgetKind::Nodes,
+                            MAX_PREPASS_ENTRIES as u64,
+                            self.module,
+                            Some(id),
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(path.len());
+                    if total_bytes > MAX_PREPASS_BYTES {
+                        return Err(EvalError::budget_exceeded(
+                            BudgetKind::Nodes,
+                            MAX_PREPASS_BYTES as u64,
+                            self.module,
+                            Some(*element),
+                        ));
+                    }
                     children.push((*element, path.clone()));
                 }
                 _ => {}
             }
+            if pending.saturating_add(children.len()) > MAX_PREPASS_ENTRIES {
+                return Err(EvalError::budget_exceeded(
+                    BudgetKind::Nodes,
+                    MAX_PREPASS_ENTRIES as u64,
+                    self.module,
+                    Some(id),
+                ));
+            }
+            pending = pending.saturating_add(children.len());
             for child in children.into_iter().rev() {
-                stack.push(child);
+                stack.push((child.0, child.1, depth + 1));
             }
         }
         Ok(())
+    }
+
+    fn contract_material_state(
+        &self,
+    ) -> (
+        Rc<crate::secret::SecretProfile>,
+        Rc<crate::secret::SecretRedactor>,
+    ) {
+        if let Some((profile, redactor)) = self.material_state_cache.borrow().as_ref() {
+            return (profile.clone(), redactor.clone());
+        }
+        let profile = match self.material {
+            Some(profile) => Rc::new(profile.clone()),
+            None => Rc::new(crate::secret::SecretProfile::analyze(self.module)),
+        };
+        let redactor = Rc::new(runtime_secret_redactor(self.values, &profile));
+        *self.material_state_cache.borrow_mut() = Some((profile.clone(), redactor.clone()));
+        (profile, redactor)
+    }
+
+    fn contract_context(&self, schema: NodeId) -> Option<Arc<ContractCheckContext>> {
+        if let Some(context) = self.contract_context_cache.borrow().get(&schema) {
+            return Some(context.clone());
+        }
+        let rules = self.module.schema_checks.get(&schema)?.clone();
+        if rules.is_empty() {
+            return None;
+        }
+        let declared = match self.module.get(schema) {
+            Some(Node::SchemaTable { fields, .. }) => Arc::new(fields.keys().cloned().collect()),
+            _ => Arc::new(std::collections::HashSet::new()),
+        };
+        let context = Arc::new(ContractCheckContext { rules, declared });
+        self.contract_context_cache
+            .borrow_mut()
+            .insert(schema, context.clone());
+        Some(context)
+    }
+
+    /// Identity key of one contract schema node, cached across owners.
+    fn contract_identity(&self, schema: NodeId) -> Result<String, &'static str> {
+        if let Some(cached) = self.contract_identity_cache.borrow().get(&schema) {
+            return cached.clone();
+        }
+        let contract = crate::ir::Contract { schema, span: None };
+        let key = crate::ir::contract_identity_key(self.module, &contract);
+        self.contract_identity_cache
+            .borrow_mut()
+            .insert(schema, key.clone());
+        key
+    }
+
+    /// Contract field map and closed flag shared per contract schema.
+    fn contract_table(&self, schema: NodeId) -> Option<Arc<ContractTableFields>> {
+        if let Some(cached) = self.contract_table_cache.borrow().get(&schema) {
+            return cached.clone();
+        }
+        let table = match self.module.get(schema) {
+            Some(Node::SchemaTable { fields, closed, .. }) => {
+                Some(Arc::new((fields.clone(), *closed)))
+            }
+            _ => None,
+        };
+        self.contract_table_cache
+            .borrow_mut()
+            .insert(schema, table.clone());
+        table
+    }
+
+    /// Contract list shared per owner schema node.
+    fn contract_list(&self, schema: NodeId) -> Arc<Vec<crate::ir::Contract>> {
+        if let Some(cached) = self.contract_list_cache.borrow().get(&schema) {
+            return cached.clone();
+        }
+        let list = match self.module.get(schema) {
+            Some(Node::SchemaTable { contracts, .. }) => contracts.clone(),
+            _ => Vec::new(),
+        };
+        let shared = Arc::new(list);
+        self.contract_list_cache
+            .borrow_mut()
+            .insert(schema, shared.clone());
+        shared
     }
 
     /// Whether a schema-table path lies in the demanded cone.
@@ -2984,12 +3721,16 @@ impl<'a> Validator<'a> {
     }
 
     /// Whether any of a contract's check rules can demand it under a cone.
-    fn contract_checks_demand(&self, contract: &crate::ir::Contract, owning_path: &str) -> bool {
+    fn contract_checks_demand(
+        &self,
+        contract: &crate::ir::Contract,
+        owning_path: &str,
+    ) -> Result<bool, EvalError> {
         match self.demand {
-            Closure::All => true,
+            Closure::All => Ok(true),
             Closure::Cone { path: cone, .. } => {
                 let Some(rules) = self.module.schema_checks.get(&contract.schema) else {
-                    return false;
+                    return Ok(false);
                 };
                 for rule in rules {
                     if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
@@ -2999,20 +3740,22 @@ impl<'a> Validator<'a> {
                         self.module,
                         rule.expr,
                         owning_path,
-                    ) {
+                        self.value_paths.as_ref(),
+                        &mut self.contract_path_budget.borrow_mut(),
+                    )? {
                         Some(paths) if !paths.is_empty() => {
                             if paths
                                 .iter()
                                 .any(|read| crate::eval::demand::path_in_cone(read, cone))
                             {
-                                return true;
+                                return Ok(true);
                             }
                         }
                         // Empty or unresolvable footprints always run.
-                        _ => return true,
+                        _ => return Ok(true),
                     }
                 }
-                false
+                Ok(false)
             }
         }
     }
@@ -3045,17 +3788,26 @@ impl<'a> Validator<'a> {
     /// Whether one contract check rule runs under the current demand: its
     /// mapped read paths must intersect the cone (or a path the cone
     /// closure demanded); an empty/unresolvable footprint always runs.
-    fn contract_rule_demanded(&self, rule: &crate::ir::CheckRule, owning_path: &str) -> bool {
+    fn contract_rule_demanded(
+        &self,
+        rule: &crate::ir::CheckRule,
+        owning_path: &str,
+    ) -> Result<bool, EvalError> {
         match self.demand {
-            Closure::All => true,
+            Closure::All => Ok(true),
             Closure::Cone { path: cone, .. } => {
-                match crate::eval::demand::contract_check_paths(self.module, rule.expr, owning_path)
-                {
-                    None => true,
-                    Some(paths) => paths.iter().any(|read| {
+                match crate::eval::demand::contract_check_paths(
+                    self.module,
+                    rule.expr,
+                    owning_path,
+                    self.value_paths.as_ref(),
+                    &mut self.contract_path_budget.borrow_mut(),
+                )? {
+                    None => Ok(true),
+                    Some(paths) => Ok(paths.iter().any(|read| {
                         crate::eval::demand::path_in_cone(read, cone)
                             || self.demand.demands_path(read)
-                    }),
+                    })),
                 }
             }
         }
@@ -3105,33 +3857,31 @@ impl<'a> Validator<'a> {
         value: &Value,
         segments: &mut Vec<PathSeg>,
     ) -> Result<(), EvalError> {
-        let contracts = match self.module.get(schema_id) {
-            Some(Node::SchemaTable { contracts, .. }) => contracts.clone(),
-            _ => Vec::new(),
-        };
+        let contracts = self.contract_list(schema_id);
         if contracts.is_empty() {
             return Ok(());
         }
-        let mut ordered: Vec<(String, crate::ir::Contract)> = Vec::new();
+        let mut ordered: Vec<(String, &crate::ir::Contract)> = Vec::new();
         let nested_projection = self.contract_active;
-        for contract in contracts {
-            if !self.contract_path_demanded(&render_path(segments))
-                && !self.contract_checks_demand(&contract, &render_path(segments))
-            {
+        let owning_path = render_path(segments);
+        let demanded_table = self.contract_path_demanded(&owning_path);
+        for contract in contracts.iter() {
+            if !demanded_table && !self.contract_checks_demand(contract, &owning_path)? {
                 continue;
             }
-            let key = match crate::ir::contract_identity_key(self.module, &contract) {
+            let key = match self.contract_identity(contract.schema) {
                 Ok(key) => key,
-                Err(message) => return Err(self.contract_identity_refusal(message, &contract)),
+                Err(message) => return Err(self.contract_identity_refusal(message, contract)),
             };
             ordered.push((key, contract));
         }
         ordered.sort_by(|left, right| left.0.cmp(&right.0));
         for (_, contract) in ordered {
-            let (fields, closed) = match self.module.get(contract.schema) {
-                Some(Node::SchemaTable { fields, closed, .. }) => (fields.clone(), *closed),
-                _ => continue,
+            let Some(table) = self.contract_table(contract.schema) else {
+                continue;
             };
+            let (fields, closed) = table.as_ref();
+            let closed = *closed;
             let saved_resilient = self.resilient;
             let saved_fills = std::mem::take(&mut self.fills);
             let saved_renames = std::mem::take(&mut self.renames);
@@ -3143,7 +3893,7 @@ impl<'a> Validator<'a> {
                 self.contract_failed = false;
             }
             let result =
-                self.validate_table(contract.schema, &fields, closed, value_id, value, segments);
+                self.validate_table(contract.schema, fields, closed, value_id, value, segments);
             let failed = self.contract_failed;
             if !nested_projection {
                 self.contract_active = false;
@@ -3157,7 +3907,7 @@ impl<'a> Validator<'a> {
             if failed {
                 return Ok(());
             }
-            self.validate_contract_checks(&contract, value_id, value, segments)?;
+            self.validate_contract_checks(contract, value_id, value, segments)?;
             if self.contract_failed {
                 return Ok(());
             }
@@ -3176,54 +3926,64 @@ impl<'a> Validator<'a> {
         value: &Value,
         segments: &[PathSeg],
     ) -> Result<(), EvalError> {
-        let rules = match self.module.schema_checks.get(&contract.schema) {
-            Some(rules) => rules.clone(),
-            None => return Ok(()),
+        let Some(context) = self.contract_context(contract.schema) else {
+            return Ok(());
         };
-        if rules.is_empty() {
+        if context.rules.is_empty() {
             return Ok(());
         }
         let path = render_path(segments);
-        if !self.contract_path_demanded(&path) && !self.contract_checks_demand(contract, &path) {
+        if !self.contract_path_demanded(&path) && !self.contract_checks_demand(contract, &path)? {
             return Ok(());
         }
-        let profile = match self.material {
-            Some(profile) => profile.clone(),
-            None => crate::secret::SecretProfile::analyze(self.module),
-        };
-        let redactor = runtime_secret_redactor(self.values, &profile);
-        let paths = self.module.value_paths();
-        let declared: std::collections::HashSet<String> = match self.module.get(contract.schema) {
-            Some(Node::SchemaTable { fields, .. }) => fields.keys().cloned().collect(),
-            _ => std::collections::HashSet::new(),
-        };
-        let mut visited = 0u64;
-        for rule in &rules {
+        let (profile, redactor) = self.contract_material_state();
+        let paths = Arc::clone(&self.value_paths);
+        for rule in &context.rules {
             if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
                 continue;
             }
-            if !self.contract_rule_demanded(rule, &path) {
+            // Each rule is an independent predicate; a shared DAG is
+            // re-walked per rule under its own visit budget.
+            let mut visited = 0u64;
+            if let Some(end) = self.deadline {
+                if std::time::Instant::now() >= end {
+                    return Err(EvalError::budget_exceeded(
+                        BudgetKind::WallClock,
+                        self.wall_limit,
+                        self.module,
+                        Some(rule.expr),
+                    ));
+                }
+            }
+            if !self.contract_rule_demanded(rule, &path)? {
                 continue;
             }
             self.account
                 .charge(self.module, Some(rule.expr), rule.source.len() as u64)?;
             let scope = CheckScope {
                 value,
-                declared: &declared,
+                declared: context.declared.as_ref(),
             };
             let cx = CheckEval {
                 module: self.module,
-                paths: &paths,
+                paths: paths.as_ref(),
+                binding_targets: &self.binding_targets,
+                dp_bounds: self.dp_bounds,
+                match_plans: self.match_plans,
+                match_arm_depth: 0,
                 result: self.root.as_ref(),
                 scope: Some(&scope),
                 env: self.env,
                 fallback: None,
-                profile: &profile,
-                redactor: &redactor,
+                profile: profile.as_ref(),
+                redactor: redactor.as_ref(),
                 deadline: self.deadline,
                 wall_limit: self.wall_limit,
             };
-            let outcome = check_value(&cx, &mut visited, self.account, rule.expr, 0)?;
+            let mut warnings = Vec::new();
+            let outcome =
+                check_value_inner(&cx, &mut visited, self.account, rule.expr, 0, &mut warnings)?;
+            append_predicate_warnings(&mut self.diagnostics, warnings);
             if matches!(outcome, Some(Value::Bool(true))) {
                 continue;
             }
@@ -3412,6 +4172,11 @@ struct PredicateCtx<'a> {
     /// Per-node static DP bounds; a union charges only its growth beyond the
     /// bound the seed already counted, exactly as the walk does.
     dp_bounds: &'a [u64],
+    /// The one static Match plan set, shared with the runtime walk.
+    match_plans: &'a crate::match_check::MatchPlans,
+    /// Shared evaluation deadline for deep predicate walks.
+    deadline: Option<std::time::Instant>,
+    wall_limit: u64,
 }
 
 /// Evaluate a constraint predicate against the post-transform overlay
@@ -3420,26 +4185,227 @@ struct PredicateCtx<'a> {
 /// functions. Anything exotic (interpolation, tables, secrets-as-values)
 /// falls back to its graph result via the overlay entry, which the walk above
 /// already finalized.
+struct PredicateEvalState {
+    visited: u64,
+    depth: usize,
+}
+
+/// Parsed predicates already stop at the parser's expression limit of 64.
+/// Host-built annotation graphs get the same depth ceiling, plus a shared
+/// visit budget, so a deep or cyclic chain fails closed as unevaluable
+/// instead of exhausting the host thread stack.
+const MAX_PREDICATE_DEPTH: usize = 64;
+const MAX_PREDICATE_VISITS: u64 = 1_000_000;
+
 fn predicate_value(
     ctx: &PredicateCtx<'_>,
     expr: NodeId,
     account: &mut Accountant,
     conflicts: &mut Vec<Diagnostic>,
 ) -> Result<Option<Value>, EvalError> {
+    let mut state = PredicateEvalState {
+        visited: 0,
+        depth: 0,
+    };
+    predicate_value_at(ctx, expr, account, conflicts, &mut state)
+}
+
+fn predicate_value_at(
+    ctx: &PredicateCtx<'_>,
+    expr: NodeId,
+    account: &mut Accountant,
+    conflicts: &mut Vec<Diagnostic>,
+    state: &mut PredicateEvalState,
+) -> Result<Option<Value>, EvalError> {
+    if state.depth > MAX_PREDICATE_DEPTH {
+        return Ok(None);
+    }
+    state.visited = state.visited.saturating_add(1);
+    if state.visited > MAX_PREDICATE_VISITS {
+        return Ok(None);
+    }
+    if state.visited.is_multiple_of(256) {
+        if let Some(end) = ctx.deadline {
+            if std::time::Instant::now() >= end {
+                return Err(EvalError::budget_exceeded(
+                    BudgetKind::WallClock,
+                    ctx.wall_limit,
+                    ctx.module,
+                    Some(expr),
+                ));
+            }
+        }
+    }
+    if let Some(Node::Match { path, arms, .. }) = ctx.module.get(expr) {
+        let profile = ctx
+            .profile
+            .expect("Match in an annotation predicate forces a material profile");
+        // Charge the authored join before building it, exactly as the
+        // check-predicate adapter does.
+        let path_bytes = path
+            .iter()
+            .map(String::len)
+            .fold(0usize, |acc, len| acc.saturating_add(len))
+            .saturating_add(path.len().saturating_sub(1));
+        account.charge(ctx.module, Some(expr), path_bytes as u64)?;
+        let authored = path.join(".");
+        let plan = crate::match_check::plan_for(ctx.match_plans, expr);
+        let terminal_value = plan.map(|plan| plan.terminal_value).or_else(|| {
+            ctx.module.root.and_then(|root| {
+                crate::match_check::resolve_terminal_ids_public(
+                    ctx.module,
+                    root,
+                    ctx.module.schema,
+                    path,
+                )
+                .map(|(value_id, _)| value_id)
+            })
+        });
+        let scrutinee = terminal_value
+            .and_then(|value_id| ctx.overlay.get(&value_id))
+            .or_else(|| terminal_value.and_then(|value_id| ctx.base.get(&value_id)));
+        let scrutinee_secret = crate::match_check::scrutinee_is_secret(
+            profile,
+            ctx.module,
+            plan,
+            ctx.module.root,
+            ctx.module.schema,
+            path,
+            &authored,
+            scrutinee,
+        );
+        let eval_ctx = crate::match_check::MatchEvalContext {
+            match_id: expr,
+            authored_path: &authored,
+            span: ctx.module.node_spans.get(&expr).cloned(),
+            file: ctx.module.node_files.get(&expr).cloned(),
+            scrutinee_secret,
+            predicate_scope: true,
+        };
+        let mut warnings = Vec::new();
+        let selected = crate::match_check::evaluate_match_selection(
+            &eval_ctx,
+            scrutinee,
+            arms,
+            profile,
+            account,
+            |body, account| {
+                state.depth += 1;
+                let value = predicate_value_at(ctx, body, account, &mut warnings, state);
+                state.depth -= 1;
+                let value = value?;
+                if let Some(value) = value.as_ref() {
+                    let bytes = measure_value(value);
+                    account.charge_scoped(ctx.module, Some(body), bytes, 1)?;
+                }
+                Ok(value.map(std::borrow::Cow::Owned))
+            },
+        )?;
+        append_predicate_warnings(conflicts, warnings);
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let selected_body = match scrutinee {
+            Some(Value::String(text)) => {
+                crate::match_check::selected_arm_index(ctx.match_plans.get(&expr), arms, text)
+                    .and_then(|index| arms.get(index))
+                    .map(|arm| arm.body)
+                    .unwrap_or(expr)
+            }
+            _ => expr,
+        };
+        let actual = measure_value(selected.as_ref());
+        let bound = ctx
+            .dp_bounds
+            .get(selected_body.0 as usize)
+            .copied()
+            .unwrap_or(1);
+        let mut charge = crate::match_check::CloneCharge {
+            module: ctx.module,
+            account,
+            actual,
+            dp_bound: bound,
+            report: actual.saturating_sub(bound),
+            taint_probe: false,
+            clone_node: expr,
+        };
+        let charged = match selected {
+            std::borrow::Cow::Borrowed(value) => {
+                crate::match_check::clone_ref_with_charge(&mut charge, value)?
+            }
+            std::borrow::Cow::Owned(value) => {
+                crate::match_check::clone_value_with_charge(charge, value)?
+            }
+        };
+        // Match itself is not the provenance boundary: the selected arm
+        // is. Redact through that body's node/path identity so a material
+        // arm cannot become an equality oracle, while an unselected arm
+        // stays out of the result.
+        let redacted =
+            crate::eval::redact_operand(ctx.module, &charged, selected_body, profile, ctx.paths)
+                .value;
+        return Ok(Some(redacted));
+    }
     match ctx.module.get(expr) {
         Some(Node::Literal(v)) => Ok(Some(v.clone())),
-        Some(Node::Ref(target)) => Ok(ctx.overlay.get(target).cloned()),
-        Some(Node::Ident(name)) => Ok(ctx
-            .module
-            .bindings
-            .get(name)
-            .and_then(|target| ctx.overlay.get(target))
-            .cloned()),
+        Some(Node::Ref(target)) => match ctx.overlay.get(target) {
+            Some(value) => {
+                let actual = measure_value(value);
+                let bound = ctx.dp_bounds.get(target.0 as usize).copied().unwrap_or(1);
+                let mut charge = crate::match_check::CloneCharge {
+                    module: ctx.module,
+                    account: &mut *account,
+                    actual,
+                    dp_bound: bound,
+                    report: actual.saturating_sub(bound),
+                    taint_probe: false,
+                    clone_node: expr,
+                };
+                Ok(Some(crate::match_check::clone_ref_with_charge(
+                    &mut charge,
+                    value,
+                )?))
+            }
+            None => Ok(None),
+        },
+        Some(Node::Ident(name)) => {
+            let resolved = ctx
+                .module
+                .bindings
+                .get(name)
+                .and_then(|target| ctx.overlay.get(target).map(|value| (*target, value)));
+            match resolved {
+                Some((target, value)) => {
+                    let actual = measure_value(value);
+                    let bound = ctx.dp_bounds.get(target.0 as usize).copied().unwrap_or(1);
+                    let mut charge = crate::match_check::CloneCharge {
+                        module: ctx.module,
+                        account: &mut *account,
+                        actual,
+                        dp_bound: bound,
+                        report: actual.saturating_sub(bound),
+                        taint_probe: false,
+                        clone_node: expr,
+                    };
+                    Ok(Some(crate::match_check::clone_ref_with_charge(
+                        &mut charge,
+                        value,
+                    )?))
+                }
+                None => Ok(None),
+            }
+        }
         Some(Node::Binary { op, lhs, rhs }) => {
-            let Some(left) = predicate_value(ctx, *lhs, account, conflicts)? else {
+            state.depth += 1;
+            let left = predicate_value_at(ctx, *lhs, account, conflicts, state);
+            state.depth -= 1;
+            let Some(left) = left? else {
                 return Ok(None);
             };
-            let Some(right) = predicate_value(ctx, *rhs, account, conflicts)? else {
+            state.depth += 1;
+            let right = predicate_value_at(ctx, *rhs, account, conflicts, state);
+            state.depth -= 1;
+            let Some(right) = right? else {
                 return Ok(None);
             };
             // `+` on two tables is the L-P09 merge, not arithmetic: the
@@ -3529,7 +4495,10 @@ fn predicate_value(
             Ok(eval_binary(*op, &left, &right).ok())
         }
         Some(Node::Unary { op, expr }) => {
-            let Some(value) = predicate_value(ctx, *expr, account, conflicts)? else {
+            state.depth += 1;
+            let value = predicate_value_at(ctx, *expr, account, conflicts, state);
+            state.depth -= 1;
+            let Some(value) = value? else {
                 return Ok(None);
             };
             Ok(eval_unary(*op, &value).ok())
@@ -3542,6 +4511,26 @@ fn predicate_value(
             .cloned()
             .or_else(|| ctx.base.get(&expr).cloned())),
     }
+}
+
+/// True when a Match occurs inside this annotation predicate. A Match
+/// needs the material profile even with no merge/comparison, because its
+/// runtime secret guard uses the same scoped profile.
+fn subtree_has_match(module: &Module, root: NodeId) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match module.get(id) {
+            Some(Node::Match { .. }) => return true,
+            Some(Node::Ref(_)) => {}
+            Some(node) => stack.extend(crate::secret::node_children(node)),
+            None => {}
+        }
+    }
+    false
 }
 
 /// True when `root` reaches an `Add` by value. A `Ref` target is not
@@ -3612,6 +4601,12 @@ fn subtree_has_secret(module: &Module, expr: NodeId) -> bool {
                 }
             }
             Some(Node::Semantic { inner, .. }) => stack.push(*inner),
+            Some(Node::Match {
+                scrutinee, arms, ..
+            }) => {
+                stack.push(*scrutinee);
+                stack.extend(arms.iter().map(|arm| arm.body));
+            }
             Some(Node::Env {
                 default: Some(def), ..
             }) => stack.push(*def),
@@ -3657,6 +4652,35 @@ pub(crate) fn post_transform_profile(
     values: &HashMap<NodeId, Value>,
     fallback_present: bool,
 ) -> crate::secret::SecretProfile {
+    post_transform_profile_with_seeds(
+        module,
+        override_profile,
+        env,
+        values,
+        fallback_present,
+        None,
+    )
+}
+
+/// Seed-aware post-transform profile. When the walk supplied its runtime
+/// seed channel, the analysis module is rebuilt with each Match replaced
+/// by the arm actually selected; the ordinary structural walk then sees
+/// the selected value at the result path, without any edge from an
+/// unselected arm. `post_transform_profile` keeps the original-module
+/// form for callers that only have the static analysis.
+pub(crate) fn post_transform_profile_with_seeds(
+    module: &Module,
+    override_profile: Option<&str>,
+    env: &HashMap<String, String>,
+    values: &HashMap<NodeId, Value>,
+    fallback_present: bool,
+    seeds: Option<&crate::secret::SecretRedactor>,
+) -> crate::secret::SecretProfile {
+    let selections = seeds
+        .map(|seeds| seeds.sorted_match_selections())
+        .unwrap_or_default();
+    let selected_module = crate::secret::module_with_match_selections(module, &selections);
+    let module = selected_module.as_ref().unwrap_or(module);
     let mut profile = crate::secret::SecretProfile::analyze_with_profile(module, override_profile);
     profile.absorb_environment(env);
     // Each material env read contributes the text evaluation actually
@@ -3907,4 +4931,244 @@ pub(crate) fn type_accepts(typ: &ActiveType, value: &Value) -> bool {
             | (Table { .. }, Tab(_))
             | (Enum(_), Value::String(_))
     )
+}
+
+#[cfg(test)]
+mod round17_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn ref_arm_predicate_samples_deadline_between_arms() {
+        let mut module = crate::parse(
+            "schema = { state = Enum(\"idle\"), check { c = match state { \"idle\" => true } } }\nstate = \"idle\"\n",
+            "validate-ref-arm-deadline",
+        )
+        .expect("parse");
+        let match_node = module
+            .arena
+            .iter()
+            .enumerate()
+            .find_map(|(index, node)| {
+                matches!(node, crate::ir::Node::Match { .. })
+                    .then_some(crate::ir::NodeId(index as u32))
+            })
+            .expect("match node");
+        let target = module.add_node(crate::ir::Node::Literal(Value::Bool(true)));
+        let body = module.add_node(crate::ir::Node::Ref(target));
+        module.bindings.insert("target".to_string(), target);
+        for index in 0..5_000 {
+            let bound = module.add_node(crate::ir::Node::Literal(Value::Bool(true)));
+            module.bindings.insert(format!("binding{index:05}"), bound);
+        }
+        if let Some(crate::ir::Node::Match { arms, .. }) = module.get_mut(match_node) {
+            *arms = (0..5_000)
+                .map(|_| crate::ir::MatchArm {
+                    member: Some("idle".to_string()),
+                    body,
+                    span: None,
+                })
+                .collect();
+        }
+        let paths = module.value_paths();
+        let mut account = crate::eval::Accountant::new_for_tests();
+        let binding_targets =
+            binding_target_set(&module, None, 0, &mut account).expect("binding target set");
+        let profile = crate::secret::SecretProfile::analyze(&module);
+        let values = HashMap::new();
+        let redactor = runtime_secret_redactor(&values, &profile);
+        let result_value = Value::Table(indexmap::IndexMap::from_iter([(
+            "state".to_string(),
+            Value::String("idle".to_string()),
+        )]));
+        let env = HashMap::new();
+        let match_plans = crate::match_check::MatchPlans::new();
+        let cx = CheckEval {
+            module: &module,
+            paths: &paths,
+            binding_targets: &binding_targets,
+            dp_bounds: &[],
+            match_plans: &match_plans,
+            match_arm_depth: 0,
+            result: &result_value,
+            scope: None,
+            env: &env,
+            fallback: None,
+            profile: &profile,
+            redactor: &redactor,
+            deadline: Some(std::time::Instant::now()),
+            wall_limit: 1,
+        };
+        let mut visited = 0u64;
+        let mut warnings = Vec::new();
+        let error = check_value_inner(
+            &cx,
+            &mut visited,
+            &mut account,
+            match_node,
+            0,
+            &mut warnings,
+        )
+        .expect_err("expired deadline must stop Ref arms at the visit sample");
+        assert!(
+            matches!(
+                error,
+                EvalError::BudgetExceeded {
+                    kind: BudgetKind::WallClock,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn contract_path_budget_aggregates_across_owners() {
+        let mut module = crate::parse(
+            "schema = { state = Enum(\"idle\"), check { c = true } }\nstate = \"idle\"\n",
+            "contract-path-budget",
+        )
+        .expect("parse");
+        let template = module
+            .schema_checks
+            .values()
+            .next()
+            .and_then(|rules| rules.first())
+            .cloned()
+            .expect("template check rule");
+        let schema_root = module.schema.expect("schema");
+        let bool_field = module.add_node(crate::ir::Node::SchemaField {
+            field: crate::ir::SchemaField::bare(ActiveType::Bool, None),
+        });
+        let contract_schema = module.add_node(crate::ir::Node::SchemaTable {
+            fields: indexmap::IndexMap::from_iter([("tls".to_string(), bool_field)]),
+            closed: false,
+            meta: Default::default(),
+            contracts: Vec::new(),
+        });
+        let seed_schema = module.add_node(crate::ir::Node::SchemaTable {
+            fields: indexmap::IndexMap::from_iter([("tls".to_string(), bool_field)]),
+            closed: false,
+            meta: Default::default(),
+            contracts: Vec::new(),
+        });
+        let owner_schema = module.add_node(crate::ir::Node::SchemaTable {
+            fields: indexmap::IndexMap::from_iter([("tls".to_string(), bool_field)]),
+            closed: false,
+            meta: Default::default(),
+            contracts: vec![crate::ir::Contract {
+                schema: contract_schema,
+                span: None,
+            }],
+        });
+        let dag_leaf = module.add_node(crate::ir::Node::Literal(Value::Bool(true)));
+        let mut dag_expr = dag_leaf;
+        for _ in 0..12_000 {
+            dag_expr = module.add_node(crate::ir::Node::Binary {
+                op: crate::ir::BinOp::Eq,
+                lhs: dag_expr,
+                rhs: dag_leaf,
+            });
+        }
+        let mut rule = template;
+        rule.expr = dag_expr;
+        module.schema_checks.insert(contract_schema, vec![rule]);
+        let true_lit = module.add_node(crate::ir::Node::Literal(Value::Bool(true)));
+        let owner_value_node = module.add_node(crate::ir::Node::Table {
+            fields: indexmap::IndexMap::from_iter([("tls".to_string(), true_lit)]),
+        });
+        let root = module.root.expect("root");
+        if let Some(crate::ir::Node::SchemaTable { fields, .. }) = module.get_mut(schema_root) {
+            fields.insert("seed".to_string(), seed_schema);
+            for index in 0..3_000 {
+                fields.insert(format!("o{index}"), owner_schema);
+            }
+        }
+        if let Some(crate::ir::Node::Table { fields }) = module.get_mut(root) {
+            fields.insert("seed".to_string(), owner_value_node);
+            for index in 0..3_000 {
+                fields.insert(format!("o{index}"), owner_value_node);
+            }
+        }
+        let owner_table = Value::Table(indexmap::IndexMap::from_iter([(
+            "tls".to_string(),
+            Value::Bool(true),
+        )]));
+        let mut result = Value::Table(indexmap::IndexMap::from_iter([(
+            "state".to_string(),
+            Value::String("idle".to_string()),
+        )]));
+        if let Value::Table(map) = &mut result {
+            map.insert("seed".to_string(), owner_table.clone());
+        }
+        let mut values = HashMap::new();
+        values.insert(root, result.clone());
+        values.insert(owner_value_node, owner_table);
+        let demand = Closure::Cone {
+            path: "seed".to_string(),
+            members: vec![true; module.arena.len()],
+            count: module.arena.len(),
+            paths: Vec::new(),
+        };
+        let env = HashMap::new();
+        let match_plans = crate::match_check::MatchPlans::new();
+        let mut account = crate::eval::Accountant::new_for_tests();
+        let mut diagnostics = Vec::new();
+        let cx = crate::eval::BudgetCx {
+            deadline: None,
+            wall_limit: 0,
+            account: &mut account,
+            material: None,
+            env: &env,
+            seeds: None,
+            match_plans: &match_plans,
+            dp_bounds: &[],
+        };
+        let error = crate::Engine::hermetic()
+            .validate_schema(
+                &module,
+                &values,
+                &mut result,
+                &mut diagnostics,
+                cx,
+                &demand,
+                None,
+            )
+            .expect_err("shared contract owner fan-out must fail the aggregate path budget");
+        assert!(
+            matches!(
+                error,
+                EvalError::BudgetExceeded {
+                    kind: BudgetKind::Nodes,
+                    limit: 32_000_000,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn binding_target_set_observes_expired_deadline() {
+        let mut module = crate::parse(
+            "schema = { state = Enum(\"idle\") }\nstate = \"idle\"\n",
+            "binding-target-deadline",
+        )
+        .expect("parse");
+        let target = module.add_node(crate::ir::Node::Literal(Value::Bool(true)));
+        module.bindings.insert("b".repeat(2_000), target);
+        let mut account = crate::eval::Accountant::new_for_tests();
+        let error = binding_target_set(&module, Some(std::time::Instant::now()), 1, &mut account)
+            .expect_err("expired deadline must fail the binding target map");
+        assert!(
+            matches!(
+                error,
+                EvalError::BudgetExceeded {
+                    kind: BudgetKind::WallClock,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
 }

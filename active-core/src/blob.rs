@@ -192,6 +192,30 @@ pub fn document_salt(module: &crate::ir::Module) -> [u8; 32] {
                     hasher.update(b"\0");
                 }
             }
+            // L-P23: explicit tag M plus path/arm count. Falling into
+            // the wildcard `?` would make two different Matches share a
+            // salt, so the arm shape is part of the document identity.
+            Node::Match { path, arms, .. } => {
+                hasher.update(b"M");
+                hasher.update(&(path.len() as u64).to_le_bytes());
+                for segment in path {
+                    hasher.update(&(segment.len() as u64).to_le_bytes());
+                    hasher.update(segment.as_bytes());
+                }
+                hasher.update(&(arms.len() as u64).to_le_bytes());
+                for arm in arms {
+                    match &arm.member {
+                        Some(member) => {
+                            hasher.update(b"m");
+                            hasher.update(&(member.len() as u64).to_le_bytes());
+                            hasher.update(member.as_bytes());
+                        }
+                        None => {
+                            hasher.update(b"_");
+                        }
+                    }
+                }
+            }
             _ => {
                 hasher.update(b"?");
             }

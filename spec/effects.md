@@ -34,6 +34,15 @@ secret carries `contains-secret`. Details union and deduplicate. A
 sandboxed env read during simulation is still a `reads-env` effect
 against the closure input, not against the ambient environment.
 
+A `match` contributes the union of its scrutinee and **every** arm body,
+never only the selected arm: all arms are ordinary evaluated dependencies,
+so the effects of a non-selected arm's reads, environment, and secrets are
+part of the run exactly as if that expression were evaluated directly
+(`spec/validation.md` §13). Selection chooses an already-evaluated value;
+it does not narrow the effect set after the fact. A match inside a
+profile, annotation, or check predicate contributes the same union for
+its own context.
+
 An alias's effects are its base target's effects; a profile winner at the
 target never flows through an alias, because profile application is
 post-evaluation and never re-resolves aliases.

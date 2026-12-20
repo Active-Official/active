@@ -572,6 +572,7 @@ their display labels read the same (SOLID-016).
 | `schema = {}` | the canonical empty schema |
 | `schema` with a non-table value | ordinary data (the contextual rule above) |
 | duplicate `Enum(...)` members | allowed; `descriptions` must still match the member count |
+| `Enum(...)` with more than 4096 members | E020 (the member list is a contract, not a generated lookup table) |
 | `OneOf` with fewer than two branches | E020 |
 | a `OneOf` branch declaring `default` | E020 (the default belongs to the outer entry) |
 | `closed` with a non-boolean value | E020 |
@@ -635,13 +636,18 @@ errors at evaluation).
 ```
 primary       = string | number-with-unit | boolean | null
               | env-ref | secret-ref | identifier
-              | array | inline-table | grouped
+              | array | inline-table | grouped | match-expr
 boolean       = "true" | "false"
 null          = "null"
 grouped       = "(" expression ")"
 number-with-unit = number [ unit ]
 env-ref       = "env" "." identifier [ "?:" expression ]
 secret-ref    = "secret" [ "." "env" ] "(" expression ")"
+match-expr    = "match" match-path "{" match-arms "}"
+match-path    = identifier { "." identifier }
+match-arms    = match-arm { "," match-arm } [ "," ]
+match-arm     = match-pattern "=>" expression
+match-pattern = string | "_"
 ```
 
 - `env.NAME` reads the environment variable NAME; missing → `null` (or the
@@ -662,6 +668,25 @@ secret-ref    = "secret" [ "." "env" ] "(" expression ")"
   during C-010.
 - `env` / `secret` as plain identifiers (not in primary position) are ordinary
   identifiers.
+- `match` is **not a keyword**: it is a contextual primary. The lexer emits
+  an ordinary identifier and the parser recognises `match` followed by a
+  complete dotted path and `{` as `match-expr`. The two forms coexist
+  because the lookahead requires the whole path plus the arm block;
+  `match` followed by a non-path expression shape is a malformed Match
+  primary (E002), while ordinary identifier continuations are preserved.
+  Thus `match = 1`, `a = { match = 1 }`, `x.match.y`, `let match = 2`,
+  `a = match + 1`, and the comprehension element
+  `out = [match for x in [1]]` keep their ordinary meaning, and a bare
+  `match` / `match.foo` remains an unresolved identifier (`W001`). `for`
+  and `in` are Match path segments only when the complete path is followed
+  by `{`, so they never displace a comprehension clause. `match` in key
+  position never enters the expression lookahead.
+- `match-path` is a dotted identifier path rooted at the document (no `let`,
+  sibling, index, or call form). A scrutinee outside this shape is a parse
+  refusal (`E002`). Patterns are string literals or the wildcard `_`; arms
+  may be empty at parse, and a single trailing comma is allowed. The static
+  typing, exhaustiveness, and evaluation rules are in `spec/validation.md`;
+  the refusal code is E055.
 
 ### 2.5 Interpolation (parse-time, double-quoted strings only)
 

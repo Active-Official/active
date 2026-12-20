@@ -14,7 +14,7 @@ use crate::ir::{Module, Node, NodeId, PatchOp, Value};
 use crate::secret::node_children;
 use crate::Budget;
 
-use super::demand::{cone_closure, Closure, Demand};
+use super::demand::{Closure, Demand};
 
 /// The three fixed classes of §3.1, in cost order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +85,10 @@ pub struct CostModel {
     pub truncated: bool,
     /// The top nodes by `(charged_units desc, path asc, node asc)`.
     pub top: Vec<CostNode>,
+    /// Set when a cone's budgeted closure could not be built (X001/X002);
+    /// the model is then an explicit empty-cone failure, never a silent
+    /// whole-document model.
+    pub fallback_reason: Option<String>,
 }
 
 /// Hard cap on the ranked node list (§3.2.1), so the report is bounded.
@@ -100,6 +104,36 @@ pub const TOP_NODES: usize = 256;
 /// locator) is sized at the redacted marker and its parents aggregate
 /// that clamped child, so `charged_units` never reveals material length
 /// (LANG-C-010). The report carries no material of its own.
+pub fn try_cost_model(
+    module: &Module,
+    budget: &Budget,
+    demand: &Demand,
+    profile: &crate::secret::SecretProfile,
+) -> Result<CostModel, crate::eval::EvalError> {
+    let budget = budget.resolve();
+    let closure = match demand {
+        Demand::All => Closure::all(),
+        Demand::Cone(path) => {
+            let deadline = budget.wall_deadline();
+            let wall_limit = if budget.max_wall_ms == 0 {
+                Budget::default().max_wall_ms
+            } else {
+                budget.max_wall_ms
+            };
+            let tick_limit = (module.arena.len() as u64)
+                .saturating_mul(128)
+                .max(1_000_000);
+            match crate::eval::demand::cone_closure_budgeted(
+                module, path, deadline, wall_limit, tick_limit,
+            )? {
+                Some(closure) => closure,
+                None => Closure::all(),
+            }
+        }
+    };
+    Ok(cost_model_for(module, &budget, &closure, profile))
+}
+
 pub fn cost_model(
     module: &Module,
     budget: &Budget,
@@ -110,12 +144,22 @@ pub fn cost_model(
     // (`Budget::resolve`). Resolve here so a direct library caller that
     // passes an all-zero budget gets real DP units instead of the
     // disabled-ceiling placeholder bounds.
-    let budget = budget.resolve();
-    let closure = match demand {
-        Demand::All => Closure::all(),
-        Demand::Cone(path) => cone_closure(module, path).unwrap_or(Closure::all()),
-    };
-    cost_model_for(module, &budget, &closure, profile)
+    match try_cost_model(module, budget, demand, profile) {
+        Ok(model) => model,
+        Err(error) => CostModel {
+            demand: match demand {
+                Demand::All => None,
+                Demand::Cone(path) => Some(path.clone()),
+            },
+            scope_nodes: 0,
+            scope_edges: 0,
+            class_counts: [0; 3],
+            class_units: [0; 3],
+            truncated: true,
+            top: Vec::new(),
+            fallback_reason: Some(error.code().to_string()),
+        },
+    }
 }
 
 fn cost_model_for(
@@ -155,6 +199,7 @@ fn cost_model_for(
         class_units: [0; 3],
         truncated: false,
         top: Vec::new(),
+        fallback_reason: None,
     };
 
     // Recompute the shared DP bounds without enforcement: this report
@@ -275,6 +320,7 @@ fn cost_model_for(
         class_units,
         truncated,
         top,
+        fallback_reason: None,
     }
 }
 
@@ -402,7 +448,8 @@ fn own_class(node: &Node) -> CostClass {
         | Node::Unary { .. }
         | Node::ApplyConstraint { .. }
         | Node::Semantic { .. }
-        | Node::PatchDirective { .. } => CostClass::Computed,
+        | Node::PatchDirective { .. }
+        | Node::Match { .. } => CostClass::Computed,
     }
 }
 
@@ -422,6 +469,7 @@ fn reason_for(own: CostClass, node: Option<&Node>, hops: u64) -> String {
         (CostClass::Computed, Some(Node::Interpolate { .. })) => {
             "computed: interpolate".to_string()
         }
+        (CostClass::Computed, Some(Node::Match { .. })) => "computed: match".to_string(),
         (CostClass::Computed, Some(Node::Binary { .. })) => "computed: binary".to_string(),
         (CostClass::Computed, Some(Node::Unary { .. })) => "computed: unary".to_string(),
         (CostClass::Computed, Some(Node::ApplyConstraint { .. })) => {

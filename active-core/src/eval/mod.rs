@@ -8,7 +8,9 @@
 //! - Basic arithmetic and logic
 
 use petgraph::algo::toposort;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use thiserror::Error;
@@ -173,6 +175,15 @@ pub enum EvalError {
     #[error("{message}")]
     ExpansionRefused {
         code: &'static str,
+        message: String,
+        span: Option<Span>,
+        file: Option<String>,
+    },
+    /// L-P23: an exhaustive-match refusal (E055). The message is fully
+    /// constructed and redacted at the static/runtime decision point; no
+    /// evaluated value is ever rendered.
+    #[error("{message}")]
+    Match {
         message: String,
         span: Option<Span>,
         file: Option<String>,
@@ -421,6 +432,7 @@ impl EvalError {
             EvalError::SecretLeak { .. } => "S004",
             EvalError::BlobError { code, .. } => code,
             EvalError::ExpansionRefused { code, .. } => code,
+            EvalError::Match { .. } => "E055",
             EvalError::BudgetExceeded { kind, .. } => match kind {
                 BudgetKind::Nodes => "X001",
                 BudgetKind::WallClock => "X002",
@@ -458,6 +470,7 @@ impl EvalError {
             | EvalError::CapabilityDenied { span, .. } => span.as_ref(),
             EvalError::BlobError { span, .. } => span.as_ref(),
             EvalError::ExpansionRefused { span, .. } => span.as_ref(),
+            EvalError::Match { span, .. } => span.as_ref(),
             EvalError::BudgetExceeded { span, .. } => span.as_ref(),
             EvalError::ValidationFailed { diagnostics } => diagnostics
                 .iter()
@@ -480,6 +493,7 @@ impl EvalError {
             EvalError::SandboxRefused { file, .. } => file.as_deref(),
             EvalError::SecretLeak { file } => file.as_deref(),
             EvalError::ExpansionRefused { file, .. } => file.as_deref(),
+            EvalError::Match { file, .. } => file.as_deref(),
             EvalError::BudgetExceeded { file, .. } => file.as_deref(),
             EvalError::ValidationFailed { diagnostics } => diagnostics
                 .iter()
@@ -866,6 +880,19 @@ pub fn canonical_budget(base: &Budget) -> Budget {
 pub const WALL_SAMPLE_BYTES: u64 = 1 << 20;
 
 impl Accountant {
+    /// A zero-limit accountant for unit tests of pure selection helpers.
+    #[cfg(test)]
+    pub(crate) fn new_for_tests() -> Self {
+        Accountant {
+            spent: 0,
+            reported: 0,
+            limit: 0,
+            deadline: None,
+            wall_limit: 0,
+            bytes_since_sample: 0,
+        }
+    }
+
     /// Charge a non-material amount: the enforcement and report balances move
     /// together. Material charges go through [`Self::charge_scoped`] with a
     /// marker-sized report.
@@ -1027,6 +1054,13 @@ pub(crate) struct BudgetCx<'a> {
     pub account: &'a mut Accountant,
     pub material: Option<&'a SecretProfile>,
     pub env: &'a HashMap<String, String>,
+    /// Runtime seeds, including selected Match arms.
+    pub seeds: Option<&'a SecretRedactor>,
+    /// The one static Match plan set (L-P23), shared by validation.
+    pub match_plans: &'a crate::match_check::MatchPlans,
+    /// Per-node static DP bounds from this invocation's own bounds pass.
+    /// A predicate clone charge reads the selected body's bound here.
+    pub dp_bounds: &'a [u64],
 }
 
 /// Iterative value-size measure in DP units (scalars 1, strings and
@@ -1792,6 +1826,82 @@ fn redact_operand_at(
 /// longest-path bounds — those run as `check_dp_bounds` over the
 /// topological order instead (a plain roots walk would both miss
 /// reference expansion and report nondeterministic spans).
+/// Deterministic evaluation order with secret-ancestor priority. Used only
+/// for modules containing a Match: the runtime secret-scrutinee guard
+/// needs every Secret whose dependencies permit it to be evaluated before
+/// any Match, independent of source order. The ordinary topological order
+/// is retained as the tie-breaker, and only the ancestor closure of Secret
+/// nodes is pulled ahead; unrelated nodes keep their original relative
+/// order. Returns None when the graph is cyclic.
+fn match_aware_topological_order(module: &Module) -> Option<Vec<petgraph::graph::NodeIndex>> {
+    let graph = &module.graph;
+    let base = toposort(graph, None).ok()?;
+    let mut base_rank = vec![0usize; graph.node_count()];
+    for (rank, index) in base.iter().enumerate() {
+        base_rank[index.index()] = rank;
+    }
+    let mut by_rank = vec![petgraph::graph::NodeIndex::new(0); graph.node_count()];
+    for index in graph.node_indices() {
+        by_rank[base_rank[index.index()]] = index;
+    }
+
+    // Reverse-reachability from every Secret. These are exactly the nodes
+    // that must be evaluated before any Match for the runtime guard.
+    let mut secret_ancestors = vec![false; graph.node_count()];
+    let mut stack: Vec<petgraph::graph::NodeIndex> = Vec::new();
+    for index in graph.node_indices() {
+        // A host-built literal secret is material by kind too; parsed
+        // `secret(...)` nodes are the common case. Seeding the closure
+        // from both keeps the runtime `Value::Secret` text ahead of any
+        // Match that could compare against it.
+        if matches!(
+            module.get(graph[index]),
+            Some(Node::Secret { .. } | Node::Literal(Value::Secret(_)))
+        ) {
+            stack.push(index);
+        }
+    }
+    while let Some(index) = stack.pop() {
+        if secret_ancestors[index.index()] {
+            continue;
+        }
+        secret_ancestors[index.index()] = true;
+        for dependency in graph.neighbors_directed(index, petgraph::Direction::Incoming) {
+            stack.push(dependency);
+        }
+    }
+
+    let mut indegree = vec![0usize; graph.node_count()];
+    for edge in graph.raw_edges() {
+        indegree[edge.target().index()] = indegree[edge.target().index()].saturating_add(1);
+    }
+    let mut ready: BinaryHeap<Reverse<(u8, usize)>> = BinaryHeap::new();
+    for index in graph.node_indices() {
+        if indegree[index.index()] == 0 {
+            ready.push(Reverse((
+                u8::from(!secret_ancestors[index.index()]),
+                base_rank[index.index()],
+            )));
+        }
+    }
+    let mut order = Vec::with_capacity(graph.node_count());
+    while let Some(Reverse((_, rank))) = ready.pop() {
+        let index = by_rank[rank];
+        order.push(index);
+        for neighbor in graph.neighbors_directed(index, petgraph::Direction::Outgoing) {
+            let slot = &mut indegree[neighbor.index()];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                ready.push(Reverse((
+                    u8::from(!secret_ancestors[neighbor.index()]),
+                    base_rank[neighbor.index()],
+                )));
+            }
+        }
+    }
+    (order.len() == graph.node_count()).then_some(order)
+}
+
 fn check_static_budgets(module: &Module, budget: &Budget) -> Result<(), EvalError> {
     let over = |limit: u64, used: u64| limit != 0 && used > limit;
     if over(budget.max_nodes, module.arena.len() as u64) {
@@ -1980,6 +2090,18 @@ fn materialization_bounds(
                 if c < size.len() && scope.counts(c) {
                     size[i] = size[c];
                     depth[i] = depth[c];
+                }
+            }
+            // L-P23: the scrutinee bound is charged at the scrutinee node
+            // itself; the Match wrapper adds no container increment and
+            // its size/depth is the max over arm bodies (never the sum).
+            Some(Node::Match { arms, .. }) => {
+                for arm in arms {
+                    let c = arm.body.0 as usize;
+                    if c < size.len() && scope.counts(c) {
+                        size[i] = size[i].max(size[c]);
+                        depth[i] = depth[i].max(depth[c]);
+                    }
                 }
             }
             Some(Node::Literal(Value::String(s))) => {
@@ -3222,12 +3344,399 @@ impl<'a> StepRenderer<'a> {
 
 pub(crate) fn value_has_secret(value: &Value) -> bool {
     match value {
-        Value::Secret(_) => true,
-        Value::Blob { tainted, .. } => *tainted,
-        Value::Array(items) => items.iter().any(value_has_secret),
-        Value::Table(map) => map.values().any(value_has_secret),
+        Value::Secret(_) => return true,
+        Value::Blob { tainted, .. } => return *tainted,
+        Value::Array(_) | Value::Table(_) => {}
+        _ => return false,
+    }
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        // Composite children are inspected in place so a flat container of
+        // scalars adds no stack entries; only nested composites are queued.
+        match current {
+            Value::Secret(_) => return true,
+            Value::Blob { tainted, .. } if *tainted => return true,
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::Secret(_) => return true,
+                        Value::Blob { tainted: true, .. } => return true,
+                        Value::Array(_) | Value::Table(_) => stack.push(item),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Table(map) => {
+                for item in map.values() {
+                    match item {
+                        Value::Secret(_) => return true,
+                        Value::Blob { tainted: true, .. } => return true,
+                        Value::Array(_) | Value::Table(_) => stack.push(item),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Fast per-node runtime-secret test for the evaluation walk: scalars cannot
+/// contain a secret, so the composite scan only runs for containers.
+#[inline]
+fn runtime_secret_flag(value: &Value) -> bool {
+    match value {
+        Value::Secret(_) | Value::Blob { tainted: true, .. } => true,
+        Value::Array(_) | Value::Table(_) => value_has_secret(value),
         _ => false,
     }
+}
+
+/// One value leaf inside a selected Match body, relative to that body.
+struct BodyLeaf<'v> {
+    relative: String,
+    kind: BodyLeafKind<'v>,
+}
+
+enum BodyLeafKind<'v> {
+    /// A string leaf borrowed from the value tree. `local_material` is
+    /// body-local (`is_material_text`); otherwise materiality depends on
+    /// the result path's absolute path and on export visibility.
+    String { text: &'v str, local_material: bool },
+    /// Blob or other non-string leaf: material only when the absolute
+    /// path is profile-material.
+    PathOnly,
+}
+
+/// Body-local classification shape, computed once per distinct selected
+/// body NodeId and shared by every Match that selects that body.
+struct BodyMaterial<'v> {
+    /// Relative paths material independently of the result path
+    /// (Value::Secret and locally-material strings).
+    intrinsic_paths: std::sync::Arc<[String]>,
+    /// Locally-material string texts, used when the body node itself is
+    /// material (and shared directly when no path-specific text is added).
+    local_material_texts: std::sync::Arc<[String]>,
+    /// Remaining leaves whose materiality or text visibility depends on
+    /// the result path.
+    leaves: Vec<BodyLeaf<'v>>,
+}
+
+impl<'v> BodyMaterial<'v> {
+    fn empty() -> Self {
+        Self {
+            intrinsic_paths: std::sync::Arc::from(Vec::<String>::new()),
+            local_material_texts: std::sync::Arc::from(Vec::<String>::new()),
+            leaves: Vec::new(),
+        }
+    }
+}
+
+fn join_relative(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn result_relative(result: &str, relative: &str) -> String {
+    if relative.is_empty() {
+        result.to_string()
+    } else if relative.starts_with('[') {
+        format!("{result}{relative}")
+    } else {
+        format!("{result}.{relative}")
+    }
+}
+
+/// Meter one finalization step against the shared wall deadline and the
+/// cumulative accountant. Charged before the work it pays for.
+fn meter_finalize(
+    module: &Module,
+    node: NodeId,
+    deadline: Option<Instant>,
+    wall_limit: u64,
+    account: &mut Accountant,
+    work: &mut u64,
+) -> Result<(), EvalError> {
+    meter_finalize_bytes(module, node, 0, deadline, wall_limit, account, work)
+}
+
+/// Meter a step that copies `bytes` bytes of text. Enforcement charges
+/// the real byte length; the printed report adds one unit independent of
+/// secret length (C2), so a material text cannot leak its size.
+#[allow(clippy::too_many_arguments)]
+fn meter_finalize_bytes(
+    module: &Module,
+    node: NodeId,
+    bytes: u64,
+    deadline: Option<Instant>,
+    wall_limit: u64,
+    account: &mut Accountant,
+    work: &mut u64,
+) -> Result<(), EvalError> {
+    *work = work.saturating_add(1);
+    account.charge_scoped(module, Some(node), bytes.saturating_add(1), 1)?;
+    if (*work).is_multiple_of(256) {
+        if let Some(end) = deadline {
+            if Instant::now() >= end {
+                return Err(EvalError::budget_exceeded(
+                    BudgetKind::WallClock,
+                    wall_limit,
+                    module,
+                    Some(node),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_body_material<'v>(
+    module: &Module,
+    body: NodeId,
+    value: &'v Value,
+    profile: &crate::secret::SecretProfile,
+    deadline: Option<Instant>,
+    wall_limit: u64,
+    account: &mut Accountant,
+    work: &mut u64,
+) -> Result<BodyMaterial<'v>, EvalError> {
+    let mut intrinsic = Vec::new();
+    let mut local_texts = Vec::new();
+    let mut leaves = Vec::new();
+    let mut stack: Vec<(String, &'v Value)> = vec![(String::new(), value)];
+    while let Some((relative, value)) = stack.pop() {
+        meter_finalize(module, body, deadline, wall_limit, account, work)?;
+        match value {
+            Value::Table(map) => {
+                for (key, child) in map {
+                    stack.push((join_relative(&relative, key), child));
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    stack.push((format!("{relative}[{index}]"), child));
+                }
+            }
+            Value::Secret(_) => intrinsic.push(relative),
+            Value::String(text) => {
+                let local_material = profile.is_material_text(text);
+                if local_material {
+                    intrinsic.push(relative.clone());
+                    meter_finalize_bytes(
+                        module,
+                        body,
+                        text.len() as u64,
+                        deadline,
+                        wall_limit,
+                        account,
+                        work,
+                    )?;
+                    local_texts.push(text.to_string());
+                }
+                leaves.push(BodyLeaf {
+                    relative,
+                    kind: BodyLeafKind::String {
+                        text: text.as_str(),
+                        local_material,
+                    },
+                });
+            }
+            _ => leaves.push(BodyLeaf {
+                relative,
+                kind: BodyLeafKind::PathOnly,
+            }),
+        }
+    }
+    intrinsic.sort();
+    intrinsic.dedup();
+    local_texts.sort();
+    local_texts.dedup();
+    Ok(BodyMaterial {
+        intrinsic_paths: std::sync::Arc::from(intrinsic),
+        local_material_texts: std::sync::Arc::from(local_texts),
+        leaves,
+    })
+}
+
+/// Finalize every Match selection's material shape in one post-walk
+/// pass. The evaluator records only the selected body during the walk;
+/// here the completed value map and a single replay profile classify
+/// every selected arm. Classification is memoized by selected body
+/// NodeId and the body-local relative paths/texts are shared through
+/// `Arc`, so N Matches over one large body pay O(body) once instead of
+/// O(N * body); text clones are deduplicated and byte-charged before
+/// allocation, and every step is metered against the walk's deadline and
+/// accountant.
+#[allow(clippy::too_many_arguments)]
+fn finalize_match_material<'v>(
+    module: &Module,
+    values: &'v HashMap<NodeId, Value>,
+    env: &HashMap<String, String>,
+    override_profile: Option<&str>,
+    fallback_present: bool,
+    seeds: &mut crate::secret::SecretRedactor,
+    deadline: Option<Instant>,
+    wall_limit: u64,
+    account: &mut Accountant,
+) -> Result<(), EvalError> {
+    let mut selections = seeds.sorted_match_selections();
+    if selections.is_empty() {
+        return Ok(());
+    }
+    let Some(analysis_module) = crate::secret::module_with_match_selections(module, &selections)
+    else {
+        return Ok(());
+    };
+    let profile = crate::validate::post_transform_profile(
+        &analysis_module,
+        override_profile,
+        env,
+        values,
+        fallback_present,
+    );
+    let empty_paths: std::sync::Arc<[String]> = std::sync::Arc::from(Vec::<String>::new());
+    let empty_texts: std::sync::Arc<[String]> = std::sync::Arc::from(Vec::<String>::new());
+    let mut body_cache: HashMap<NodeId, BodyMaterial<'v>> = HashMap::new();
+    let mut work: u64 = 0;
+    for selection in &mut selections {
+        let body = selection.body;
+        let body_material = match body_cache.entry(body) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let material = match values.get(&body) {
+                    Some(value) => collect_body_material(
+                        module, body, value, &profile, deadline, wall_limit, account, &mut work,
+                    )?,
+                    None => BodyMaterial::empty(),
+                };
+                entry.insert(material)
+            }
+        };
+        let body_secret = profile.node_is_secret(body);
+        let mut extras: Vec<&str> = Vec::new();
+        let mut texts_refs: Vec<&str> = Vec::new();
+        if selection.result_paths.is_empty() {
+            // No result path means the relative material shape is never
+            // rebased onto a document path.
+        } else if body_material.leaves.is_empty() {
+            for _ in &selection.result_paths {
+                meter_finalize(module, body, deadline, wall_limit, account, &mut work)?;
+            }
+        } else {
+            for result in &selection.result_paths {
+                for leaf in &body_material.leaves {
+                    meter_finalize(module, body, deadline, wall_limit, account, &mut work)?;
+                    let full = result_relative(result, &leaf.relative);
+                    let path_material = profile.path_is_secret(&full);
+                    match &leaf.kind {
+                        BodyLeafKind::String {
+                            text,
+                            local_material,
+                        } => {
+                            if *local_material || path_material {
+                                if !*local_material {
+                                    extras.push(leaf.relative.as_str());
+                                }
+                                let add_text = if body_secret {
+                                    !*local_material
+                                } else {
+                                    !profile
+                                        .value_node_at(&full)
+                                        .is_some_and(|id| profile.node_is_export_visible(id))
+                                };
+                                if add_text {
+                                    texts_refs.push(*text);
+                                }
+                            }
+                        }
+                        BodyLeafKind::PathOnly => {
+                            if path_material {
+                                extras.push(leaf.relative.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        extras.sort_unstable();
+        extras.dedup();
+        let material_paths: std::sync::Arc<[String]> = if selection.result_paths.is_empty() {
+            empty_paths.clone()
+        } else if extras.is_empty() {
+            body_material.intrinsic_paths.clone()
+        } else {
+            let mut all = body_material.intrinsic_paths.to_vec();
+            for extra in &extras {
+                all.push((*extra).to_string());
+            }
+            all.sort();
+            all.dedup();
+            std::sync::Arc::from(all)
+        };
+        let material_texts: std::sync::Arc<[String]> = if selection.result_paths.is_empty() {
+            empty_texts.clone()
+        } else if body_secret {
+            if texts_refs.is_empty() {
+                body_material.local_material_texts.clone()
+            } else {
+                let mut sources: Vec<&str> = body_material
+                    .local_material_texts
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                sources.extend(texts_refs.iter().copied());
+                sources.sort_unstable();
+                sources.dedup();
+                let mut owned = Vec::with_capacity(sources.len());
+                for text in sources {
+                    meter_finalize_bytes(
+                        module,
+                        body,
+                        text.len() as u64,
+                        deadline,
+                        wall_limit,
+                        account,
+                        &mut work,
+                    )?;
+                    owned.push(text.to_string());
+                }
+                std::sync::Arc::from(owned)
+            }
+        } else if texts_refs.is_empty() {
+            empty_texts.clone()
+        } else {
+            texts_refs.sort_unstable();
+            texts_refs.dedup();
+            let mut owned = Vec::with_capacity(texts_refs.len());
+            for text in texts_refs {
+                meter_finalize_bytes(
+                    module,
+                    body,
+                    text.len() as u64,
+                    deadline,
+                    wall_limit,
+                    account,
+                    &mut work,
+                )?;
+                owned.push(text.to_string());
+            }
+            std::sync::Arc::from(owned)
+        };
+        selection.material_paths = material_paths;
+        selection.material_texts = material_texts;
+        selection.node_material = body_secret
+            || selection
+                .result_paths
+                .iter()
+                .any(|result| profile.path_is_secret(result));
+    }
+    seeds.replace_match_selections(selections);
+    Ok(())
 }
 
 /// True when a rendered value carries structural material that is not
@@ -3402,13 +3911,18 @@ impl Engine {
     pub fn evaluate(&self, module: &Module) -> Result<(Value, Vec<Diagnostic>), EvalError> {
         // LANG-F-004: verifying an envelope's taint claim needs the same
         // material set every export uses, including copies of plain locator
-        // values and computed runtime secrets. Collect seeds only when the
-        // document makes a claim, so ordinary evaluation pays nothing.
+        // values and computed runtime secrets. L-P23 also needs the seeds
+        // observed so far at arm selection: without them a runtime-only
+        // secret could reach the member comparison.
         if matches!(
             crate::envelope::sender_taint(module),
             crate::envelope::TaintClaim::Claim(_)
         ) || module.mode == Mode::Data
             || !module.patches.is_empty()
+            || module
+                .arena
+                .iter()
+                .any(|node| matches!(node, Node::Match { .. }))
         {
             let mut seeds = SecretRedactor::new();
             return self.evaluate_inner(module, None, None, Some(&mut seeds));
@@ -3442,7 +3956,7 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<DemandOutcome, EvalError> {
-        let (closure, effective_demand, fallback) = self.demand_closure(module, demand);
+        let (closure, effective_demand, fallback) = self.demand_closure(module, demand)?;
         // Seed collection mirrors `evaluate`: a plain Config document
         // pays nothing, while a taint claim, Data mode, or a patch set
         // needs the runtime seeds to redact its own diagnostics.
@@ -3450,7 +3964,11 @@ impl Engine {
             crate::envelope::sender_taint(module),
             crate::envelope::TaintClaim::Claim(_)
         ) || module.mode == Mode::Data
-            || !module.patches.is_empty();
+            || !module.patches.is_empty()
+            || module
+                .arena
+                .iter()
+                .any(|node| matches!(node, Node::Match { .. }));
         let mut seeds = SecretRedactor::new();
         let mut charge = ChargeReport { total: 0, limit: 0 };
         let seed_opt = needs_seeds.then_some(&mut seeds);
@@ -3481,7 +3999,7 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<DemandOutcome, EvalError> {
-        let (closure, effective_demand, fallback) = self.demand_closure(module, demand);
+        let (closure, effective_demand, fallback) = self.demand_closure(module, demand)?;
         let mut seeds = SecretRedactor::new();
         let mut charge = ChargeReport { total: 0, limit: 0 };
         let (value, mut diagnostics, expanded) = self.evaluate_inner_demanded(
@@ -3536,7 +4054,7 @@ impl Engine {
         &self,
         module: &Module,
         demand: &Demand,
-    ) -> (Closure, Demand, Option<Diagnostic>) {
+    ) -> Result<(Closure, Demand, Option<Diagnostic>), EvalError> {
         // L-P12: a comprehension expands inside the walk, after this
         // closure was sized against the authored arena. A cone's closure
         // bit-vector would then be too small for the materialised node ids,
@@ -3545,18 +4063,30 @@ impl Engine {
         // correctness over pruning for the rare document with a
         // comprehension.
         if crate::desugar::has_comprehension(module) {
-            return (Closure::All, Demand::All, None);
+            return Ok((Closure::All, Demand::All, None));
         }
         match demand {
-            Demand::All => (Closure::all(), Demand::All, None),
-            Demand::Cone(path) => match demand::cone_closure(module, path) {
-                Some(closure) => (closure, Demand::Cone(path.clone()), None),
-                None => (
-                    Closure::All,
-                    Demand::All,
-                    Some(Self::demand_fallback_diagnostic(module, path)),
-                ),
-            },
+            Demand::All => Ok((Closure::all(), Demand::All, None)),
+            Demand::Cone(path) => {
+                let deadline = self.budget.wall_deadline();
+                let wall_limit = if self.budget.max_wall_ms == 0 {
+                    Budget::default().max_wall_ms
+                } else {
+                    self.budget.max_wall_ms
+                };
+                let tick_limit = (module.arena.len() as u64)
+                    .saturating_mul(128)
+                    .max(1_000_000);
+                match demand::cone_closure_budgeted(module, path, deadline, wall_limit, tick_limit)?
+                {
+                    Some(closure) => Ok((closure, Demand::Cone(path.clone()), None)),
+                    None => Ok((
+                        Closure::All,
+                        Demand::All,
+                        Some(Self::demand_fallback_diagnostic(module, path)),
+                    )),
+                }
+            }
         }
     }
 
@@ -3604,13 +4134,21 @@ impl Engine {
         &self,
         module: &Module,
     ) -> Result<(Value, Vec<Diagnostic>), EvalError> {
+        // L-P23: the repair planner must see the same runtime secret
+        // verdict as an ordinary eval, so a Match walk gets seed
+        // collection even on this unvalidated snapshot path.
+        let has_match = module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Match { .. }));
+        let mut seeds = SecretRedactor::new();
         self.evaluate_walk(
             module,
             &Closure::all(),
             WalkChannels {
                 memo: None,
                 steps: None,
-                seeds: None,
+                seeds: has_match.then_some(&mut seeds),
                 validate: false,
                 charge: None,
             },
@@ -4013,7 +4551,15 @@ impl Engine {
         // overflows the stack on a long chain (a crafted document with
         // ~950 aliases killed the process). `toposort` is iterative and
         // reports the same cycle, so use it directly.
-        let order = toposort(&module.graph, None).map_err(|_| EvalError::CycleDetected)?;
+        let order = if module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Match { .. }))
+        {
+            match_aware_topological_order(module).ok_or(EvalError::CycleDetected)?
+        } else {
+            toposort(&module.graph, None).map_err(|_| EvalError::CycleDetected)?
+        };
         // Budgets next: fail fast on monsters before any real work.
         check_static_budgets(module, &budget)?;
         // Structural secret material: locator subtrees plus every node
@@ -4048,7 +4594,7 @@ impl Engine {
                 Node::Binary {
                     op: BinOp::Add | BinOp::Eq | BinOp::Ne,
                     ..
-                }
+                } | Node::Match { .. }
             )))
         // Absorb the engine's environment: a material env value copied
         // into a plain literal must be flagged wherever it surfaces, so
@@ -4149,6 +4695,25 @@ impl Engine {
         // (recomputed by `progressive_warnings` on the abort path).
         let (dp_total, dp_bounds, _dp_depth, _dp_max_depth) =
             check_dp_bounds(module, &order, &budget)?;
+        // L-P23 step 12: the whole-arena static match check runs after
+        // X003/X006 and before any runtime arm evaluation or schema
+        // validation. E061 (comprehension expansion above) precedes it.
+        let match_plans = if module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Match { .. }))
+        {
+            Some(crate::match_check::check_matches(
+                module,
+                secret_profile
+                    .as_ref()
+                    .expect("Match forces the pre-check profile"),
+                deadline,
+                budget.max_wall_ms,
+            )?)
+        } else {
+            None
+        };
         // The printed total must not vary with a secret's length (C2). The
         // unclamped DP seed counts a material `Literal(String)` as `1 + len`,
         // and the runtime arms add `len` again, so the report would leak the
@@ -4249,6 +4814,25 @@ impl Engine {
         let recording = crate::unify::is_recording();
         let provenance_paths =
             (recording || secret_profile.is_some()).then(|| module.value_paths());
+        // L-P23 records every Match result path. Build the node→paths index
+        // once per Match-containing evaluation, so each Match clones only
+        // its own result paths instead of scanning the whole map.
+        let has_match = module
+            .arena
+            .iter()
+            .any(|node| matches!(node, Node::Match { .. }));
+        let mut match_result_paths: HashMap<NodeId, Vec<String>> = HashMap::new();
+        if has_match {
+            for (id, path) in module.value_paths() {
+                match_result_paths.entry(id).or_default().push(path);
+            }
+            for paths in match_result_paths.values_mut() {
+                paths.sort();
+            }
+        }
+        // Runtime seed text is merged into the Match guard lazily; the
+        // high-water mark makes each newly inserted text merge once.
+        let mut seeded_values = 0usize;
         // One salt per evaluation for tainted blob identities (LANG-C-010):
         // derived from the document so it is reproducible, or the host's
         // explicit value.
@@ -4316,6 +4900,11 @@ impl Engine {
         // Whether a node still renders through a benign export path is
         // a property of the post-transform profile; no separate walk is
         // needed (and a pre-transform walk would miss overridden slots).
+        // The runtime Match guard uses this same walk profile, so it sees
+        // the environment snapshot, lazy-fallback pins, and static text
+        // that the pre-check profile absorbed. Rebuilding a fresh
+        // for_engine profile here would lose that context.
+        let mut runtime_profile = secret_profile.clone();
         // Evaluated values of sensitive nodes, so a container step can
         // redact the same bytes even though the container itself is
         // not Secret-kinded (topological order means children are
@@ -4489,14 +5078,28 @@ impl Engine {
                                     let structural = profile.node_is_secret(node_id);
                                     let path_material = profile.node_is_path_material(node_id)
                                         && !profile.node_is_export_visible(node_id);
-                                    if structural || path_material {
-                                        let text = match &value {
-                                            Value::Secret(text) => Some(text.to_string()),
-                                            Value::String(text) => Some(text.clone()),
-                                            _ => None,
-                                        };
-                                        if let Some(text) = text {
-                                            if structural || text.len() >= 4 {
+                                    let runtime_secret = runtime_secret_flag(&value);
+                                    if structural || path_material || runtime_secret {
+                                        match &value {
+                                            Value::Secret(text) => {
+                                                out.insert(text.to_string());
+                                            }
+                                            Value::String(text)
+                                                if structural
+                                                    || runtime_secret
+                                                    || text.len() >= 4 =>
+                                            {
+                                                out.insert(text.clone());
+                                            }
+                                            _ => {}
+                                        }
+                                        if runtime_secret {
+                                            let mut secret_texts = Vec::new();
+                                            crate::secret::collect_value_secret_texts(
+                                                &value,
+                                                &mut secret_texts,
+                                            );
+                                            for text in secret_texts {
                                                 out.insert(text);
                                             }
                                         }
@@ -4805,32 +5408,162 @@ impl Engine {
                         .get(id)
                         .copied()
                         .unwrap_or_else(|| actual_sizes.get(id.0 as usize).copied().unwrap_or(0));
-                    if actual > 0 {
-                        let bound = dp_bounds.get(id.0 as usize).copied().unwrap_or(1);
-                        let clone = actual.saturating_sub(bound);
-                        account.charge_scoped(
-                            module,
-                            Some(node_id),
-                            clone,
-                            report_amount(
-                                has_material,
-                                &reported_sizes,
-                                &report_bounds,
-                                id.0 as usize,
-                                clone,
-                            ),
-                        )?;
-                    }
-                    if !self.taint_probe {
-                        if let Some(Value::Blob {
-                            payload: Some(bytes),
-                            ..
-                        }) = values.get(id)
-                        {
-                            account.charge(module, Some(node_id), bytes.len() as u64)?;
+                    let bound = dp_bounds.get(id.0 as usize).copied().unwrap_or(1);
+                    let report = report_amount(
+                        has_material,
+                        &reported_sizes,
+                        &report_bounds,
+                        id.0 as usize,
+                        actual.saturating_sub(bound),
+                    );
+                    let mut charge = crate::match_check::CloneCharge {
+                        module,
+                        account: &mut account,
+                        actual,
+                        dp_bound: bound,
+                        report,
+                        taint_probe: self.taint_probe,
+                        clone_node: node_id,
+                    };
+                    crate::match_check::charge_clone(&mut charge, values.get(id))?;
+                    values.get(id).cloned().unwrap_or(Value::Null)
+                }
+
+                // L-P23: every arm was evaluated and charged in the one
+                // topological walk. Selection borrows those values and
+                // only the selected clone is charged, through the same
+                // helper as Ref.
+                Node::Match {
+                    path,
+                    scrutinee,
+                    arms,
+                } => {
+                    let plan = match_plans
+                        .as_ref()
+                        .and_then(|plans| crate::match_check::plan_for(plans, node_id))
+                        .ok_or(EvalError::MissingNode(node_id))?;
+                    let authored_path = path.join(".");
+                    // Borrow the scrutinee through guard and selection;
+                    // a large enum-member string must not be cloned once
+                    // per Match without a charge.
+                    let scrutinee_value = values.get(scrutinee);
+                    let mut ctx = crate::match_check::MatchEvalContext {
+                        match_id: node_id,
+                        authored_path: &authored_path,
+                        span: module.node_spans.get(&node_id).cloned(),
+                        file: module.node_files.get(&node_id).cloned(),
+                        scrutinee_secret: false,
+                        predicate_scope: false,
+                    };
+                    // L-P23: the runtime guard uses the walk's own profile,
+                    // which already absorbed the environment, lazy
+                    // fallback pins and static text. Merge only seed text
+                    // inserted since the previous Match; a growing seed
+                    // set is copied once per change, not once per Match.
+                    if let Some(profile) = runtime_profile.as_mut() {
+                        if let Some(seeds) = seeds.as_deref() {
+                            let current = seeds.len();
+                            if current != seeded_values {
+                                seeded_values = profile.absorb_seed_text_from(seeds, seeded_values);
+                            }
                         }
                     }
-                    values.get(id).cloned().unwrap_or(Value::Null)
+                    let runtime_profile = runtime_profile
+                        .as_ref()
+                        .expect("Match forces the pre-check profile");
+                    ctx.scrutinee_secret = crate::match_check::scrutinee_is_secret(
+                        runtime_profile,
+                        module,
+                        Some(plan),
+                        module.root,
+                        module.schema,
+                        path,
+                        &authored_path,
+                        scrutinee_value,
+                    );
+                    let selected_value = crate::match_check::evaluate_match_selection(
+                        &ctx,
+                        scrutinee_value,
+                        arms,
+                        runtime_profile,
+                        &mut account,
+                        |body, _| match values.get(&body) {
+                            // Main adapter: the topological walk already
+                            // produced and charged every arm value. The
+                            // helper only borrows them for selection.
+                            Some(value) => Ok(Some(Cow::Borrowed(value))),
+                            // Main-evaluator semantics: a missing arm value
+                            // is S003 for every arm, even a non-selected one.
+                            None => Err(EvalError::MissingNode(body)),
+                        },
+                    )?;
+                    let selected_index = match scrutinee_value {
+                        Some(Value::String(text)) => {
+                            crate::match_check::selected_arm_index(Some(plan), arms, text)
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or(0);
+                    let selected_body = arms
+                        .get(selected_index)
+                        .map(|arm| arm.body)
+                        .unwrap_or(node_id);
+                    let selected_value = match selected_value {
+                        Some(Cow::Borrowed(value)) => std::borrow::Cow::Borrowed(value),
+                        Some(Cow::Owned(value)) => std::borrow::Cow::Owned(value),
+                        None => return Err(EvalError::MissingNode(selected_body)),
+                    };
+                    // L-P23: the walk knows which arm won. Carry that
+                    // runtime fact in the seed channel; the post-walk
+                    // finalization pass computes its material shape once
+                    // for every selected arm.
+                    if let Some(out) = seeds.as_deref_mut() {
+                        let result_paths = match_result_paths
+                            .get(&node_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        out.record_match_selection(crate::secret::MatchSelection {
+                            match_id: node_id,
+                            body: selected_body,
+                            material_paths: std::sync::Arc::from(Vec::<String>::new()),
+                            result_paths,
+                            material_texts: std::sync::Arc::from(Vec::<String>::new()),
+                            node_material: false,
+                        });
+                    }
+                    let actual = actuals
+                        .get(&selected_body)
+                        .copied()
+                        .or_else(|| actual_sizes.get(selected_body.0 as usize).copied())
+                        .unwrap_or(0);
+                    let bound = dp_bounds
+                        .get(selected_body.0 as usize)
+                        .copied()
+                        .unwrap_or(1);
+                    let report = report_amount(
+                        has_material,
+                        &reported_sizes,
+                        &report_bounds,
+                        selected_body.0 as usize,
+                        actual.saturating_sub(bound),
+                    );
+                    let mut charge = crate::match_check::CloneCharge {
+                        module,
+                        account: &mut account,
+                        actual,
+                        dp_bound: bound,
+                        report,
+                        taint_probe: self.taint_probe,
+                        clone_node: node_id,
+                    };
+                    match selected_value {
+                        std::borrow::Cow::Borrowed(value) => {
+                            crate::match_check::clone_ref_with_charge(&mut charge, value)?
+                        }
+                        std::borrow::Cow::Owned(value) => {
+                            crate::match_check::clone_value_with_charge(charge, value)?
+                        }
+                    }
                 }
 
                 // Semantic tags are tool treatment only: transparent to the value.
@@ -5324,17 +6057,30 @@ impl Engine {
                     let structural = profile.node_is_secret(node_id);
                     let path_material = profile.node_is_path_material(node_id)
                         && !profile.node_is_export_visible(node_id);
-                    if structural || path_material {
-                        let text = match &value {
-                            Value::Secret(text) => Some(text.to_string()),
-                            Value::String(text) => Some(text.clone()),
-                            _ => None,
-                        };
-                        // A short path-material value would corrupt
-                        // unrelated strings; structural secrets of any
-                        // length still seed.
-                        if let Some(text) = text {
-                            if structural || text.len() >= 4 {
+                    // Value::Secret is material by kind even when the
+                    // static profile could not classify it (runtime-only
+                    // text). Seed it immediately so the Match guard can
+                    // see it before member comparison.
+                    let runtime_secret = runtime_secret_flag(&value);
+                    if structural || path_material || runtime_secret {
+                        match &value {
+                            Value::Secret(text) => {
+                                out.insert(text.to_string());
+                            }
+                            // A short path-material value would corrupt
+                            // unrelated strings; structural and runtime
+                            // secrets of any length still seed.
+                            Value::String(text)
+                                if structural || runtime_secret || text.len() >= 4 =>
+                            {
+                                out.insert(text.clone());
+                            }
+                            _ => {}
+                        }
+                        if runtime_secret {
+                            let mut secret_texts = Vec::new();
+                            crate::secret::collect_value_secret_texts(&value, &mut secret_texts);
+                            for text in secret_texts {
                                 out.insert(text);
                             }
                         }
@@ -5344,12 +6090,48 @@ impl Engine {
             values.insert(node_id, value);
         }
 
+        // L-P23: the walk recorded only the selected body of each Match.
+        // Now that every value exists, classify every selected arm's
+        // material shape in one pass; traces and validation consume the
+        // same records as exports.
+        if let Some(out) = seeds.as_deref_mut() {
+            if !out.match_selections().is_empty() {
+                finalize_match_material(
+                    module,
+                    &values,
+                    env_view,
+                    self.profile_override.as_deref(),
+                    self.env_fallback.is_some(),
+                    out,
+                    deadline,
+                    budget.max_wall_ms,
+                    &mut account,
+                )?;
+            }
+        }
+
         // Render the collected steps once the sensitive set is complete,
         // so evaluation order cannot leak a secret into another step.
+        // L-P23: when the walk selected Match arms, build the final
+        // rendering profile with those selections replayed. The walk's
+        // pre-selection profile cannot know that an unselected arm is
+        // not the result; the replay keeps the selected arm's material
+        // shape and the result path's own identity.
         if let Some(list) = steps {
-            let renderer = secret_profile
-                .as_ref()
-                .map(|profile| StepRenderer::new(profile, &sensitive_values));
+            let replay_profile = match (secret_profile.as_ref(), seeds.as_deref()) {
+                (Some(_), Some(seeds)) if !seeds.match_selections().is_empty() => {
+                    Some(SecretProfile::with_context(
+                        module,
+                        self.profile_override.as_deref(),
+                        Some(env_view),
+                        Some(seeds),
+                    ))
+                }
+                _ => None,
+            };
+            let render_profile = replay_profile.as_ref().or(secret_profile.as_ref());
+            let renderer =
+                render_profile.map(|profile| StepRenderer::new(profile, &sensitive_values));
             for step in pending_steps {
                 let Some(value) = values.get(&step.node_id) else {
                     continue;
@@ -5421,6 +6203,9 @@ impl Engine {
         // repair planner's value snapshot (L-P53), which needs the tree
         // while the diagnostics are exactly what it plans from.
         if validate {
+            let validation_paths = module
+                .schema
+                .map(|_| std::sync::Arc::new(module.value_paths()));
             self.validate_schema(
                 module,
                 &values,
@@ -5432,8 +6217,14 @@ impl Engine {
                     account: &mut account,
                     material: secret_profile.as_ref(),
                     env: env_view,
+                    seeds: seeds.as_deref(),
+                    match_plans: match_plans
+                        .as_ref()
+                        .unwrap_or(&crate::match_check::MatchPlans::new()),
+                    dp_bounds: &dp_bounds,
                 },
                 demand,
+                validation_paths.as_ref(),
             )?;
             self.validate_annotations(
                 module,
@@ -5446,8 +6237,12 @@ impl Engine {
                     account: &mut account,
                     max_value_size: budget.max_value_size,
                     dp_bounds: &dp_bounds,
+                    match_plans: match_plans
+                        .as_ref()
+                        .unwrap_or(&crate::match_check::MatchPlans::new()),
                     env: env_view,
                     fallback_present: self.env_fallback.is_some(),
+                    seeds: seeds.as_deref(),
                 },
             )?;
             // L-P19: root-schema cross-field checks run after annotations,
@@ -5462,6 +6257,12 @@ impl Engine {
                 demand,
                 &mut account,
                 env_view,
+                match_plans
+                    .as_ref()
+                    .unwrap_or(&crate::match_check::MatchPlans::new()),
+                &dp_bounds,
+                seeds.as_deref(),
+                validation_paths.as_ref(),
             )?;
         }
         // LANG-F-004: the envelope's `tainted` is a sender assertion about
@@ -5771,7 +6572,21 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<SeamSuccess, SeamError> {
-        let (closure, effective_demand, fallback) = self.demand_closure(module, demand);
+        let (closure, effective_demand, fallback) = match self.demand_closure(module, demand) {
+            Ok(value) => value,
+            Err(error) => {
+                let mut diagnostics = module.diagnostics.clone();
+                diagnostics.extend(module.healing.clone());
+                diagnostics.extend(error.attached_warnings().iter().cloned());
+                return Err(SeamError {
+                    error,
+                    module: module.clone(),
+                    engine: self.clone(),
+                    diagnostics,
+                    seeds: crate::secret::SecretRedactor::new(),
+                });
+            }
+        };
         let layer_owner = crate::layers::begin_owner();
         let merge_owner = crate::unify::begin_recording_owner();
         let mut seeds = crate::secret::SecretRedactor::new();
@@ -5837,7 +6652,7 @@ impl Engine {
         ),
         EvalError,
     > {
-        let (closure, _, fallback) = self.demand_closure(module, demand);
+        let (closure, _, fallback) = self.demand_closure(module, demand)?;
         let layer_owner = crate::layers::begin_owner();
         let merge_owner = crate::unify::begin_recording_owner();
         let mut seeds = crate::secret::SecretRedactor::new();

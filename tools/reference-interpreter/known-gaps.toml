@@ -27,3 +27,29 @@ gap = "P37-N4"
 [[blocked]]
 id = "0144-contract-nested-closed"
 gap = "P37-N4"
+
+# P37-N5..N9 (open, L-P23): the oracle has no `match` expression
+# grammar, resolver, or evaluator. Each case parses to E002/W001/W015
+# (no value) in both oracle modes while the Rust reference pins the
+# E055/value semantics. The Rust reference is the behavior of record;
+# these cases stay gap-blocked until the oracle grows Match support.
+
+[[blocked]]
+id = "0146-match-exhaustive"
+gap = "P37-N5"
+
+[[blocked]]
+id = "0147-match-missing-arm"
+gap = "P37-N6"
+
+[[blocked]]
+id = "0148-match-eager-arm"
+gap = "P37-N7"
+
+[[blocked]]
+id = "0149-match-secret-arm"
+gap = "P37-N8"
+
+[[blocked]]
+id = "0150-match-secret-scrutinee"
+gap = "P37-N9"

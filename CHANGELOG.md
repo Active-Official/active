@@ -10,6 +10,27 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P23: exhaustive `match` lands as one expression form,
+  `match <dotted-path> { "member" => expr, _ => expr }`. `match` stays a
+  contextual identifier (no keyword), so existing key/identifier forms are
+  unchanged. The scrutinee is resolved in lockstep through document and
+  schema; an enum or all-enum `OneOf` supplies the member set; duplicate
+  arms, misplaced wildcards, and missing members are refused as E055, with
+  the closed thirteen-message set. Every arm is evaluated eagerly, so a
+  non-selected arm's diagnostics and charges are never hidden; the selected
+  arm's already-evaluated value is returned and its clone charged by the
+  `Ref` rule. A secret scrutinee (structural or runtime) is refused before
+  any member comparison, and a profile/patch that could rewrite the
+  scrutinee, result, or arm dependency is refused conservatively as
+  unstable. The static check is whole-arena and runs once per evaluation
+  before schema validation, fatal in strict and resilient modes, and
+  inherited by eval, active check, FFI, WASM, LSP, and schema-form
+  extraction. The schema form rises to version 4 when a Match is actually
+  encoded; a Match in a check predicate is source-only. Conformance vectors
+  0146-0150 pin clean selection, the missing-member refusal, an eager
+  non-selected-arm T001, a clean secret arm, and the secret-scrutinee
+  refusal.
+
 - L-P22: gradual typing lands as per-table contracts. A reserved
   `contract = Table { ... }` entry inside any schema table attaches an
   additional schema that projects onto the keys it declares: it never

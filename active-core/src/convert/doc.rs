@@ -28,7 +28,11 @@ pub struct DocItem {
 /// evaluated value tree, enriched with schema data, annotations,
 /// and attached comments.
 pub fn collect_items(module: &Module, value: &Value) -> Vec<DocItem> {
-    let profile = crate::secret::SecretProfile::analyze(module);
+    // The public convenience API has no seed channel. Keep Match
+    // results conservative here: the engine path supplies the exact
+    // selected-arm replay through `collect_items_with_profile`.
+    let mut profile = crate::secret::SecretProfile::analyze(module);
+    profile.mark_match_results_conservative(module);
     collect_items_with_profile(module, value, &profile)
 }
 

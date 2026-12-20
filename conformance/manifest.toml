@@ -1081,3 +1081,28 @@ kind = "clean"
 [[pins]]
 id = "0145-contract-merge-conjoin"
 reason = "include-loader callback absent from shim v1 (F-016 native only)"
+
+[[cases]]
+id = "0146-match-exhaustive"
+file = "cases/0146-match-exhaustive.active"
+kind = "clean"
+
+[[cases]]
+id = "0147-match-missing-arm"
+file = "cases/0147-match-missing-arm.active"
+kind = "refused"
+
+[[cases]]
+id = "0148-match-eager-arm"
+file = "cases/0148-match-eager-arm.active"
+kind = "refused"
+
+[[cases]]
+id = "0149-match-secret-arm"
+file = "cases/0149-match-secret-arm.active"
+kind = "clean"
+
+[[cases]]
+id = "0150-match-secret-scrutinee"
+file = "cases/0150-match-secret-scrutinee.active"
+kind = "refused"

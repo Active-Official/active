@@ -22,6 +22,7 @@ pub mod ir;
 pub mod layers;
 pub mod lineage;
 pub mod lint;
+pub(crate) mod match_check;
 pub mod parser;
 pub mod provenance;
 pub mod query;
@@ -47,8 +48,8 @@ pub use eval::{
 };
 pub use ir::{
     Annotation, AnnotationKind, Attachment, BinOp, Contract, DependsOn, IncludeStmt, InterpPart,
-    Mode, Module, Node, NodeId, Origin, PatchOp, SchemaField, SchemaMeta, SemanticTag, Style,
-    TriviaComment, UnOp, Value,
+    MatchArm, Mode, Module, Node, NodeId, Origin, PatchOp, SchemaField, SchemaMeta, SemanticTag,
+    Style, TriviaComment, UnOp, Value,
 };
 pub use lineage::{
     assemble_lineage, lineage_output_within_ceiling, prepare_lineage, render_lineage_json,

@@ -2097,6 +2097,135 @@ fn incremental_seeds_cover_memo_hits() {
 }
 
 #[test]
+fn a_memo_hit_seeds_a_literal_secret_value() {
+    // Round-5 M3: `Value::Secret` is material by kind even when no
+    // `secret(...)` node exists. A memo-served literal secret must seed
+    // exactly like the cold path, or a warm export leaks its plaintext
+    // copy while a cold export redacts it.
+    let mut m = parse(
+        "schema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = \"xxabcdxx\"\n",
+        "memo-literal-secret",
+    )
+    .expect("parse");
+    let root = m.root.expect("root");
+    let literal = m.add_node(active_core::Node::Literal(active_core::Value::Secret(
+        zeroize::Zeroizing::new("abcd".to_string()),
+    )));
+    // Round-10 medium: a host-built literal table/array can nest a
+    // Value::Secret next to a plaintext copy; both cold and memo-hit
+    // seeding must collect the nested secret text.
+    let mut nested = indexmap::IndexMap::new();
+    nested.insert(
+        "s".to_string(),
+        active_core::Value::Secret(zeroize::Zeroizing::new("abcd".to_string())),
+    );
+    nested.insert(
+        "copy".to_string(),
+        active_core::Value::String("xxabcdxx".to_string()),
+    );
+    let nested_literal = m.add_node(active_core::Node::Literal(active_core::Value::Table(
+        nested,
+    )));
+    let array_literal = m.add_node(active_core::Node::Literal(active_core::Value::Array(vec![
+        active_core::Value::Secret(zeroize::Zeroizing::new("abcd".to_string())),
+        active_core::Value::String("xxabcdxx".to_string()),
+    ])));
+    match m.get_mut(root) {
+        Some(active_core::Node::Table { fields }) => {
+            fields.insert("hidden".to_string(), literal);
+            fields.insert("nested".to_string(), nested_literal);
+            fields.insert("arr".to_string(), array_literal);
+        }
+        _ => panic!("root"),
+    }
+    let engine = Engine::hermetic();
+    let mut memo = active_core::IncrementalMemo::default();
+    let (cold, _, cold_seeds) = engine
+        .evaluate_incremental_with_seeds(&m, &mut memo)
+        .expect("cold");
+    let (warm, _, warm_seeds) = engine
+        .evaluate_incremental_with_seeds(&m, &mut memo)
+        .expect("warm");
+    assert!(memo.last_memo_hits > 0, "the warm run must hit the memo");
+    assert_eq!(cold_seeds.len(), warm_seeds.len(), "seed cardinality");
+    assert_eq!(
+        active_core::convert::value_to_pretty_json_with(
+            &active_core::secret::SecretProfile::for_engine(&m, &engine, &cold_seeds),
+            &cold,
+        ),
+        active_core::convert::value_to_pretty_json_with(
+            &active_core::secret::SecretProfile::for_engine(&m, &engine, &warm_seeds),
+            &warm,
+        ),
+        "cold and warm exports must be byte-identical"
+    );
+    assert!(
+        warm_seeds.contains_exact("abcd"),
+        "the warm memo hit must seed the literal secret"
+    );
+    assert!(
+        cold_seeds.contains_exact("abcd"),
+        "the cold run must collect nested Value::Secret text"
+    );
+    let warm_json = active_core::convert::value_to_pretty_json_with(
+        &active_core::secret::SecretProfile::for_engine(&m, &engine, &warm_seeds),
+        &warm,
+    );
+    let warm_json: serde_json::Value = serde_json::from_str(&warm_json).expect("json");
+    assert_eq!(warm_json["hidden"], "***SECRET***");
+    assert_eq!(warm_json["code"], "xx***SECRET***xx");
+    assert_eq!(warm_json["nested"]["s"], "***SECRET***");
+    assert_eq!(warm_json["nested"]["copy"], "xx***SECRET***xx");
+    assert_eq!(warm_json["arr"][0], "***SECRET***");
+    assert_eq!(warm_json["arr"][1], "xx***SECRET***xx");
+    assert!(!warm_json.to_string().contains("abcd"), "{warm_json}");
+
+    // Round-11 low: a 1-3 byte nested secret is exact-only in the
+    // substring redactor; a benign root string containing that byte
+    // sequence must stay unchanged while the exact copy redacts.
+    let mut small = parse(
+        "schema = { state = Enum(\"idle\") }\nstate = \"idle\"\n",
+        "memo-short-nested-secret",
+    )
+    .expect("parse");
+    let small_root = small.root.expect("root");
+    let mut small_nested = indexmap::IndexMap::new();
+    small_nested.insert(
+        "s".to_string(),
+        active_core::Value::Secret(zeroize::Zeroizing::new("ab".to_string())),
+    );
+    let small_nested_node = small.add_node(active_core::Node::Literal(active_core::Value::Table(
+        small_nested,
+    )));
+    let small_copy = small.add_node(active_core::Node::Literal(active_core::Value::String(
+        "xaby".to_string(),
+    )));
+    let small_exact = small.add_node(active_core::Node::Literal(active_core::Value::String(
+        "ab".to_string(),
+    )));
+    match small.get_mut(small_root) {
+        Some(active_core::Node::Table { fields }) => {
+            fields.insert("nested".to_string(), small_nested_node);
+            fields.insert("copy".to_string(), small_copy);
+            fields.insert("exact".to_string(), small_exact);
+        }
+        _ => panic!("root"),
+    }
+    let small_engine = Engine::hermetic();
+    let (small_value, _, small_seeds) = small_engine
+        .evaluate_with_seeds(&small)
+        .expect("evaluate small nested secret");
+    let small_json = active_core::convert::value_to_pretty_json_with(
+        &active_core::secret::SecretProfile::for_engine(&small, &small_engine, &small_seeds),
+        &small_value,
+    );
+    let small_json: serde_json::Value = serde_json::from_str(&small_json).expect("json");
+    assert_eq!(small_json["nested"]["s"], "***SECRET***", "{small_json}");
+    assert_eq!(small_json["copy"], "xaby", "{small_json}");
+    assert_eq!(small_json["exact"], "***SECRET***", "{small_json}");
+}
+
+#[test]
 fn profile_override_of_the_benign_slot_still_seeds() {
     // Review 58: the pre-transform "visible in its own slot" node can be
     // overridden; its text is then material everywhere.
@@ -3158,6 +3287,32 @@ fn a_short_structural_secret_never_rewrites_unrelated_text() {
     let json = active_core::convert::value_to_pretty_json_with(&profile, &value);
     assert!(json.contains("\"***SECRET***\""), "{json}");
     assert!(!json.contains("\"copy\": \"a\""), "{json}");
+}
+
+#[test]
+fn a_short_profile_fallback_secret_does_not_rewrite_unrelated_text() {
+    // Review round 12: a profile material path rewrites a secret to a
+    // short plain value. The fallback-path seeding must keep that short
+    // text exact-only, just like structural literal seeding: copies of
+    // the whole value redact, unrelated strings stay intact.
+    let src = "active_profile = \"p\"\nl = \"ab\"\na = secret(l)\nprofile \"p\" { a = l }\nok = \"xaby\"\nwhole = \"ab\"\n";
+    let module = parse(src, "short-fallback").expect("parse");
+    let (value, _) = Engine::hermetic().evaluate(&module).expect("evaluate");
+    let secret = active_core::secret::SecretProfile::analyze(&module);
+    let json = active_core::convert::value_to_pretty_json_with(&secret, &value);
+    assert!(json.contains("\"ok\": \"xaby\""), "{json}");
+    assert!(!json.contains("x***SECRET***y"), "{json}");
+    assert!(!json.contains("\"whole\": \"ab\""), "{json}");
+
+    // A one-byte fallback value must not rewrite unrelated words either.
+    let one = "active_profile = \"p\"\nl = \"z\"\na = secret(l)\nprofile \"p\" { a = l }\nok = \"lazy\"\nwhole = \"z\"\n";
+    let module = parse(one, "short-fallback-one").expect("parse");
+    let (value, _) = Engine::hermetic().evaluate(&module).expect("evaluate");
+    let secret = active_core::secret::SecretProfile::analyze(&module);
+    let json = active_core::convert::value_to_pretty_json_with(&secret, &value);
+    assert!(json.contains("\"ok\": \"lazy\""), "{json}");
+    assert!(!json.contains("la***SECRET***y"), "{json}");
+    assert!(!json.contains("\"whole\": \"z\""), "{json}");
 }
 
 #[test]

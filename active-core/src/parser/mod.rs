@@ -115,6 +115,12 @@ const MAX_SCHEMA_DEPTH: usize = 64;
 /// count finite. Exceeding it is E020.
 const MAX_ONE_OF_BRANCHES: usize = 32;
 
+/// Maximum members in one `Enum(...)` (L-P23). The member list is a
+/// human/agent contract, not a generated lookup table; the bound keeps
+/// the shared Match member set (and every arm comparison) finite.
+/// Exceeding it is E020.
+const MAX_ENUM_MEMBERS: usize = 4096;
+
 /// Maximum diagnostics retained per parse. Bounds output (not input):
 /// a kilobytes-long adversarial file can otherwise emit thousands of
 /// identical errors (megabytes of stderr, an LSP publish storm per
@@ -758,6 +764,7 @@ fn parse_recovering_impl(
         secret_literals: crate::secret::SecretRedactor::new(),
         ident_scopes: Vec::new(),
         binder_occurrences: std::collections::HashSet::new(),
+        match_scrutinee_nodes: std::collections::HashSet::new(),
         ref_spellings: std::collections::HashMap::new(),
         parent_field_scopes: Vec::new(),
         depth: 0,
@@ -843,6 +850,7 @@ fn parse_recovering_impl(
     };
     parser.module.mixed_syntax = parser.brace_tables > 0 && parser.indent_tables > 0;
     parser.build_graph();
+    parser.module.resolved_spellings = std::mem::take(&mut parser.ref_spellings);
     parser.record_include_sources();
     // Shared diagnostic budget: make any truncation visible in the
     // retained set (LANG-A-001/A-901), after every channel has merged.
@@ -1313,6 +1321,11 @@ struct Parser {
     /// (L-P12), so `resolve_sibling_refs` leaves these as `Ident` for the
     /// desugar pass instead of rewriting them to `Ref`.
     binder_occurrences: std::collections::HashSet<NodeId>,
+    /// Node ids of the root-anchored scrutinee Idents of `Node::Match`
+    /// (L-P23). The generic graph-build Ident arm must not resolve these
+    /// through bindings or sibling scopes; the Match arm resolves them
+    /// against the document root exactly once.
+    match_scrutinee_nodes: std::collections::HashSet<NodeId>,
     /// The authored spelling of each `Ident` the parser rewrote to a `Ref`
     /// (L-P12). A bare `x` and a dotted `a.x` both become `Ref` nodes, but a
     /// comprehension binder shadows only the former; without the spelling a
@@ -6022,6 +6035,7 @@ impl Parser {
             secret_literals: crate::secret::SecretRedactor::new(),
             ident_scopes: self.ident_scopes.clone(),
             binder_occurrences: self.binder_occurrences.clone(),
+            match_scrutinee_nodes: self.match_scrutinee_nodes.clone(),
             ref_spellings: self.ref_spellings.clone(),
             parent_field_scopes: self.parent_field_scopes.clone(),
             depth: self.depth,
@@ -6165,6 +6179,8 @@ impl Parser {
         }
         self.binder_occurrences
             .extend(std::mem::take(&mut sub.binder_occurrences));
+        self.match_scrutinee_nodes
+            .extend(std::mem::take(&mut sub.match_scrutinee_nodes));
         self.ref_spellings
             .extend(std::mem::take(&mut sub.ref_spellings));
         Some(id)
@@ -6493,6 +6509,207 @@ impl Parser {
     // Primary expressions
     // ------------------------------------------------------------------
 
+    /// True when the tokens after `match` form a dotted path followed by
+    /// `{`, so `match` begins the L-P23 match primary. Preserves every
+    /// ordinary identifier spelling, including the comprehension element
+    /// `[match for x in S]`, where `for` is a contextual clause starter
+    /// and not a scrutinee path.
+    fn match_starts_expression(&self) -> bool {
+        let path_ahead = || {
+            let mut index = 1usize;
+            loop {
+                if !matches!(self.peek_kind_at(index), TokenKind::Ident) {
+                    return false;
+                }
+                index += 1;
+                if matches!(self.peek_kind_at(index), TokenKind::Dot) {
+                    index += 1;
+                    continue;
+                }
+                return matches!(self.peek_kind_at(index), TokenKind::LBrace);
+            }
+        };
+        if let Some(next) = self.peek_at(1) {
+            if matches!(next.kind, TokenKind::Ident) {
+                // Any identifier after `match` is a Match scrutinee only
+                // when the complete dotted path is followed by `{`.
+                // `a = match b` keeps its ordinary identifier reading and
+                // `[match for x in S]` keeps `for` as a clause starter.
+                return path_ahead();
+            }
+        }
+        // A non-identifier scrutinee is still a Match primary when the
+        // next token starts an expression shape (`match "x"`, `match
+        // arr[0]`, `match { ... }`); it is refused as E002 by
+        // parse_match_expr. Only continuations of the plain identifier
+        // keep their old meaning.
+        !matches!(
+            self.peek_kind_at(1),
+            TokenKind::Newline
+                | TokenKind::Eof
+                | TokenKind::Assign
+                | TokenKind::Dot
+                | TokenKind::Comma
+                | TokenKind::RParen
+                | TokenKind::RBrace
+                | TokenKind::RBracket
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::EqEq
+                | TokenKind::NotEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
+                | TokenKind::Bang
+                | TokenKind::QuestionColon
+        )
+    }
+
+    /// Parse `match <dotted-path> { pattern => expr, ... }` after the
+    /// `match` identifier has been recognised. Empty arm blocks parse; the
+    /// static check reports their uncovered members (E055 message 4).
+    fn parse_match_expr(&mut self, match_tok: &Token) -> NodeId {
+        self.bump(); // `match`
+        let mut path: Vec<String> = Vec::new();
+        let first = self.peek().clone();
+        if !matches!(first.kind, TokenKind::Ident) {
+            self.error_at(
+                "E002",
+                "match scrutinee must be a dotted identifier path",
+                &first,
+            );
+            return self.add_spanned(Node::Literal(Value::Null), match_tok);
+        }
+        self.bump();
+        path.push(first.text.clone());
+        while matches!(self.peek_kind(), TokenKind::Dot) {
+            self.bump();
+            let segment = self.peek().clone();
+            if !matches!(segment.kind, TokenKind::Ident) {
+                self.error_at(
+                    "E002",
+                    "match scrutinee must be a dotted identifier path",
+                    &segment,
+                );
+                break;
+            }
+            self.bump();
+            path.push(segment.text.clone());
+            if path.len() > crate::ir::MAX_MATCH_PATH_SEGMENTS {
+                self.error_at(
+                    "E011",
+                    format!(
+                        "maximum match scrutinee path depth ({}) exceeded: {} segments",
+                        crate::ir::MAX_MATCH_PATH_SEGMENTS,
+                        path.len()
+                    ),
+                    &segment,
+                );
+                return self.add_spanned(Node::Literal(Value::Null), match_tok);
+            }
+        }
+        if !matches!(self.peek_kind(), TokenKind::LBrace) {
+            let found = self.peek().clone();
+            self.error_at("E002", "expected `{` after the match scrutinee", &found);
+            return self.add_spanned(Node::Literal(Value::Null), match_tok);
+        }
+        self.bump(); // `{`
+        let scrutinee = self.add_spanned(Node::Ident(path.join(".")), match_tok);
+        self.match_scrutinee_nodes.insert(scrutinee);
+        let mut arms: Vec<crate::ir::MatchArm> = Vec::new();
+        loop {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                break;
+            }
+            let pattern_tok = self.peek().clone();
+            let member = match &pattern_tok.kind {
+                TokenKind::String(_) => {
+                    if pattern_tok.text.contains("${") {
+                        self.error_at(
+                            "E002",
+                            "match arm pattern must be a string literal",
+                            &pattern_tok,
+                        );
+                        self.bump();
+                        continue;
+                    }
+                    self.bump();
+                    let marks = Self::sentinel_marks(&pattern_tok.text, &pattern_tok.kind);
+                    let mut text = String::new();
+                    for (index, ch) in pattern_tok.text.chars().enumerate() {
+                        text.push(Self::render_char(ch, marks.get(index) == Some(&true)));
+                    }
+                    Some(text)
+                }
+                TokenKind::Ident if pattern_tok.text == "_" => {
+                    self.bump();
+                    None
+                }
+                _ => {
+                    self.error_at(
+                        "E002",
+                        "match arm pattern must be a string literal or `_`",
+                        &pattern_tok,
+                    );
+                    self.bump();
+                    continue;
+                }
+            };
+            self.skip_newlines();
+            let arrow = self.peek().clone();
+            if !matches!(arrow.kind, TokenKind::Assign) {
+                self.error_at("E002", "expected `=>` after the match pattern", &arrow);
+                continue;
+            }
+            self.bump();
+            let gt = self.peek().clone();
+            if !matches!(gt.kind, TokenKind::Gt) {
+                self.error_at("E002", "expected `=>` after the match pattern", &gt);
+                continue;
+            }
+            self.bump();
+            self.skip_newlines();
+            let body = self.parse_expression();
+            let span = Some(crate::diag::Span {
+                line: pattern_tok.line,
+                column: pattern_tok.col,
+                end_line: pattern_tok.end_line,
+                end_column: pattern_tok.end_col,
+            });
+            arms.push(crate::ir::MatchArm { member, body, span });
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                break;
+            }
+            let found = self.peek().clone();
+            self.error_at("E002", "expected `,` between match arms", &found);
+        }
+        let close = self.expect(TokenKind::RBrace);
+        let mut covered = match_tok.clone();
+        if let Some(close) = close {
+            covered.end_line = close.end_line;
+            covered.end_col = close.end_col;
+        }
+        self.add_spanned(
+            crate::ir::Node::Match {
+                path,
+                scrutinee,
+                arms,
+            },
+            &covered,
+        )
+    }
+
     fn parse_primary(&mut self) -> NodeId {
         let tok = self.peek().clone();
         match &tok.kind {
@@ -6791,6 +7008,13 @@ impl Parser {
             }
 
             TokenKind::Ident => {
+                // L-P23: `match` is a contextual primary. It is an
+                // expression only when the next token can begin a dotted
+                // scrutinee and an arm block; every other spelling keeps
+                // its ordinary identifier meaning.
+                if tok.text == "match" && self.match_starts_expression() {
+                    return self.parse_match_expr(&tok);
+                }
                 self.bump();
                 // Dotted member access (LANG-A-002): `server.port` reads a
                 // key from a named table. The whole path becomes one Ident
@@ -7900,6 +8124,7 @@ impl Parser {
                 return self.fallback_schema_field(&tok);
             }
             let mut values = Vec::new();
+            let mut enum_cap_reported = false;
             let mut deprecated: Option<String> = None;
             let mut field = SchemaField {
                 typ: ActiveType::Enum(Vec::new()),
@@ -7931,6 +8156,17 @@ impl Parser {
                     }
                     TokenKind::String(_) | TokenKind::SingleString => {
                         let v = self.bump();
+                        if values.len() >= MAX_ENUM_MEMBERS {
+                            if !enum_cap_reported {
+                                self.error_at(
+                                    "E020",
+                                    format!("Enum supports at most {MAX_ENUM_MEMBERS} members"),
+                                    &v,
+                                );
+                                enum_cap_reported = true;
+                            }
+                            continue;
+                        }
                         values.push(Self::render_marked(
                             &v.text,
                             &Self::sentinel_marks(&v.text, &v.kind),
@@ -8756,6 +8992,7 @@ impl Parser {
             secret_literals: crate::secret::SecretRedactor::new(),
             ident_scopes: std::mem::take(&mut self.ident_scopes),
             binder_occurrences: std::mem::take(&mut self.binder_occurrences),
+            match_scrutinee_nodes: std::mem::take(&mut self.match_scrutinee_nodes),
             ref_spellings: std::mem::take(&mut self.ref_spellings),
             parent_field_scopes: std::mem::take(&mut self.parent_field_scopes),
             depth: self.depth,
@@ -8903,6 +9140,8 @@ impl Parser {
         self.ident_scopes = idents;
         self.binder_occurrences
             .extend(std::mem::take(&mut sub.binder_occurrences));
+        self.match_scrutinee_nodes
+            .extend(std::mem::take(&mut sub.match_scrutinee_nodes));
         self.ref_spellings
             .extend(std::mem::take(&mut sub.ref_spellings));
         let mut parents = std::mem::take(&mut sub.parent_field_scopes);
@@ -9258,6 +9497,11 @@ impl Parser {
                     // key, which the binder does not shadow.
                     let children = match self.module.get(id) {
                         Some(Node::Ident(_)) | Some(Node::Ref(_)) => Vec::new(),
+                        // L-P23: Match is transparent for owner search.
+                        // The scrutinee is root-anchored and never
+                        // binder-bound; arms inherit the binder stack at
+                        // the Match's position.
+                        Some(Node::Match { arms, .. }) => arms.iter().map(|arm| arm.body).collect(),
                         Some(node) => crate::secret::node_children(node),
                         None => Vec::new(),
                     };
@@ -9291,6 +9535,7 @@ impl Parser {
             }
             let children = match self.module.get(id) {
                 Some(Node::Ref(_)) => Vec::new(),
+                Some(Node::Match { arms, .. }) => arms.iter().map(|arm| arm.body).collect(),
                 Some(node) => crate::secret::node_children(node),
                 None => Vec::new(),
             };
@@ -9534,6 +9779,9 @@ impl Parser {
             let node = self.module.get(id).cloned();
             match node {
                 Some(Node::Ident(name)) => {
+                    if self.match_scrutinee_nodes.contains(&id) {
+                        continue;
+                    }
                     // L-P12: a comprehension binder occurrence is not a free
                     // identifier. The desugar pass substitutes the current
                     // item for it; binding it here to a same-named `let` would
@@ -9639,6 +9887,35 @@ impl Parser {
                 Some(Node::ContentAddressed { media_type, data }) => {
                     self.module.add_edge(media_type, id);
                     self.module.add_edge(data, id);
+                }
+                Some(Node::Match {
+                    path,
+                    scrutinee,
+                    arms,
+                }) => {
+                    // The scrutinee is root-anchored (L-P23): resolve its
+                    // authored dotted path through the document root table
+                    // only, never through bindings or sibling scopes. A
+                    // failed path leaves the Ident in place; the static
+                    // E055 check reports it.
+                    if let Some(root) = self.module.root {
+                        if let Some(target) = crate::match_check::resolve_root_document_path(
+                            &self.module,
+                            root,
+                            &path,
+                        ) {
+                            if let Some(slot) = self.module.get_mut(scrutinee) {
+                                *slot = Node::Ref(target);
+                            }
+                            self.module.add_edge(target, scrutinee);
+                        }
+                    }
+                    // The match consumes its scrutinee before selecting;
+                    // the generic Ident arm above leaves this node alone.
+                    self.module.add_edge(scrutinee, id);
+                    for arm in arms {
+                        self.module.add_edge(arm.body, id);
+                    }
                 }
                 _ => {}
             }

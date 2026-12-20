@@ -527,6 +527,21 @@ fn inlay_hints_withhold_material_values() {
         assert!(!label.contains("42"), "inlay hint leaked material: {label}");
     }
     assert!(!hints.is_empty(), "hints expected for a valid document");
+
+    // Review round 12: a material Match result path must not publish its
+    // normalized duration value either. The conservative Match marking
+    // covers the result path even though the selection is not replayed.
+    let doc = open(
+        "schema = { state = Enum(\"idle\") }\nstate = \"idle\"\ns = secret.env(\"TOK\")\nbudget = env.TOK ?: 500ms\ncode = match state { \"idle\" => budget }\n",
+    );
+    let hints = analysis::inlay_hints(&doc, None);
+    for hint in &hints {
+        let label = format!("{:?}", hint.label);
+        assert!(
+            !label.contains("500 ms"),
+            "inlay leaked a material Match result: {label}"
+        );
+    }
 }
 
 #[test]

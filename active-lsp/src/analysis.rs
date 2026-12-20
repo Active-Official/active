@@ -3003,8 +3003,10 @@ fn static_node_kind(module: &Module, id: NodeId) -> Option<&'static str> {
 pub fn inlay_hints(doc: &Doc, range: Option<Range>) -> Vec<InlayHint> {
     let mut out = Vec::new();
     // Structural material never gets a normalized value hint: a plain
-    // binding used as a secret locator is still material.
-    let profile = SecretProfile::analyze(&doc.module);
+    // binding used as a secret locator is still material. Use the
+    // evaluated Match selections too, so a material Match result path is
+    // never treated as benign here.
+    let profile = SecretProfile::with_context(&doc.module, None, None, Some(&doc.value_seeds));
     let mut push = |position: Position, label: String| {
         if let Some(filter) = range {
             if position < filter.start || position > filter.end {

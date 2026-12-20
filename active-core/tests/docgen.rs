@@ -86,6 +86,277 @@ fn doc_section_headings_redact_material_root_keys() {
 }
 
 #[test]
+fn analyze_only_doc_redacts_profile_material_match_result() {
+    // The convenience API has no seed channel. Its conservative Match
+    // result marker must still hide a kind-based profile-material value.
+    let src = "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = match state { \"idle\" => a }\n";
+    let module = parse(src, "doc-match-material").expect("parse");
+    let mut value = indexmap::IndexMap::new();
+    value.insert(
+        "active_profile".to_string(),
+        active_core::Value::String("p".to_string()),
+    );
+    value.insert("a".to_string(), active_core::Value::Int(5));
+    value.insert(
+        "state".to_string(),
+        active_core::Value::String("idle".to_string()),
+    );
+    value.insert(
+        "other".to_string(),
+        active_core::Value::String("visible".to_string()),
+    );
+    value.insert("code".to_string(), active_core::Value::Int(5));
+    let value = active_core::Value::Table(value);
+    let items = collect_items(&module, &value);
+    let code = items
+        .iter()
+        .find(|item| item.path == "code")
+        .expect("code item");
+    assert_eq!(code.value_text, "***SECRET***", "{code:?}");
+    // Round-11 medium: a benign sibling must remain visible; the Match
+    // result path covers its own subtree, not the whole document.
+    let other = items
+        .iter()
+        .find(|item| item.path == "other")
+        .expect("other item");
+    assert_eq!(other.value_text, "visible", "{other:?}");
+    let md = doc_to_markdown("Doc", &items);
+    assert!(!md.contains("`5`"), "{md}");
+    assert!(md.contains("visible"), "{md}");
+
+    // Round-9 high: a Match inside an array and a Match reached through a
+    // Ref/let alias must also be marked conservatively by the seed-less
+    // collect_items API.
+    let values = |code: active_core::Value| {
+        let mut map = indexmap::IndexMap::new();
+        map.insert(
+            "active_profile".to_string(),
+            active_core::Value::String("p".to_string()),
+        );
+        map.insert("a".to_string(), active_core::Value::Int(5));
+        map.insert(
+            "state".to_string(),
+            active_core::Value::String("idle".to_string()),
+        );
+        map.insert(
+            "other".to_string(),
+            active_core::Value::String("visible".to_string()),
+        );
+        map.insert("code".to_string(), code);
+        active_core::Value::Table(map)
+    };
+    let array_module = parse(
+        "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = [match state { \"idle\" => a }]\n",
+        "doc-match-array",
+    )
+    .expect("parse");
+    let array_items = collect_items(
+        &array_module,
+        &values(active_core::Value::Array(vec![active_core::Value::Int(5)])),
+    );
+    let element = array_items
+        .iter()
+        .find(|item| item.path == "code[0]")
+        .expect("array element item");
+    assert_eq!(element.value_text, "***SECRET***", "{element:?}");
+    let array_md = doc_to_markdown("Doc", &array_items);
+    assert!(!array_md.contains("`5`"), "{array_md}");
+
+    let alias_module = parse(
+        "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\nlet cm = match state { \"idle\" => a }\ncode = cm\n",
+        "doc-match-alias",
+    )
+    .expect("parse");
+    let alias_items = collect_items(&alias_module, &values(active_core::Value::Int(5)));
+    let alias_code = alias_items
+        .iter()
+        .find(|item| item.path == "code")
+        .expect("alias code item");
+    assert_eq!(alias_code.value_text, "***SECRET***", "{alias_code:?}");
+    let alias_md = doc_to_markdown("Doc", &alias_items);
+    assert!(!alias_md.contains("`5`"), "{alias_md}");
+
+    // Round-10 medium: every expression that value-depends on a Match
+    // (Binary, interpolation, Env fallback, comprehension) must mark the
+    // mapped result path conservatively.
+    let expression_cases: [(&str, &str, active_core::Value); 4] = [
+        (
+            "doc-match-binary",
+            "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = (match state { \"idle\" => a }) + 0\n",
+            active_core::Value::Int(5),
+        ),
+        (
+            "doc-match-interp",
+            "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\nlet val = match state { \"idle\" => a }\ncode = \"${val}\"\n",
+            active_core::Value::String("5".to_string()),
+        ),
+        (
+            "doc-match-env-fallback",
+            "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = env.DOC_FALLBACK ?: match state { \"idle\" => a }\n",
+            active_core::Value::Int(5),
+        ),
+        (
+            "doc-match-comprehension",
+            "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = [match state { \"idle\" => a } for x in [1]]\n",
+            active_core::Value::Array(vec![active_core::Value::Int(5)]),
+        ),
+    ];
+    for (name, source, code_value) in expression_cases {
+        let module = parse(source, name).expect("parse");
+        let items = collect_items(&module, &values(code_value));
+        let wanted = if name == "doc-match-comprehension" {
+            "code[0]"
+        } else {
+            "code"
+        };
+        let code = items
+            .iter()
+            .find(|item| item.path == wanted)
+            .unwrap_or_else(|| panic!("{name}: missing {wanted} item: {items:?}"));
+        assert_eq!(code.value_text, "***SECRET***", "{name}: {code:?}");
+    }
+
+    // Root Match: an empty fallback path covers every descendant path.
+    let mut root_match = parse(
+        "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\n",
+        "doc-match-root",
+    )
+    .expect("parse");
+    let state_node = root_match.root.expect("root");
+    let state_id = match root_match.get(state_node) {
+        Some(active_core::Node::Table { fields }) => *fields.get("state").expect("state"),
+        _ => panic!("root"),
+    };
+    let arm_a = match root_match.get(state_node) {
+        Some(active_core::Node::Table { fields }) => *fields.get("a").expect("a"),
+        _ => panic!("root"),
+    };
+    let root_match_id = root_match.add_node(active_core::Node::Match {
+        path: vec!["state".to_string()],
+        scrutinee: state_id,
+        arms: vec![active_core::ir::MatchArm {
+            member: Some("idle".to_string()),
+            body: arm_a,
+            span: None,
+        }],
+    });
+    root_match.root = Some(root_match_id);
+    let mut root_value = indexmap::IndexMap::new();
+    root_value.insert("x".to_string(), active_core::Value::Int(5));
+    let root_items = collect_items(&root_match, &active_core::Value::Table(root_value));
+    let root_x = root_items
+        .iter()
+        .find(|item| item.path == "x")
+        .expect("root child item");
+    assert_eq!(root_x.value_text, "***SECRET***", "{root_x:?}");
+
+    // Round-11 medium: descendants of a Match-returning table/array are
+    // redacted while a benign sibling stays visible.
+    let table_module = parse(
+        "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = match state { \"idle\" => { x = a, y = \"benign\" } }\n",
+        "doc-match-return-table",
+    )
+    .expect("parse");
+    let mut table_value = indexmap::IndexMap::new();
+    let mut code_map = indexmap::IndexMap::new();
+    code_map.insert("x".to_string(), active_core::Value::Int(5));
+    code_map.insert(
+        "y".to_string(),
+        active_core::Value::String("benign".to_string()),
+    );
+    table_value.insert("code".to_string(), active_core::Value::Table(code_map));
+    table_value.insert(
+        "other".to_string(),
+        active_core::Value::String("visible".to_string()),
+    );
+    let table_items = collect_items(&table_module, &active_core::Value::Table(table_value));
+    for path in ["code.x", "code.y"] {
+        let item = table_items
+            .iter()
+            .find(|item| item.path == path)
+            .unwrap_or_else(|| panic!("{path} item: {table_items:?}"));
+        assert_eq!(item.value_text, "***SECRET***", "{path}: {item:?}");
+    }
+    let table_other = table_items
+        .iter()
+        .find(|item| item.path == "other")
+        .expect("table sibling");
+    assert_eq!(table_other.value_text, "visible", "{table_other:?}");
+
+    let array_module = parse(
+        "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = match state { \"idle\" => [a, 1] }\n",
+        "doc-match-return-array",
+    )
+    .expect("parse");
+    let mut array_value = indexmap::IndexMap::new();
+    array_value.insert(
+        "code".to_string(),
+        active_core::Value::Array(vec![active_core::Value::Int(5), active_core::Value::Int(1)]),
+    );
+    array_value.insert(
+        "other".to_string(),
+        active_core::Value::String("visible".to_string()),
+    );
+    let array_items = collect_items(&array_module, &active_core::Value::Table(array_value));
+    for path in ["code[0]", "code[1]"] {
+        let item = array_items
+            .iter()
+            .find(|item| item.path == path)
+            .unwrap_or_else(|| panic!("{path} item: {array_items:?}"));
+        assert_eq!(item.value_text, "***SECRET***", "{path}: {item:?}");
+    }
+    let array_other = array_items
+        .iter()
+        .find(|item| item.path == "other")
+        .expect("array sibling");
+    assert_eq!(array_other.value_text, "visible", "{array_other:?}");
+
+    // Round-12 low: an alias Ref around a table containing a Match is
+    // also a container wrapper; only the Match result path is marked,
+    // so the benign sibling stays visible through both the table and
+    // its alias while the Match field redacts everywhere.
+    let wrapper_module = parse(
+        "active_profile = \"p\"\na = secret(\"base\")\nprofile \"p\" { a = 5 }\nschema = { state = Enum(\"idle\") }\nstate = \"idle\"\ncode = { m = match state { \"idle\" => a }, other = \"visible\" }\nalias = code\n",
+        "doc-match-container-alias",
+    )
+    .expect("parse");
+    let mut inner = indexmap::IndexMap::new();
+    inner.insert("m".to_string(), active_core::Value::Int(5));
+    inner.insert(
+        "other".to_string(),
+        active_core::Value::String("visible".to_string()),
+    );
+    let inner = active_core::Value::Table(inner);
+    let mut wrapper_value = indexmap::IndexMap::new();
+    wrapper_value.insert(
+        "active_profile".to_string(),
+        active_core::Value::String("p".to_string()),
+    );
+    wrapper_value.insert("a".to_string(), active_core::Value::Int(5));
+    wrapper_value.insert(
+        "state".to_string(),
+        active_core::Value::String("idle".to_string()),
+    );
+    wrapper_value.insert("code".to_string(), inner.clone());
+    wrapper_value.insert("alias".to_string(), inner);
+    let wrapper_items = collect_items(&wrapper_module, &active_core::Value::Table(wrapper_value));
+    for path in ["code.m", "alias.m"] {
+        let item = wrapper_items
+            .iter()
+            .find(|item| item.path == path)
+            .unwrap_or_else(|| panic!("{path} item: {wrapper_items:?}"));
+        assert_eq!(item.value_text, "***SECRET***", "{path}: {item:?}");
+    }
+    for path in ["code.other", "alias.other"] {
+        let item = wrapper_items
+            .iter()
+            .find(|item| item.path == path)
+            .unwrap_or_else(|| panic!("{path} item: {wrapper_items:?}"));
+        assert_eq!(item.value_text, "visible", "{path}: {item:?}");
+    }
+}
+
+#[test]
 fn markdown_renders_types_values_and_prose() {
     let md = doc_to_markdown("Service", &items());
     for probe in [

@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
@@ -78,6 +79,17 @@ pub fn node_children(node: &Node) -> Vec<NodeId> {
             Vec::new()
         }
         Node::Semantic { inner, .. } => vec![*inner],
+        // L-P23: every arm is evaluated eagerly, so every arm body is a
+        // value child. The scrutinee is a read too: safety scans must see
+        // its path even when graph construction has rewritten it to a Ref.
+        Node::Match {
+            scrutinee, arms, ..
+        } => {
+            let mut children = Vec::with_capacity(1 + arms.len());
+            children.push(*scrutinee);
+            children.extend(arms.iter().map(|arm| arm.body));
+            children
+        }
     }
 }
 
@@ -85,6 +97,41 @@ pub fn node_children(node: &Node) -> Vec<NodeId> {
 /// through `Module::get`).
 pub fn value_children(module: &Module, id: NodeId) -> Vec<NodeId> {
     module.get(id).map(node_children).unwrap_or_default()
+}
+
+/// Collect every `Value::Secret` text inside a value tree (top-level or
+/// nested in tables/arrays). Runtime seeding and static profile analysis
+/// both use this so a host-built literal table/array cannot hide a
+/// secret child whose plaintext sibling copy would otherwise export raw.
+/// The walk is iterative and inspects scalar children in place, so a
+/// host-built deep composite cannot overflow the call stack; its work is
+/// linear in the already-allocated value tree it is handed.
+pub(crate) fn collect_value_secret_texts(value: &Value, out: &mut Vec<String>) {
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::Secret(text) => out.push(text.to_string()),
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::Secret(text) => out.push(text.to_string()),
+                        Value::Array(_) | Value::Table(_) => stack.push(item),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Table(map) => {
+                for item in map.values() {
+                    match item {
+                        Value::Secret(text) => out.push(text.to_string()),
+                        Value::Array(_) | Value::Table(_) => stack.push(item),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Insert `root` and every value node reachable from it into `set`.
@@ -243,6 +290,134 @@ impl Level {
 /// log-structured batch). Redaction scans at most O(log n) automata
 /// plus one forward cursor pass per long pattern, so no insert pattern
 /// costs a rescan of the text and no benign value is wholesale-marked.
+/// L-P23 runtime material provenance for one selected Match arm.
+///
+/// The static profile cannot know which arm a walk selected. The
+/// evaluator records that choice in the seed redactor, and the profile
+/// that performs the final redaction replays it. Paths are relative to
+/// the selected value, so the same record works at a document path, a
+/// `let` alias, or a predicate-local result without inventing a second
+/// absolute path map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchSelection {
+    pub match_id: NodeId,
+    pub body: NodeId,
+    /// Material paths relative to the selected value. `""` is the
+    /// selected value itself; table/array children use `.key`/`[index]`.
+    /// Shared across every Match that selects the same body, so N
+    /// Matches over one large body do not retain N copies.
+    pub material_paths: Arc<[String]>,
+    /// Document paths that resolve to the Match node (root fields,
+    /// aliases, and let names). The relative paths are applied here.
+    pub result_paths: Vec<String>,
+    /// Path-only material string leaves in the selected value. These
+    /// are exact-match material at any length and substring material
+    /// only at the ordinary four-byte floor.
+    pub material_texts: Arc<[String]>,
+    /// The selected value contains structural material. This keeps the
+    /// Match node itself material for node-based consumers, matching a
+    /// direct structural composite.
+    pub node_material: bool,
+}
+
+/// Runtime material metadata carried beside the secret text seeds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RuntimeMaterial {
+    pub matches: Vec<MatchSelection>,
+}
+
+/// Rebuild a module with each evaluated Match replaced by the arm the
+/// walk actually selected. The replacement keeps the Match's own NodeId
+/// and copies the selected node's shape into that slot: the normal path
+/// walk therefore retains the result path and the Match node's identity,
+/// while an unselected arm has no edge to the result. A selected body
+/// that is itself a Match is replayed first, so nested/aliased Matches
+/// compose without ever copying unselected arm structure.
+pub(crate) fn module_with_match_selections(
+    module: &Module,
+    selections: &[MatchSelection],
+) -> Option<Module> {
+    if selections.is_empty() {
+        return None;
+    }
+    let mut adjusted = module.clone();
+    let selected: HashMap<NodeId, NodeId> = selections
+        .iter()
+        .filter(|selection| {
+            (selection.match_id.0 as usize) < adjusted.arena.len()
+                && (selection.body.0 as usize) < adjusted.arena.len()
+        })
+        .map(|selection| (selection.match_id, selection.body))
+        .collect();
+    if selected.is_empty() {
+        return None;
+    }
+
+    // Iterative post-order walk. A selected-arm chain can be as deep as
+    // the arena, so recursion here would abort the host process on a
+    // host-built module; `visiting`/`applied` keep the same cycle and
+    // dependency semantics as the recursive form. Start ids are sorted,
+    // so replay is deterministic regardless of the caller's selection
+    // order.
+    let mut starts: Vec<NodeId> = selected.keys().copied().collect();
+    starts.sort_unstable_by_key(|id| id.0);
+    let mut visiting = HashSet::new();
+    let mut applied = HashSet::new();
+    for start in starts {
+        let mut stack = vec![(start, false)];
+        while let Some((id, exiting)) = stack.pop() {
+            if exiting {
+                // Post-order: the selected body has already been replayed.
+                if let Some(body) = selected.get(&id).copied() {
+                    if matches!(adjusted.get(id), Some(Node::Match { .. })) {
+                        if let Some(node) = adjusted.get(body).cloned() {
+                            adjusted.arena[id.0 as usize] = node;
+                        }
+                    }
+                }
+                visiting.remove(&id);
+                applied.insert(id);
+                continue;
+            }
+            if applied.contains(&id) || !visiting.insert(id) {
+                continue;
+            }
+            let Some(body) = selected.get(&id).copied() else {
+                visiting.remove(&id);
+                continue;
+            };
+            if body != id && selected.contains_key(&body) && !applied.contains(&body) {
+                stack.push((id, true));
+                stack.push((body, false));
+                continue;
+            }
+            if matches!(adjusted.get(id), Some(Node::Match { .. })) {
+                if let Some(node) = adjusted.get(body).cloned() {
+                    adjusted.arena[id.0 as usize] = node;
+                }
+            }
+            visiting.remove(&id);
+            applied.insert(id);
+        }
+    }
+    Some(adjusted)
+}
+
+impl RuntimeMaterial {
+    fn record(&mut self, selection: MatchSelection) {
+        // Append in O(1). Reads normalise by stable match_id sort and
+        // keep the last record for a duplicate match_id, so a later
+        // record/merge overrides without a per-Match scan or memmove.
+        self.matches.push(selection);
+    }
+
+    fn merge(&mut self, other: &RuntimeMaterial) {
+        for selection in &other.matches {
+            self.record(selection.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SecretRedactor {
     /// Authoritative set, insertion order.
@@ -272,6 +447,8 @@ pub struct SecretRedactor {
     /// redaction runs on every diagnostic and trace path, and rebuilding
     /// this list per call made the cost grow with the whole material set.
     spanning: std::cell::RefCell<Option<Vec<String>>>,
+    /// L-P23: runtime-only material provenance for Match selection.
+    pub(crate) runtime_material: RuntimeMaterial,
 }
 
 impl Drop for SecretRedactor {
@@ -336,6 +513,7 @@ impl Default for SecretRedactor {
             long_filtered: std::cell::RefCell::new(None),
             marker_patterns: std::cell::RefCell::new(Vec::new()),
             spanning: std::cell::RefCell::new(None),
+            runtime_material: RuntimeMaterial::default(),
         }
     }
 }
@@ -438,6 +616,13 @@ impl SecretRedactor {
         self.values.borrow().is_empty()
     }
 
+    /// Number of distinct values inserted. The Match runtime guard uses
+    /// this as a high-water mark so a growing seed set is merged once per
+    /// change rather than once per Match.
+    pub fn len(&self) -> usize {
+        self.values.borrow().len()
+    }
+
     /// The cached separator-spanning index, longest first.
     fn ensure_spanning(&self) {
         if self.spanning.borrow().is_some() {
@@ -461,10 +646,6 @@ impl SecretRedactor {
     fn spanning_index(&self) -> std::cell::Ref<'_, Option<Vec<String>>> {
         self.ensure_spanning();
         self.spanning.borrow()
-    }
-
-    pub fn len(&self) -> usize {
-        self.values.borrow().len()
     }
 
     /// Snapshot of the known values, for callers that must replace
@@ -575,6 +756,7 @@ impl SecretRedactor {
         for value in values {
             self.insert(value);
         }
+        self.runtime_material.merge(&other.runtime_material);
     }
 
     /// Merge only values at least `min_bytes` long. Callers that keep a
@@ -591,6 +773,52 @@ impl SecretRedactor {
                 self.insert(value);
             }
         }
+        self.runtime_material.merge(&other.runtime_material);
+    }
+
+    /// Record the arm a Match actually selected, with the material paths
+    /// inside that selected value. Only the selected arm is recorded:
+    /// an unselected secret arm must not taint the result.
+    pub(crate) fn record_match_selection(&mut self, selection: MatchSelection) {
+        self.runtime_material.record(selection);
+    }
+
+    pub(crate) fn match_selections(&self) -> &[MatchSelection] {
+        &self.runtime_material.matches
+    }
+
+    /// Deterministic match_id order for replay/finalization, computed once
+    /// per read boundary rather than per Match insertion. The sort is
+    /// stable and a later record for the same match_id wins.
+    pub(crate) fn sorted_match_selections(&self) -> Vec<MatchSelection> {
+        let mut selections = self.runtime_material.matches.clone();
+        selections.sort_by_key(|selection| selection.match_id.0);
+        let mut out: Vec<MatchSelection> = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if let Some(last) = out.last_mut() {
+                if last.match_id == selection.match_id {
+                    *last = selection;
+                    continue;
+                }
+            }
+            out.push(selection);
+        }
+        out
+    }
+
+    pub(crate) fn replace_match_selections(&mut self, mut selections: Vec<MatchSelection>) {
+        selections.sort_by_key(|selection| selection.match_id.0);
+        let mut out: Vec<MatchSelection> = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if let Some(last) = out.last_mut() {
+                if last.match_id == selection.match_id {
+                    *last = selection;
+                    continue;
+                }
+            }
+            out.push(selection);
+        }
+        self.runtime_material.matches = out;
     }
 
     /// Replace every known secret substring. Returns the redacted text,
@@ -1015,7 +1243,7 @@ impl Default for WalkLimits {
 ///   `let` binding, exactly like the evaluator).
 /// * `replace_subtree` clears the path's existing descendants first: a
 ///   patch `Set` replaces the value wholesale.
-fn walk_paths(
+pub(crate) fn walk_paths(
     module: &Module,
     root: NodeId,
     base: &str,
@@ -1024,6 +1252,171 @@ fn walk_paths(
     replace_subtree: bool,
     limits: WalkLimits,
 ) -> bool {
+    let mut state = WalkState {
+        paths,
+        touched: None,
+        overwrite,
+        replace_subtree,
+        limits,
+        budget: None,
+    };
+    walk_paths_impl(module, root, base, &mut state)
+        .map_err(|_| false)
+        .unwrap_or(true)
+}
+
+/// L-P23 transform-stability analysis. `paths` keeps the live first-wins
+/// (or overwrite) semantics; `touched` additionally records every path
+/// through which a node was reached, including alias losers and
+/// profile/patch write paths, so a match footprint cannot miss a shared
+/// node's alternative spelling. Returns true when either bound stopped
+/// the walk, making the result incomplete.
+#[allow(dead_code)] // ordinary analysis entry point; Match uses the budgeted variant
+pub(crate) fn walk_footprint(
+    module: &Module,
+    root: NodeId,
+    base: &str,
+    paths: &mut HashMap<String, NodeId>,
+    touched: &mut HashMap<NodeId, std::collections::BTreeSet<String>>,
+    limits: WalkLimits,
+) -> bool {
+    let mut state = WalkState {
+        paths,
+        touched: Some(touched),
+        overwrite: false,
+        replace_subtree: false,
+        limits,
+        budget: None,
+    };
+    walk_paths_impl(module, root, base, &mut state)
+        .map_err(|_| false)
+        .unwrap_or(true)
+}
+
+/// The mutable state of a path walk, grouped below the argument ceiling.
+struct WalkState<'a> {
+    paths: &'a mut HashMap<String, NodeId>,
+    touched: Option<&'a mut HashMap<NodeId, std::collections::BTreeSet<String>>>,
+    overwrite: bool,
+    replace_subtree: bool,
+    limits: WalkLimits,
+    /// Optional shared evaluation budget for the static Match pass.
+    budget: Option<WalkBudget<'a>>,
+}
+
+pub(crate) struct WalkBudget<'a> {
+    pub module: &'a Module,
+    pub deadline: Option<std::time::Instant>,
+    pub wall_limit: u64,
+    pub work: &'a mut u64,
+    pub work_limit: u64,
+}
+
+impl WalkBudget<'_> {
+    fn tick(&mut self, node: NodeId) -> Result<(), crate::eval::EvalError> {
+        self.charge(node, 1)
+    }
+
+    fn charge_bytes(&mut self, node: NodeId, bytes: usize) -> Result<(), crate::eval::EvalError> {
+        if bytes > 0 {
+            self.charge(node, (bytes as u64 / 64).max(1))?;
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, node: NodeId, amount: u64) -> Result<(), crate::eval::EvalError> {
+        let before = *self.work;
+        *self.work = self.work.saturating_add(amount.max(1));
+        if *self.work > self.work_limit {
+            return Err(crate::eval::EvalError::budget_exceeded(
+                crate::eval::BudgetKind::Nodes,
+                self.work_limit,
+                self.module,
+                Some(node),
+            ));
+        }
+        if before == 0 || before / 256 != *self.work / 256 {
+            if let Some(end) = self.deadline {
+                if std::time::Instant::now() >= end {
+                    return Err(crate::eval::EvalError::budget_exceeded(
+                        crate::eval::BudgetKind::WallClock,
+                        self.wall_limit,
+                        self.module,
+                        Some(node),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Byte cap for cumulative path allocations in the budgeted static walk.
+const MAX_WALK_PATH_BYTES: usize = 32_000_000;
+
+/// Budgeted variant of `walk_paths` for the whole-arena static Match
+/// pass. Ordinary analysis callers keep the cheaper unbudgeted entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_paths_budgeted(
+    module: &Module,
+    root: NodeId,
+    base: &str,
+    paths: &mut HashMap<String, NodeId>,
+    overwrite: bool,
+    replace_subtree: bool,
+    limits: WalkLimits,
+    budget: WalkBudget<'_>,
+) -> Result<bool, crate::eval::EvalError> {
+    let mut state = WalkState {
+        paths,
+        touched: None,
+        overwrite,
+        replace_subtree,
+        limits,
+        budget: Some(budget),
+    };
+    walk_paths_impl(module, root, base, &mut state)
+}
+
+/// Budgeted variant of `walk_footprint` used by transform stability.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_footprint_budgeted(
+    module: &Module,
+    root: NodeId,
+    base: &str,
+    paths: &mut HashMap<String, NodeId>,
+    touched: &mut HashMap<NodeId, std::collections::BTreeSet<String>>,
+    limits: WalkLimits,
+    budget: WalkBudget<'_>,
+) -> Result<bool, crate::eval::EvalError> {
+    let mut state = WalkState {
+        paths,
+        touched: Some(touched),
+        overwrite: false,
+        replace_subtree: false,
+        limits,
+        budget: Some(budget),
+    };
+    walk_paths_impl(module, root, base, &mut state)
+}
+
+fn walk_paths_impl(
+    module: &Module,
+    root: NodeId,
+    base: &str,
+    state: &mut WalkState<'_>,
+) -> Result<bool, crate::eval::EvalError> {
+    let WalkState {
+        paths,
+        touched,
+        overwrite,
+        replace_subtree,
+        limits,
+        budget,
+    } = state;
+    let overwrite = *overwrite;
+    let replace_subtree = *replace_subtree;
+    let limits = *limits;
     if replace_subtree {
         remove_subtree(paths, base);
     }
@@ -1040,15 +1433,56 @@ fn walk_paths(
     let mut stack = vec![(root, base.to_string(), base_depth, true)];
     let mut seen: HashSet<(NodeId, String, bool)> = HashSet::new();
     let mut truncated = false;
+    let mut allocated_bytes = 0usize;
+    let mut cap_exceeded = false;
     while let Some((id, path, depth, insert)) = stack.pop() {
+        if let Some(budget) = budget.as_mut() {
+            budget.tick(id)?;
+        }
         if depth > limits.max_depth || paths.len() >= limits.max_paths {
             truncated = true;
             continue;
         }
+        if budget.is_some() {
+            let bytes = path.len();
+            if allocated_bytes.saturating_add(bytes) > MAX_WALK_PATH_BYTES {
+                truncated = true;
+                break;
+            }
+            allocated_bytes = allocated_bytes.saturating_add(bytes);
+            if let Some(budget) = budget.as_mut() {
+                budget.charge_bytes(id, bytes)?;
+            }
+        }
         if !seen.insert((id, path.clone(), insert)) {
             continue;
         }
+        if let Some(map) = touched.as_deref_mut() {
+            if budget.is_some() {
+                let bytes = path.len();
+                if allocated_bytes.saturating_add(bytes) > MAX_WALK_PATH_BYTES {
+                    truncated = true;
+                    break;
+                }
+                allocated_bytes = allocated_bytes.saturating_add(bytes);
+                if let Some(budget) = budget.as_mut() {
+                    budget.charge_bytes(id, bytes)?;
+                }
+            }
+            map.entry(id).or_default().insert(path.clone());
+        }
         if insert {
+            if budget.is_some() {
+                let bytes = path.len();
+                if allocated_bytes.saturating_add(bytes) > MAX_WALK_PATH_BYTES {
+                    truncated = true;
+                    break;
+                }
+                allocated_bytes = allocated_bytes.saturating_add(bytes);
+                if let Some(budget) = budget.as_mut() {
+                    budget.charge_bytes(id, bytes)?;
+                }
+            }
             if overwrite {
                 paths.insert(path.clone(), id);
             } else {
@@ -1058,6 +1492,18 @@ fn walk_paths(
         match module.get(id) {
             Some(Node::Table { fields }) => {
                 for (key, child) in fields {
+                    let bytes = path.len().saturating_add(key.len()).saturating_add(1);
+                    if budget.is_some() {
+                        if allocated_bytes.saturating_add(bytes) > MAX_WALK_PATH_BYTES {
+                            truncated = true;
+                            cap_exceeded = true;
+                            break;
+                        }
+                        allocated_bytes = allocated_bytes.saturating_add(bytes);
+                        if let Some(budget) = budget.as_mut() {
+                            budget.charge_bytes(*child, bytes)?;
+                        }
+                    }
                     let child_path = if path.is_empty() {
                         key.clone()
                     } else {
@@ -1068,6 +1514,22 @@ fn walk_paths(
             }
             Some(Node::Array { elements }) => {
                 for (index, child) in elements.iter().enumerate() {
+                    let index_text = index.to_string();
+                    let bytes = path
+                        .len()
+                        .saturating_add(index_text.len())
+                        .saturating_add(2);
+                    if budget.is_some() {
+                        if allocated_bytes.saturating_add(bytes) > MAX_WALK_PATH_BYTES {
+                            truncated = true;
+                            cap_exceeded = true;
+                            break;
+                        }
+                        allocated_bytes = allocated_bytes.saturating_add(bytes);
+                        if let Some(budget) = budget.as_mut() {
+                            budget.charge_bytes(*child, bytes)?;
+                        }
+                    }
                     stack.push((*child, format!("{path}[{index}]"), depth + 1, true));
                 }
             }
@@ -1087,8 +1549,11 @@ fn walk_paths(
             }) => stack.push((*default, path, depth, false)),
             _ => {}
         }
+        if cap_exceeded {
+            break;
+        }
     }
-    truncated
+    Ok(truncated)
 }
 
 /// Normalize concrete array indices to `[]` (`arr[0][12].a` →
@@ -1243,7 +1708,7 @@ fn add_default_material_paths(
 /// same `PathSeg` machinery the evaluator uses, so `arr[00]` and
 /// `arr[0]` address one map entry. Invalid paths yield `None` (the
 /// evaluator rejects them; analysis skips the transform).
-fn canonical_patch_path(path: &str) -> Option<String> {
+pub(crate) fn canonical_patch_path(path: &str) -> Option<String> {
     let segments = crate::parser::validate_patch_path(path).ok()?;
     Some(crate::validate::render_path(&segments))
 }
@@ -1599,6 +2064,9 @@ impl<'a> StaticStrings<'a> {
                 .get(name)
                 .is_some_and(|target| self.reaches_blob(module, *target, depth + 1)),
             Some(Node::Semantic { inner, .. }) => self.reaches_blob(module, *inner, depth + 1),
+            Some(Node::Match { arms, .. }) => arms
+                .iter()
+                .any(|arm| self.reaches_blob(module, arm.body, depth + 1)),
             _ => false,
         }
     }
@@ -1766,7 +2234,9 @@ fn collect_env_names(
             continue;
         }
         if let Some(Node::Env { name, .. }) = module.get(id) {
-            found.insert(name.clone());
+            // Evaluation folds env names to uppercase (LANG-H-003);
+            // secret identity must use the same canonical spelling.
+            found.insert(crate::eval::canonical_env_name(name));
         }
         stack.extend(value_children(module, id));
     }
@@ -1780,28 +2250,76 @@ fn collect_env_names(
 /// alias as a scalar, and the profile branch would then delete live
 /// material paths the evaluator still merges. A reference cycle cannot
 /// evaluate; return `true` (conservative merge) rather than replace.
-fn is_table_like(module: &Module, id: NodeId) -> bool {
-    let mut current = id;
+pub(crate) fn is_table_like(module: &Module, id: NodeId) -> bool {
+    enum Step {
+        Enter(NodeId, usize),
+        Exit(NodeId),
+    }
+    let mut stack = vec![Step::Enter(id, 0)];
     let mut seen = HashSet::new();
-    loop {
-        if !seen.insert(current) {
-            return true;
-        }
-        match module.get(current) {
-            Some(Node::Table { .. }) => return true,
-            Some(Node::Ref(target)) => current = *target,
-            // The fallback of `env.X ?: expr` is the value when the
-            // variable is unset; treat a table fallback as a table so a
-            // profile merge matches what the evaluator can produce.
-            Some(Node::Env {
-                default: Some(default),
-                ..
-            }) => current = *default,
-            Some(Node::ApplyConstraint { target, .. }) => current = *target,
-            Some(Node::Semantic { inner, .. }) => current = *inner,
-            _ => return false,
+    let mut active = HashSet::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(id) => {
+                active.remove(&id);
+            }
+            Step::Enter(current, depth) => {
+                if depth > 256 {
+                    return true;
+                }
+                if active.contains(&current) {
+                    // A reference cycle cannot evaluate; retain the
+                    // conservative table-merge classification.
+                    return true;
+                }
+                if !seen.insert(current) {
+                    continue;
+                }
+                match module.get(current) {
+                    Some(Node::Table { .. }) => return true,
+                    Some(Node::Ref(target)) => {
+                        active.insert(current);
+                        stack.push(Step::Exit(current));
+                        stack.push(Step::Enter(*target, depth + 1));
+                    }
+                    // The fallback of `env.X ?: expr` is the value when the
+                    // variable is unset; treat a table fallback as a table so
+                    // a profile merge matches what the evaluator can produce.
+                    Some(Node::Env {
+                        default: Some(default),
+                        ..
+                    }) => {
+                        active.insert(current);
+                        stack.push(Step::Exit(current));
+                        stack.push(Step::Enter(*default, depth + 1));
+                    }
+                    Some(Node::ApplyConstraint { target, .. }) => {
+                        active.insert(current);
+                        stack.push(Step::Exit(current));
+                        stack.push(Step::Enter(*target, depth + 1));
+                    }
+                    Some(Node::Semantic { inner, .. }) => {
+                        active.insert(current);
+                        stack.push(Step::Exit(current));
+                        stack.push(Step::Enter(*inner, depth + 1));
+                    }
+                    // L-P23: a Match is table-like when any arm is,
+                    // conservative for profile merges (design §3). The
+                    // worklist is iterative and depth-bounded so a
+                    // host-built arm chain cannot overflow the call stack.
+                    Some(Node::Match { arms, .. }) => {
+                        active.insert(current);
+                        stack.push(Step::Exit(current));
+                        for arm in arms {
+                            stack.push(Step::Enter(arm.body, depth + 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    false
 }
 
 /// The profile selector the document carries: absent, statically
@@ -1877,36 +2395,120 @@ fn collect_default_paths(
     paths: &mut HashMap<String, NodeId>,
     limits: WalkLimits,
 ) -> bool {
-    let mut truncated = false;
-    match module.get(id) {
-        Some(Node::SchemaTable { fields, .. }) => {
-            for (key, child) in fields {
-                let child_path = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
+    // First mark which schema nodes can reach a default at all. A shared
+    // schema DAG with no defaults then costs O(nodes), not one traversal
+    // per expanded path. Cycles are ignored as they contribute no new
+    // default unless another branch reaches one.
+    enum MarkStep {
+        Enter(NodeId),
+        Exit(NodeId),
+    }
+    let mut has_default: HashMap<NodeId, bool> = HashMap::new();
+    let mut active: HashSet<NodeId> = HashSet::new();
+    let mut stack = vec![MarkStep::Enter(id)];
+    while let Some(step) = stack.pop() {
+        match step {
+            MarkStep::Enter(node) => {
+                if has_default.contains_key(&node) || active.contains(&node) {
+                    continue;
+                }
+                match module.get(node) {
+                    Some(Node::SchemaField { field }) => {
+                        has_default.insert(node, field.default.is_some());
+                    }
+                    Some(Node::SchemaTable { fields, .. }) => {
+                        active.insert(node);
+                        stack.push(MarkStep::Exit(node));
+                        for child in fields.values() {
+                            stack.push(MarkStep::Enter(*child));
+                        }
+                    }
+                    Some(Node::SchemaArray { element }) => {
+                        active.insert(node);
+                        stack.push(MarkStep::Exit(node));
+                        stack.push(MarkStep::Enter(*element));
+                    }
+                    _ => {
+                        has_default.insert(node, false);
+                    }
+                }
+            }
+            MarkStep::Exit(node) => {
+                active.remove(&node);
+                let has = match module.get(node) {
+                    Some(Node::SchemaTable { fields, .. }) => fields
+                        .values()
+                        .any(|child| has_default.get(child).copied().unwrap_or(false)),
+                    Some(Node::SchemaArray { element }) => {
+                        has_default.get(element).copied().unwrap_or(false)
+                    }
+                    _ => false,
                 };
-                truncated |= collect_default_paths(module, *child, &child_path, paths, limits);
+                has_default.insert(node, has);
             }
         }
-        Some(Node::SchemaField { field }) => {
-            if let Some(default) = field.default {
-                truncated |= walk_paths(module, default, prefix, paths, false, false, limits);
+    }
+    if !has_default.get(&id).copied().unwrap_or(false) {
+        return false;
+    }
+    let mut truncated = false;
+    let mut seen: HashSet<(u32, String)> = HashSet::new();
+    let mut stack = vec![(id, prefix.to_string(), 0usize)];
+    while let Some((node, path, depth)) = stack.pop() {
+        if depth > limits.max_depth || seen.len() >= limits.max_paths {
+            truncated = true;
+            break;
+        }
+        if !seen.insert((node.0, path.clone())) {
+            continue;
+        }
+        match module.get(node) {
+            Some(Node::SchemaTable { fields, .. }) => {
+                for (key, child) in fields {
+                    if !has_default.get(child).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if seen.len() >= limits.max_paths {
+                        truncated = true;
+                        break;
+                    }
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    stack.push((*child, child_path, depth + 1));
+                }
+                if truncated {
+                    break;
+                }
             }
+            Some(Node::SchemaField { field }) => {
+                if let Some(default) = field.default {
+                    truncated |= walk_paths(module, default, &path, paths, false, false, limits);
+                }
+            }
+            Some(Node::SchemaArray { element })
+                if has_default.get(element).copied().unwrap_or(false) =>
+            {
+                if seen.len() >= limits.max_paths {
+                    truncated = true;
+                    break;
+                }
+                // Fills materialise inside an array element, so their
+                // paths carry an index. Register a wildcard (`arr[].a`)
+                // and let `path_is_secret` normalize concrete indices:
+                // the evaluated tree has `arr[0].a`, which the map can
+                // never enumerate.
+                let element_prefix = if path.is_empty() {
+                    "[]".to_string()
+                } else {
+                    format!("{path}[]")
+                };
+                stack.push((*element, element_prefix, depth + 1));
+            }
+            _ => {}
         }
-        Some(Node::SchemaArray { element }) => {
-            // Fills materialise inside an array element, so their paths
-            // carry an index. Register a wildcard (`arr[].a`) and let
-            // `path_is_secret` normalize concrete indices: the evaluated
-            // tree has `arr[0].a`, which the map can never enumerate.
-            let element_prefix = if prefix.is_empty() {
-                "[]".to_string()
-            } else {
-                format!("{prefix}[]")
-            };
-            truncated |= collect_default_paths(module, *element, &element_prefix, paths, limits);
-        }
-        _ => {}
     }
     truncated
 }
@@ -2444,6 +3046,11 @@ pub struct SecretProfile {
     /// selector is computed: a set, never a last-wins map, so a later
     /// benign profile cannot hide an earlier material one.
     fallback_secret_paths: HashSet<String>,
+    /// Analyze-only Match result paths whose whole subtree is
+    /// conservative material (the seed-less `collect_items` fallback).
+    /// Kept separate from exact draft paths so a Match-returning table
+    /// covers its descendants but a benign sibling table does not.
+    match_result_paths: HashSet<String>,
     /// A bound stopped the walk, so unknown paths must fail closed.
     truncated: bool,
     literals: SecretRedactor,
@@ -2540,9 +3147,17 @@ impl SecretProfile {
         let mut nodes: HashSet<NodeId> = HashSet::new();
         let mut material_envs: HashSet<String> = HashSet::new();
         let mut material_node_paths: HashMap<NodeId, String> = HashMap::new();
-        for node in &module.arena {
+        let mut literal_secret_texts: HashSet<String> = HashSet::new();
+        for (index, node) in module.arena.iter().enumerate() {
             if let Node::Secret { locator } = node {
                 secret_subtree(module, *locator, &mut nodes);
+            } else if let Node::Literal(value) = node {
+                if crate::eval::value_has_secret(value) {
+                    nodes.insert(NodeId(index as u32));
+                    let mut texts = Vec::new();
+                    collect_value_secret_texts(value, &mut texts);
+                    literal_secret_texts.extend(texts);
+                }
             }
         }
 
@@ -2552,13 +3167,13 @@ impl SecretProfile {
         let mut env_names: HashSet<String> = HashSet::new();
         for id in &nodes {
             if let Some(Node::Env { name, .. }) = module.get(*id) {
-                env_names.insert(name.clone());
+                env_names.insert(crate::eval::canonical_env_name(name));
             }
         }
         if !env_names.is_empty() {
             for (index, node) in module.arena.iter().enumerate() {
                 if let Node::Env { name, .. } = node {
-                    if env_names.contains(name) {
+                    if env_names.contains(&crate::eval::canonical_env_name(name)) {
                         nodes.insert(NodeId(index as u32));
                     }
                 }
@@ -2573,9 +3188,19 @@ impl SecretProfile {
             let mut parents: Vec<Vec<NodeId>> = vec![Vec::new(); module.arena.len()];
             for (index, node) in module.arena.iter().enumerate() {
                 let parent = NodeId(index as u32);
-                for child in node_children(node) {
-                    if let Some(slot) = parents.get_mut(child.0 as usize) {
-                        slot.push(parent);
+                if let Node::Match { arms, .. } = node {
+                    // L-P23: a secret arm must not taint the Match node
+                    // through the arm edge, because the selected arm is
+                    // not known during structural analysis. Keep only the
+                    // Match -> parent edge so the selected value still
+                    // carries its own material identity up the tree. The
+                    // eager scans see every arm through node_children.
+                    let _ = arms;
+                } else {
+                    for child in node_children(node) {
+                        if let Some(slot) = parents.get_mut(child.0 as usize) {
+                            slot.push(parent);
+                        }
                     }
                 }
             }
@@ -2616,6 +3241,15 @@ impl SecretProfile {
                 if text.len() >= MIN_SUBSTRING_BYTES {
                     literals.insert(text.clone());
                 }
+            }
+        }
+        for text in &literal_secret_texts {
+            // Short secret values are exact-only (the caller inserts every
+            // collected text into exact_literals unconditionally); letting
+            // a 1-3 byte value into the substring set would rewrite benign
+            // text elsewhere.
+            if text.len() >= MIN_SUBSTRING_BYTES {
+                literals.insert(text.clone());
             }
         }
 
@@ -3230,6 +3864,9 @@ impl SecretProfile {
             ..StaticStrings::default()
         };
         let mut exact_literals = SecretRedactor::new();
+        for text in &literal_secret_texts {
+            exact_literals.insert(text.clone());
+        }
         let mut fallback_order: Vec<&String> = fallback_secret_paths.iter().collect();
         fallback_order.sort();
         for path in fallback_order {
@@ -3247,10 +3884,10 @@ impl SecretProfile {
             // must redact, while a short value stays out of the
             // substring set below.
             exact_literals.insert(text.to_string());
-            // A value that is material only through its path seeds when
-            // it is long enough not to corrupt unrelated text; a
-            // structurally secret value seeds at any length.
-            if !nodes.contains(&node) && text.len() < 4 {
+            // Short values are exact-only even when structurally secret:
+            // the exact redactor already holds them, and a 1-3 byte
+            // substring pattern would rewrite benign text elsewhere.
+            if text.len() < MIN_SUBSTRING_BYTES {
                 continue;
             }
             literals.insert(text.to_string());
@@ -3329,6 +3966,7 @@ impl SecretProfile {
             nodes,
             paths: SortedPathIndex::from_entries(paths),
             fallback_secret_paths,
+            match_result_paths: HashSet::new(),
             truncated,
             literals,
             material_envs,
@@ -3392,8 +4030,22 @@ impl SecretProfile {
         env: Option<&HashMap<String, String>>,
         seeds: Option<&SecretRedactor>,
     ) -> Self {
-        let mut profile =
-            Self::analyze_with_env(module, override_profile, WalkLimits::default(), env);
+        // L-P23: a Match's selected arm is runtime information. Rebuild
+        // the analysis view with each evaluated Match replaced by a
+        // reference to the arm that was actually selected, so the normal
+        // structural walk sees the result's real provenance. Unselected
+        // arms have no edge to the result in this view.
+        let selections = seeds
+            .map(|seeds| seeds.sorted_match_selections())
+            .unwrap_or_default();
+        let selected_module = module_with_match_selections(module, &selections);
+        let analysis_module = selected_module.as_ref().unwrap_or(module);
+        let mut profile = Self::analyze_with_env(
+            analysis_module,
+            override_profile,
+            WalkLimits::default(),
+            env,
+        );
         if let Some(env) = env {
             profile.absorb_environment(env);
         }
@@ -3430,9 +4082,200 @@ impl SecretProfile {
     /// cover material node values that never enter the exported tree
     /// (a `let` binding, a computed interpolation, a lazy host env
     /// lookup), so any copy of their text redacts on every surface.
+    ///
+    /// L-P23: the evaluator also records which arm each Match selected
+    /// and where that value sits in the exported tree. Replaying those
+    /// paths here makes `analyze` + `absorb_secrets` equivalent to
+    /// `for_engine` for selected-arm material, including path-material
+    /// short values and composite leaves, while unselected arms stay
+    /// disconnected from the result.
     pub fn absorb_secrets(&mut self, seeds: &SecretRedactor) {
+        self.absorb_seed_text(seeds);
+        self.absorb_match_material(seeds);
+    }
+
+    /// Merge the seed redactor's text channels only. Callers that replay
+    /// Match selections separately use this to avoid applying them twice.
+    pub(crate) fn absorb_seed_text(&mut self, seeds: &SecretRedactor) {
         self.literals.merge_min(seeds, MIN_SUBSTRING_BYTES);
         self.exact_literals.merge(seeds);
+    }
+
+    /// Merge seed text inserted after `start`, returning the new
+    /// high-water mark. The Match runtime guard keeps the mark across
+    /// the walk, so a growing seed set is copied once per change.
+    pub(crate) fn absorb_seed_text_from(&mut self, seeds: &SecretRedactor, start: usize) -> usize {
+        let values = seeds.values.borrow();
+        for value in values.iter().skip(start) {
+            if value.len() >= MIN_SUBSTRING_BYTES {
+                self.literals.insert(value.clone());
+            }
+            self.exact_literals.insert(value.clone());
+        }
+        values.len()
+    }
+
+    /// Analyze-only fallback for surfaces with no runtime seed channel:
+    /// every Match result path is potentially material. The engine path
+    /// remains precise by using `for_engine` and selected-arm replay.
+    pub(crate) fn mark_match_results_conservative(&mut self, module: &Module) {
+        let matches: Vec<NodeId> = module
+            .arena
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| matches!(node, Node::Match { .. }))
+            .map(|(index, _)| NodeId(index as u32))
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let Some(root) = module.root else {
+            return;
+        };
+        // Every expression that value-depends on a Match (Binary,
+        // interpolation, Env fallback, comprehension, table/array
+        // container, wrapper) can carry its result. Compute the reverse
+        // dependency closure over node_children and mark every path that
+        // maps to a node in it.
+        let mut affected: HashSet<NodeId> = matches.into_iter().collect();
+        let mut parents: Vec<Vec<NodeId>> = vec![Vec::new(); module.arena.len()];
+        for (index, node) in module.arena.iter().enumerate() {
+            let parent = NodeId(index as u32);
+            for child in node_children(node) {
+                if let Some(slot) = parents.get_mut(child.0 as usize) {
+                    slot.push(parent);
+                }
+            }
+        }
+        let mut stack: Vec<NodeId> = affected.iter().copied().collect();
+        while let Some(id) = stack.pop() {
+            if let Some(list) = parents.get(id.0 as usize) {
+                for parent in list {
+                    if affected.insert(*parent) {
+                        stack.push(*parent);
+                    }
+                }
+            }
+        }
+        let mut paths: HashMap<String, NodeId> = HashMap::new();
+        let truncated = walk_paths(
+            module,
+            root,
+            "",
+            &mut paths,
+            false,
+            false,
+            WalkLimits::default(),
+        );
+        if truncated {
+            // The full path walk did not finish; fail closed for every
+            // path rather than marking only the prefix it reached.
+            self.truncated = true;
+        }
+        for (path, id) in paths {
+            if !affected.contains(&id) {
+                continue;
+            }
+            // A Table/Array in the reverse closure is an enclosing
+            // container (root or nested) whose child depends on a Match;
+            // the result path itself is recorded by the child node.
+            // Marking the container would redact benign siblings. Follow
+            // transparent wrappers (Ref/Semantic/ApplyConstraint) first:
+            // an alias Ref around such a table is also just a container
+            // alias, not a Match result. A Match that RETURNS a table is
+            // the Match node itself, so its prefix still covers all
+            // descendants.
+            let mut concrete = id;
+            let mut seen = HashSet::new();
+            for _ in 0..=256 {
+                if !seen.insert(concrete) {
+                    break;
+                }
+                match module.get(concrete) {
+                    Some(Node::Ref(target)) => concrete = *target,
+                    Some(Node::Semantic { inner, .. }) => concrete = *inner,
+                    Some(Node::ApplyConstraint { target, .. }) => concrete = *target,
+                    _ => break,
+                }
+            }
+            if matches!(
+                module.get(concrete),
+                Some(Node::Table { .. } | Node::Array { .. })
+            ) {
+                continue;
+            }
+            self.match_result_paths.insert(path);
+        }
+    }
+
+    fn match_result_covers(&self, path: &str) -> bool {
+        if self.match_result_paths.is_empty() {
+            return false;
+        }
+        if self.match_result_paths.contains("") || self.match_result_paths.contains(path) {
+            return true;
+        }
+        // A prefix covers `path` only at a segment boundary; checking
+        // each boundary in the set is O(segments) and allocation-free.
+        for (index, byte) in path.bytes().enumerate() {
+            if index > 0
+                && matches!(byte, b'.' | b'[')
+                && self.match_result_paths.contains(&path[..index])
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Apply the runtime Match selection records. The selected arm's
+    /// material paths are rebased under every document path the Match
+    /// occupies, so a result stays material while an unselected arm
+    /// contributes no path at all.
+    pub(crate) fn absorb_match_material(&mut self, seeds: &SecretRedactor) {
+        let mut paths: Vec<(String, NodeId)> = self
+            .paths
+            .iter()
+            .map(|(p, id)| (p.to_string(), id))
+            .collect();
+        for selection in seeds.sorted_match_selections() {
+            for text in selection.material_texts.iter() {
+                // Whole-value copies redact at any length. Path-only
+                // substring material stays behind the four-byte floor,
+                // so a short value never rewrites unrelated text.
+                self.exact_literals.insert(text.clone());
+                if text.len() >= MIN_SUBSTRING_BYTES {
+                    self.literals.insert(text.clone());
+                }
+            }
+            for result in &selection.result_paths {
+                for relative in selection.material_paths.iter() {
+                    let path = if relative.is_empty() {
+                        result.clone()
+                    } else if relative.starts_with('[') {
+                        format!("{result}{relative}")
+                    } else {
+                        format!("{result}.{relative}")
+                    };
+                    self.fallback_secret_paths.insert(path.clone());
+                    let id = self
+                        .value_node_at(&path)
+                        .or_else(|| self.value_node_at(result))
+                        .unwrap_or(selection.match_id);
+                    paths.push((path, id));
+                    self.material_at_path.insert(id);
+                    if relative.is_empty() {
+                        self.material_at_path.insert(selection.match_id);
+                        if selection.node_material {
+                            self.nodes.insert(selection.match_id);
+                        }
+                    }
+                }
+            }
+        }
+        if !paths.is_empty() {
+            self.paths = SortedPathIndex::from_entries(paths);
+        }
     }
 
     /// Re-seed text with effective-environment semantics.
@@ -3695,13 +4538,25 @@ impl SecretProfile {
 
     /// True when the path's value is secret material or derives from it.
     pub fn path_is_secret(&self, path: &str) -> bool {
+        // Fast allocation-free path for the common dotted path without
+        // indices: canonical_indices and wildcard_indices are identities.
+        if !path.as_bytes().contains(&b'[') {
+            if self.fallback_secret_paths.contains(path) || self.match_result_covers(path) {
+                return true;
+            }
+            if let Some(id) = self.paths.lookup(path) {
+                return self.nodes.contains(&id);
+            }
+            return self.truncated;
+        }
         // Patch paths and caller queries may spell indices loosely
         // (`arr[00]`, `arr[+0]`); the map uses canonical decimals.
         let canonical = canonical_indices(path);
         let path = canonical.as_str();
         // The union set wins over a benign base mapping (computed
-        // selectors must fail closed).
-        if self.fallback_secret_paths.contains(path) {
+        // selectors must fail closed). Analyze-only Match result paths
+        // cover their own descendants (a Match-returning table/array).
+        if self.fallback_secret_paths.contains(path) || self.match_result_covers(path) {
             return true;
         }
         let wildcard = wildcard_indices(path);
@@ -3826,6 +4681,7 @@ impl SecretProfile {
             nodes: HashSet::new(),
             paths: SortedPathIndex::default(),
             fallback_secret_paths: HashSet::new(),
+            match_result_paths: HashSet::new(),
             truncated: false,
             literals,
             material_envs: HashSet::new(),

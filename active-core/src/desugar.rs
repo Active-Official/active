@@ -367,6 +367,10 @@ enum ScanStep {
         source: NodeId,
         binder: String,
     },
+    Match {
+        scrutinee: NodeId,
+        arms: Vec<NodeId>,
+    },
     Children(Vec<NodeId>),
     None,
 }
@@ -514,6 +518,12 @@ impl<'a> RecursionCheck<'a> {
                     source: *source,
                     binder: binder.clone(),
                 },
+                Some(Node::Match {
+                    scrutinee, arms, ..
+                }) => ScanStep::Match {
+                    scrutinee: *scrutinee,
+                    arms: arms.iter().map(|arm| arm.body).collect(),
+                },
                 Some(node) => ScanStep::Children(secret::node_children(node)),
                 None => ScanStep::None,
             };
@@ -536,6 +546,22 @@ impl<'a> RecursionCheck<'a> {
                     let element_set = self.intern(element_binders);
                     work.push((element, element_set));
                     work.push((source, set_id));
+                }
+                ScanStep::Match { scrutinee, arms } => {
+                    // L-P23: arm bodies inherit the binder stack at the
+                    // Match's position. The scrutinee is root-anchored and
+                    // never binder-bound: an Ident's first segment is a
+                    // free let reference, and a Ref target is free.
+                    for body in arms {
+                        work.push((body, set_id));
+                    }
+                    match self.module.get(scrutinee) {
+                        Some(Node::Ident(name)) => {
+                            self.resolve_scrutinee_ident(name, &mut out)?;
+                        }
+                        Some(Node::Ref(target)) => self.resolve_ref_target(*target, &mut out)?,
+                        _ => work.push((scrutinee, set_id)),
+                    }
                 }
                 ScanStep::Children(children) => {
                     for child in children {
@@ -567,6 +593,65 @@ impl<'a> RecursionCheck<'a> {
         };
         out.insert(target.0);
         out.extend(self.let_closure(name)?);
+        Ok(())
+    }
+
+    /// Match-scrutinee `Ident`: the scrutinee is a root-anchored path.
+    /// Resolve the exact terminal value node when the head is a root
+    /// field, so `state.inner` reads only `inner` and not the whole
+    /// `state` table. A root field wins over a same-named let. If the
+    /// head is not a root field, preserve the let-reference behavior.
+    fn resolve_scrutinee_ident(
+        &mut self,
+        name: &str,
+        out: &mut BTreeSet<u32>,
+    ) -> Result<(), CheckTrip> {
+        let segments: Vec<&str> = name.split('.').collect();
+        let mut target = self.module.root;
+        let mut root_namespace = false;
+        for (index, segment) in segments.iter().enumerate() {
+            let Some(current) = target else {
+                break;
+            };
+            match self.module.get(current) {
+                Some(Node::Table { fields }) => match fields.get(*segment) {
+                    Some(child) => {
+                        if index == 0 {
+                            root_namespace = true;
+                        }
+                        target = Some(*child);
+                    }
+                    None => {
+                        target = None;
+                        break;
+                    }
+                },
+                _ => {
+                    target = None;
+                    break;
+                }
+            }
+        }
+        if root_namespace {
+            if let Some(target) = target {
+                out.insert(target.0);
+            }
+            return Ok(());
+        }
+        let head = segments.first().copied().unwrap_or(name);
+        self.resolve_name(head, out)
+    }
+
+    /// A Match scrutinee Ref reads its exact target node, not every
+    /// structural ancestor. Resolve the target's root path and map it to
+    /// the value node at that path: a sibling leaf read cannot claim the
+    /// containing table, while a read of the containing table itself can.
+    fn resolve_ref_target(
+        &mut self,
+        target: NodeId,
+        out: &mut BTreeSet<u32>,
+    ) -> Result<(), CheckTrip> {
+        self.resolve_target(target, out)?;
         Ok(())
     }
 
@@ -1791,6 +1876,22 @@ fn rebuild(work: &Module, key: CopyKey, ctx: &CopyCtx, clause: &Clause) -> Resul
         Node::ApplyConstraint { target, constraint } => Node::ApplyConstraint {
             target: copy_of(*target),
             constraint: constraint.clone(),
+        },
+        Node::Match {
+            path,
+            scrutinee,
+            arms,
+        } => Node::Match {
+            path: path.clone(),
+            scrutinee: copy_of(*scrutinee),
+            arms: arms
+                .iter()
+                .map(|arm| crate::ir::MatchArm {
+                    member: arm.member.clone(),
+                    body: copy_of(arm.body),
+                    span: arm.span.clone(),
+                })
+                .collect(),
         },
         Node::Semantic { tag, inner } => Node::Semantic {
             tag: *tag,

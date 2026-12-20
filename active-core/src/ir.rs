@@ -3,7 +3,7 @@
 use indexmap::IndexMap;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::convert::schema_extract::ExtractError;
 use crate::diag::{Diagnostic, Span};
@@ -12,6 +12,16 @@ use crate::unify::PendingMerge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
+
+/// Maximum dotted segments in a `match` scrutinee path. Shared by the
+/// parser and the schema-form encoder/decoder so neither can produce a
+/// shape the other refuses.
+pub(crate) const MAX_MATCH_PATH_SEGMENTS: usize = 256;
+/// Byte bounds for a Match scrutinee path, shared by the parser-facing
+/// shape check, the static Match check, and the schema-form codec so a
+/// decoded form can never carry a path the live checks would refuse late.
+pub(crate) const MAX_MATCH_PATH_SEGMENT_BYTES: usize = 1_000_000;
+pub(crate) const MAX_MATCH_PATH_BYTES: usize = 2_000_000;
 
 #[derive(Clone)]
 pub struct Module {
@@ -150,6 +160,12 @@ pub struct Module {
     /// (`spec/budgets.md` §1c). `0` means the parse was uncapped; the desugar
     /// pass treats that as no limit, mirroring the parse.
     pub parse_node_cap: usize,
+    /// Authored spelling of each `Ident` rewritten to a `Ref` (L-P12/L-P23).
+    /// Kept parallel to the parser's temporary map so runtime analysis can
+    /// distinguish two paths that resolve to one shared node. Host-built
+    /// nodes and synthetic refs carry no spelling and are resolved by their
+    /// structural target instead.
+    pub(crate) resolved_spellings: HashMap<NodeId, String>,
 }
 
 /// Formatter that runs a value's usual `Debug` output through identity
@@ -866,6 +882,7 @@ enum EmitClass {
 
 // Identity tag bytes (L-P22 ENCODING BOUNDS). Tag 22 is reserved for Match
 // (Item 9); no Item 8 kind may use it.
+const ID_MATCH: u8 = 22;
 const ID_SCHEMA_TABLE: u8 = 23;
 const ID_SCHEMA_FIELD: u8 = 24;
 const ID_SCHEMA_ARRAY: u8 = 25;
@@ -1311,6 +1328,46 @@ impl<'a> IdentityEncoder<'a> {
                 steps.push(IdentityStep::Text(format!("{tag:?}")));
                 push_child(&mut steps, inner, depth);
             }
+            Node::Match {
+                path,
+                scrutinee,
+                arms,
+            } => {
+                // Tag-22 Match identity (Item 9): path-only scrutinee
+                // identity plus per-arm presence/member and a class-1
+                // length-prefixed E(body). The scrutinee's resolved target
+                // subtree is deliberately omitted, so same-path contracts
+                // pair even when the target's structure differs.
+                let _ = scrutinee;
+                steps.push(IdentityStep::U8(ID_MATCH));
+                let count = u32::try_from(path.len()).map_err(|_| IDENTITY_U32)?;
+                steps.push(IdentityStep::U32(count));
+                for segment in path {
+                    steps.push(IdentityStep::Authored(segment));
+                }
+                steps.push(IdentityStep::U8(0));
+                let count = u32::try_from(arms.len()).map_err(|_| IDENTITY_U32)?;
+                steps.push(IdentityStep::U32(count));
+                for arm in arms {
+                    match &arm.member {
+                        Some(member) => {
+                            steps.push(IdentityStep::U8(1));
+                            steps.push(IdentityStep::Authored(member.clone()));
+                        }
+                        None => steps.push(IdentityStep::U8(0)),
+                    }
+                    // The only legal arm-body class is 1; the payload is
+                    // the length-prefixed E(body) (no second child prefix).
+                    steps.push(IdentityStep::U8(1));
+                    steps.push(IdentityStep::BeginLen);
+                    steps.push(IdentityStep::Node {
+                        id: arm.body,
+                        depth: depth + 1,
+                        form: IdentityForm::Unnamed,
+                    });
+                    steps.push(IdentityStep::EndLen);
+                }
+            }
         }
         if !marker_substituted {
             steps.push(IdentityStep::Register { id, first });
@@ -1679,6 +1736,14 @@ impl<'a> IdentityEncoder<'a> {
                     }
                 }
                 Node::SchemaArray { element } => stack.push(*element),
+                Node::Match {
+                    scrutinee, arms, ..
+                } => {
+                    stack.push(*scrutinee);
+                    for arm in arms {
+                        stack.push(arm.body);
+                    }
+                }
                 Node::Semantic { inner, .. } => stack.push(*inner),
                 Node::Ident(_) => {}
             }
@@ -2200,6 +2265,7 @@ impl Module {
             mixed_syntax: false,
             origins: HashMap::new(),
             parse_node_cap: 0,
+            resolved_spellings: HashMap::new(),
         }
     }
 
@@ -2267,13 +2333,36 @@ impl Module {
     /// guessing. Shared by the linter and the language server (C-043
     /// hover/definition).
     pub fn value_paths(&self) -> HashMap<NodeId, String> {
+        // Host-built modules can contain cycles, deep chains, and shared
+        // table DAGs; the walk is expansion-once, depth-bounded, and
+        // byte-bounded so a malformed graph cannot loop or allocate GBs.
+        const MAX_VALUE_PATH_DEPTH: usize = 256;
+        const MAX_VALUE_PATH_BYTES: usize = 32_000_000;
         let mut paths = HashMap::new();
+        // Duplicate binding names for one target must not make the map
+        // depend on HashMap iteration order: the lexicographically
+        // smallest name wins deterministically. A single pass avoids
+        // sorting arbitrary host-supplied binding names.
         for (name, id) in &self.bindings {
-            paths.insert(*id, name.clone());
+            match paths.entry(*id) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(name.clone());
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if name.as_str() < slot.get().as_str() {
+                        slot.insert(name.clone());
+                    }
+                }
+            }
         }
         if let Some(root) = self.root {
-            let mut stack = vec![(root, String::new())];
-            while let Some((id, path)) = stack.pop() {
+            let mut expanded: HashSet<NodeId> = HashSet::new();
+            let mut stack = vec![(root, String::new(), 0usize)];
+            let mut retained_bytes = 0usize;
+            'walk: while let Some((id, path, depth)) = stack.pop() {
+                if depth >= MAX_VALUE_PATH_DEPTH || !expanded.insert(id) {
+                    continue;
+                }
                 if let Some(Node::Table { fields }) = self.get(id) {
                     for (key, child) in fields {
                         let child_path = if path.is_empty() {
@@ -2281,8 +2370,12 @@ impl Module {
                         } else {
                             format!("{path}.{key}")
                         };
+                        retained_bytes = retained_bytes.saturating_add(child_path.len());
+                        if retained_bytes > MAX_VALUE_PATH_BYTES {
+                            break 'walk;
+                        }
                         paths.entry(*child).or_insert_with(|| child_path.clone());
-                        stack.push((*child, child_path));
+                        stack.push((*child, child_path, depth + 1));
                     }
                 }
             }
@@ -2430,6 +2523,25 @@ pub enum Node {
         tag: SemanticTag,
         inner: NodeId,
     },
+    /// L-P23: an exhaustive match over an enum-typed dotted path. The
+    /// scrutinee is a root-anchored path node (the parser emits an Ident
+    /// until graph construction), and every arm is an ordinary evaluated
+    /// dependency. `member: None` is the wildcard `_`.
+    Match {
+        path: Vec<String>,
+        scrutinee: NodeId,
+        arms: Vec<MatchArm>,
+    },
+}
+
+/// One arm of a [`Node::Match`]: `member` is `Some(text)` for a string
+/// pattern and `None` for the wildcard; `span` positions the pattern for
+/// E055 messages 5-8. `span` is not part of identity or schema form.
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub member: Option<String>,
+    pub body: NodeId,
+    pub span: Option<Span>,
 }
 
 /// L-P12: where a desugared node came from, recorded for diagnostics.
@@ -2725,6 +2837,155 @@ mod contracts_identity_tests {
 
     fn literal(module: &mut Module, value: Value) -> NodeId {
         module.add_node(Node::Literal(value))
+    }
+
+    #[test]
+    fn match_schema_form_v4_round_trip_identity_goldens() {
+        // E(Array) golden derived from the Item 8 literal table and the
+        // Item 9 E grammar: 292 bytes, independently written from the
+        // grammar before running the encoder.
+        let mut module = Module::new("golden");
+        let blob = module.add_node(Node::Literal(Value::Blob {
+            hash: [0u8; 32],
+            size: 3,
+            tainted: false,
+            media_type: "a/b".to_string(),
+            payload: Some(IDENTITY_MARKER.to_vec()),
+        }));
+        let media = module.add_node(Node::Literal(Value::String("a/b".to_string())));
+        let secret = module.add_node(Node::Secret { locator: media });
+        let content = module.add_node(Node::ContentAddressed {
+            media_type: media,
+            data: secret,
+        });
+        let mut entries = indexmap::IndexMap::new();
+        entries.insert(
+            "k".to_string(),
+            Value::Quantity(1.5, crate::types::Unit::Custom("widgets".to_string())),
+        );
+        entries.insert("s".to_string(), Value::String("hi".to_string()));
+        let table = module.add_node(Node::Literal(Value::Table(entries)));
+        let array = module.add_node(Node::Array {
+            elements: vec![blob, content, table],
+        });
+        let mut encoder = IdentityEncoder::new(&module, IdentityProjection::Full);
+        encoder
+            .run_work(vec![IdentityStep::Node {
+                id: array,
+                depth: 0,
+                form: IdentityForm::Unnamed,
+            }])
+            .expect("encode");
+        assert_eq!(
+            identity_hex(&encoder.out),
+            "0500000041727261790300000058000000070000004c69746572616c\
+4900000004000000426c6f6203000000612f62030000000000000000\
+01000000000000000000000000000000000000000000000000000000\
+00000000000c0000002a2a2a5345435245542a2a2a4c000000100000\
+00436f6e74656e7441646472657373656420000000070000004c6974\
+6572616c1100000006000000537472696e6703000000612f62100000\
+000c0000002a2a2a5345435245542a2a2a67000000070000004c6974\
+6572616c58000000050000005461626c6502000000010000006b2900\
+0000080000005175616e74697479000000000000f83f060000004375\
+73746f6d070000007769646765747301000000731000000006000000\
+537472696e67020000006869",
+            "array golden (292 bytes)"
+        );
+
+        let mut module = Module::new("binary");
+        let one = module.add_node(Node::Literal(Value::Int(1)));
+        let two = module.add_node(Node::Literal(Value::Int(2)));
+        let binary = module.add_node(Node::Binary {
+            op: BinOp::Add,
+            lhs: one,
+            rhs: two,
+        });
+        let mut encoder = IdentityEncoder::new(&module, IdentityProjection::Full);
+        encoder
+            .run_work(vec![IdentityStep::Node {
+                id: binary,
+                depth: 0,
+                form: IdentityForm::Unnamed,
+            }])
+            .expect("encode");
+        assert_eq!(
+            identity_hex(&encoder.out),
+            "0600000042696e617279030000004164641e000000070000004c6974\
+6572616c0f00000003000000496e7401000000000000001e00000007\
+0000004c69746572616c0f00000003000000496e7402000000000000\
+00",
+            "binary golden (85 bytes)"
+        );
+
+        // Match with a wildcard arm whose body is an array that contains
+        // itself: the arm body is depth 1 and the array ancestor is depth
+        // 1, so the cycle marker carries depth 1.
+        let mut module = Module::new("match-cycle");
+        let array = module.add_node(Node::Array { elements: vec![] });
+        if let Some(Node::Array { elements }) = module.get_mut(array) {
+            elements.push(array);
+        }
+        let scrutinee = module.add_node(Node::Ident("s".to_string()));
+        let match_id = module.add_node(Node::Match {
+            path: vec!["s".to_string()],
+            scrutinee,
+            arms: vec![crate::ir::MatchArm {
+                member: None,
+                body: array,
+                span: None,
+            }],
+        });
+        let mut encoder = IdentityEncoder::new(&module, IdentityProjection::Full);
+        encoder
+            .run_work(vec![IdentityStep::Node {
+                id: match_id,
+                depth: 0,
+                form: IdentityForm::Unnamed,
+            }])
+            .expect("encode");
+        assert_eq!(
+            identity_hex(&encoder.out),
+            "16010000000100000073000100000000011e000000050000004172726179\
+010000000d000000050000004379636c6501000000",
+            "Match cycle marker depth 1"
+        );
+
+        // Two arms sharing one body: first occurrence full, later
+        // occurrence a back-reference at first-position 26.
+        let mut module = Module::new("match-backref");
+        let one = module.add_node(Node::Literal(Value::Int(1)));
+        let scrutinee = module.add_node(Node::Ident("s".to_string()));
+        let match_id = module.add_node(Node::Match {
+            path: vec!["s".to_string()],
+            scrutinee,
+            arms: vec![
+                crate::ir::MatchArm {
+                    member: Some("a".to_string()),
+                    body: one,
+                    span: None,
+                },
+                crate::ir::MatchArm {
+                    member: Some("b".to_string()),
+                    body: one,
+                    span: None,
+                },
+            ],
+        });
+        let mut encoder = IdentityEncoder::new(&module, IdentityProjection::Full);
+        encoder
+            .run_work(vec![IdentityStep::Node {
+                id: match_id,
+                depth: 0,
+                form: IdentityForm::Unnamed,
+            }])
+            .expect("encode");
+        assert_eq!(
+            identity_hex(&encoder.out),
+            "160100000001000000730002000000010100000061011e000000070000004c69746572616c\
+0f00000003000000496e7401000000000000000101000000620113000000070000004261636b\
+526566040000001a000000",
+            "Match shared body BackRef at first-position 26"
+        );
     }
 
     #[test]

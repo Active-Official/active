@@ -2035,6 +2035,91 @@ fn comprehension_owner_all_enclosing_bindings() {
         error.to_string(),
         "comprehension recursion through binding 'a' is forbidden (E061)"
     );
+
+    // L-P23: Match is transparent for owner search. A Match's arms inherit
+    // the binder stack at the Match's position; the scrutinee is
+    // root-anchored and never binder-bound.
+    let cases = [
+        // A comprehension in a Match arm that reads an enclosing let owner
+        // refuses E061 naming the let.
+        (
+            "match-arm-owner",
+            "let x = [match state { \"a\" => [x for q in [1]], _ => [0] } for y in [1]]\nstate = \"a\"\n",
+            Some("x"),
+        ),
+        // Binder shadowing inside the arm is legal.
+        (
+            "match-arm-binder-shadow",
+            "let x = 1\nstate = \"a\"\nout = [match state { \"a\" => [x for x in [1]], _ => [0] } for y in [1]]\n",
+            None,
+        ),
+        // A Match in the element whose arm uses the element binder is legal.
+        (
+            "match-element-binder",
+            "state = \"a\"\nout = [match state { \"a\" => x, _ => 0 } for x in [1]]\n",
+            None,
+        ),
+        // A Match in a comprehension source whose scrutinee names the
+        // enclosing let is free in source scope: E061.
+        (
+            "match-source-free",
+            "let x = [[y for y in match x { \"a\" => [1], _ => [2] }] for q in [1]]\n",
+            Some("x"),
+        ),
+        // A Match scrutinee Ident whose head names the enclosing let is
+        // free even though it sits inside the element.
+        (
+            "match-scrutinee-let-head",
+            "let x = { inner = \"a\", out = [match x.inner { \"a\" => 1, _ => 0 } for q in [1]] }\n",
+            Some("x"),
+        ),
+        // A scrutinee path to a sibling leaf reads only that leaf; the
+        // containing table is not an input to the comprehension.
+        (
+            "match-scrutinee-field-descendant",
+            "state = { inner = \"a\", out = [match state.inner { \"a\" => 1, _ => 0 } for q in [1]] }\n",
+            None,
+        ),
+        // A scrutinee naming the whole containing table does read the
+        // comprehension result and remains E061.
+        (
+            "match-scrutinee-field-owner",
+            "state = { inner = \"a\", out = [match state { \"a\" => 1, _ => 0 } for q in [1]] }\n",
+            Some("state"),
+        ),
+        // An unrelated scrutinee inside the comprehension is legal.
+        (
+            "match-scrutinee-unrelated",
+            "state = \"a\"\nout = [match state { \"a\" => 1, _ => 0 } for q in [1]]\n",
+            None,
+        ),
+    ];
+    for (name, source, owner) in cases {
+        let module = parse(source, name).expect("parse");
+        let result = active_core::desugar::check_no_comprehension_recursion(&module);
+        match owner {
+            Some(owner) => {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: expected E061"));
+                assert_eq!(error.code(), "E061", "{name}");
+                assert!(
+                    error.to_string().contains(&format!("'{owner}'")),
+                    "{name}: {error}"
+                );
+            }
+            None => {
+                assert!(
+                    result.is_ok(),
+                    "{name}: {}",
+                    result
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
 }
 
 fn hand_module(nodes: Vec<Node>, bindings: &[(&str, u32)], root: Option<u32>) -> Module {

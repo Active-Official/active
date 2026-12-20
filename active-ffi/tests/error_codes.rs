@@ -301,6 +301,41 @@ fn a_refused_comprehension_reports_code_1_from_check_eval_and_validate() {
     }
 }
 
+/// An exhaustive-match refusal (E055) is a fail-closed source refusal:
+/// `active_check`, `active_eval`, and `active_validate` all report the
+/// parse class, and the two surfaces agree.
+#[test]
+fn a_match_refusal_reports_code_1_from_check_eval_and_validate() {
+    let Some(api) = load_or_skip() else {
+        return;
+    };
+    // SAFETY: see `an_unresolved_identifier_reports_code_2`.
+    unsafe {
+        let handle = parse(
+            &api,
+            "schema = { state = Enum(\"idle\", \"running\") }\nstate = \"idle\"\ncode = match state { \"idle\" => 0 }\n",
+        );
+        let rows = drain(&api, (api.check)(handle, ptr::null()));
+        assert!(
+            rows.iter().any(|(code, sev)| code == "E055" && *sev == 1),
+            "match refusal is an E055 error; got {rows:?}"
+        );
+        assert_eq!((api.last_error)(), PARSE, "check class");
+
+        let rows = drain(&api, (api.validate)(handle, ptr::null()));
+        assert!(
+            rows.iter().any(|(code, sev)| code == "E055" && *sev == 1),
+            "validate must not hide the refusal; got {rows:?}"
+        );
+        assert_eq!((api.last_error)(), PARSE, "validate agrees with check");
+
+        let value = (api.eval)(handle, ptr::null());
+        assert!(value.is_null(), "the document denotes no value");
+        assert_eq!((api.last_error)(), PARSE, "eval agrees with check");
+        (api.module_free)(handle);
+    }
+}
+
 /// A source that resolves through a cycle is a distinct refusal (E051),
 /// and it too crosses the boundary as the parse class.
 #[test]

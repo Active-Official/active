@@ -1,0 +1,3 @@
+schema = { state = Enum("idle", "running") }
+state = "idle"
+code = match state { "idle" => 0 }

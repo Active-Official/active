@@ -2270,6 +2270,12 @@ fn collect_for_redaction(
             Some(Node::Table { fields }) => stack.extend(fields.values().copied()),
             Some(Node::Quantity { value, .. }) => stack.push(*value),
             Some(Node::Semantic { inner, .. }) => stack.push(*inner),
+            Some(Node::Match {
+                scrutinee, arms, ..
+            }) => {
+                stack.push(*scrutinee);
+                stack.extend(arms.iter().map(|arm| arm.body));
+            }
             Some(Node::ContentAddressed { media_type, data }) => {
                 stack.push(*media_type);
                 stack.push(*data);

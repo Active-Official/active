@@ -36,7 +36,7 @@ const MAX_SCHEMA_FORM_DEPTH: usize = 256;
 const FORM_MAGIC: &[u8] = b"active-live-schema\0";
 /// The format version. A bump is a format change. Version 2 adds the
 /// root-schema `check` rules; version 1 forms decode with no checks.
-const FORM_VERSION: u32 = 3;
+const FORM_VERSION: u32 = 4;
 /// A hostile count cannot force an allocation past this many entries.
 const MAX_FORM_ENTRIES: usize = 1_000_000;
 
@@ -128,7 +128,7 @@ pub fn extract_schema_form(
         .enumerate()
         .map(|(index, id)| (*id, index as u32))
         .collect();
-    let version = schema_form_version(module, module.schema, &order)?;
+    let version = schema_form_version(module, profile, module.schema, &order)?;
     pre_validate_schema_form(module, profile, module.schema, &order, &indices, version)?;
 
     let mut writer = Writer::new();
@@ -187,17 +187,22 @@ pub fn extract_schema_form(
     Ok(Some(writer.finish()?))
 }
 
-/// The feature-floor version actually encoded (L-P22): 2 baseline, 3 when a
-/// collected table carries contracts or a non-root table carries checks.
+/// The feature-floor version actually encoded: 2 baseline; 3 when a
+/// collected table carries contracts or a non-root table carries checks;
+/// 4 when a collected, non-redacted node is a Match (a Match redacted to
+/// T_REDACTED or living outside the closure does not raise it).
 fn schema_form_version(
     module: &Module,
+    profile: &SecretProfile,
     root: Option<NodeId>,
     order: &[NodeId],
 ) -> Result<u32, ExtractError> {
     let mut version = 2;
     for id in order {
-        // Item 9 (Match) raises 4 and Item 12 (Clock/Instant) raises 5;
-        // neither node kind exists in this item.
+        // Item 12 (Clock/Instant) raises 5 in that item's ruling.
+        if matches!(module.get(*id), Some(Node::Match { .. })) && !profile.node_is_secret(*id) {
+            version = version.max(4);
+        }
         if let Some(Node::SchemaTable { contracts, .. }) = module.get(*id) {
             if !contracts.is_empty() {
                 version = version.max(3);
@@ -379,7 +384,204 @@ fn pre_validate_schema_form(
         validate_units(module, *id, profile)?;
         validate_node_texts(module, *id)?;
     }
+    validate_match_graph(module, order, profile)?;
     validate_schema_graph(module, order)?;
+    Ok(())
+}
+
+fn match_path_byte_len(path: &[String]) -> usize {
+    path.iter()
+        .map(String::len)
+        .fold(0usize, |acc, len| acc.saturating_add(len))
+        .saturating_add(path.len().saturating_sub(1))
+}
+
+/// Encoder pre-validation for Match (L-P23). The decoder refuses these
+/// shapes, so the encoder must never emit them. Checks run over the swept
+/// representation, so two distinct members that redact to one member are
+/// refused rather than written as duplicate arms. Redacted/outside-closure
+/// Matches are not visited, matching the encoding path.
+fn validate_match_graph(
+    module: &Module,
+    order: &[NodeId],
+    profile: &SecretProfile,
+) -> Result<(), ExtractError> {
+    fn validate_match_shape(
+        module: &Module,
+        id: NodeId,
+        path: &[String],
+        arms: &[crate::ir::MatchArm],
+        profile: &SecretProfile,
+        context: &str,
+    ) -> Result<(), ExtractError> {
+        if path.is_empty()
+            || path.len() > crate::ir::MAX_MATCH_PATH_SEGMENTS
+            || path.iter().any(|segment| {
+                segment.is_empty()
+                    || segment.contains('.')
+                    || segment.len() > crate::ir::MAX_MATCH_PATH_SEGMENT_BYTES
+            })
+            || match_path_byte_len(path) > crate::ir::MAX_MATCH_PATH_BYTES
+        {
+            return Err("schema form match path is invalid");
+        }
+        for segment in path {
+            check_text(segment)?;
+            let swept = sweep(profile, segment);
+            if swept.is_empty() || swept.contains('.') {
+                return Err("schema form swept match path segment is invalid");
+            }
+        }
+        let mut members: HashSet<String> = HashSet::new();
+        let mut raw_members: HashSet<String> = HashSet::new();
+        let mut wildcard = false;
+        for arm in arms {
+            match &arm.member {
+                Some(member) => {
+                    check_text(member)?;
+                    if !raw_members.insert(member.clone()) {
+                        return Err("schema form match has a duplicate member arm");
+                    }
+                    let swept = sweep(profile, member);
+                    if !members.insert(swept) {
+                        return Err("schema form has duplicate swept match members");
+                    }
+                    if wildcard {
+                        return Err("schema form match wildcard arm is not last");
+                    }
+                }
+                None => {
+                    if wildcard {
+                        return Err("schema form match has a duplicate wildcard");
+                    }
+                    wildcard = true;
+                }
+            }
+        }
+        if !matches!(module.get(id), Some(Node::Match { .. })) {
+            return Err("schema form match node missing");
+        }
+        let _ = context;
+        Ok(())
+    }
+    for id in order {
+        let Some(node) = module.get(*id) else {
+            continue;
+        };
+        let Node::Match {
+            path,
+            scrutinee,
+            arms,
+        } = node
+        else {
+            continue;
+        };
+        // Mirror the encoder's redaction condition: a Match encoded as
+        // T_REDACTED is opaque and has no shape to validate.
+        if !is_schema_node(node) && module_contains_material_node(module, *id, profile) {
+            continue;
+        }
+        validate_match_shape(module, *id, path, arms, profile, "match")?;
+        if matches!(
+            module.get(*scrutinee),
+            Some(Node::SchemaField { .. } | Node::SchemaTable { .. } | Node::SchemaArray { .. })
+        ) {
+            return Err("schema form match scrutinee is a schema node");
+        }
+    }
+    validate_match_cycles(module, order)
+}
+
+fn module_contains_material_node(module: &Module, id: NodeId, profile: &SecretProfile) -> bool {
+    // Use the same predicate as collect/encode_node: a non-schema node the
+    // profile marks secret is emitted as T_REDACTED.
+    module
+        .get(id)
+        .is_some_and(|node| !is_schema_node(node) && profile.node_is_secret(id))
+}
+
+/// Refuse a Match that reaches itself through scrutinee/arm edges. The
+/// encoder writes those edges, so it must reject a cycle before writing.
+fn validate_match_cycles(module: &Module, order: &[NodeId]) -> Result<(), ExtractError> {
+    fn children(module: &Module, id: NodeId) -> Vec<NodeId> {
+        module
+            .get(id)
+            .map(crate::secret::node_children)
+            .unwrap_or_default()
+    }
+    if !module
+        .arena
+        .iter()
+        .any(|node| matches!(node, Node::Match { .. }))
+    {
+        return Ok(());
+    }
+    let count = module.arena.len();
+    let wanted: HashSet<u32> = order.iter().map(|id| id.0).collect();
+    let mut visited = vec![false; count];
+    let mut finish = Vec::with_capacity(count);
+    for start in 0..count {
+        if visited[start] {
+            continue;
+        }
+        let mut stack = vec![(start, false)];
+        while let Some((index, exiting)) = stack.pop() {
+            if exiting {
+                finish.push(index);
+                continue;
+            }
+            if visited[index] {
+                continue;
+            }
+            visited[index] = true;
+            stack.push((index, true));
+            for child in children(module, NodeId(index as u32)) {
+                let child = child.0 as usize;
+                if child < count && !visited[child] {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+    let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for index in 0..count {
+        for child in children(module, NodeId(index as u32)) {
+            let child = child.0 as usize;
+            if child < count {
+                reverse[child].push(index);
+            }
+        }
+    }
+    let mut component = vec![usize::MAX; count];
+    let mut sizes = Vec::new();
+    for &start in finish.iter().rev() {
+        if component[start] != usize::MAX {
+            continue;
+        }
+        let id = sizes.len();
+        sizes.push(0usize);
+        let mut stack = vec![start];
+        while let Some(index) = stack.pop() {
+            if component[index] != usize::MAX {
+                continue;
+            }
+            component[index] = id;
+            sizes[id] += 1;
+            stack.extend(reverse[index].iter().copied());
+        }
+    }
+    for index in 0..count {
+        if !wanted.contains(&(index as u32)) {
+            continue;
+        }
+        if !matches!(module.get(NodeId(index as u32)), Some(Node::Match { .. })) {
+            continue;
+        }
+        let id = NodeId(index as u32);
+        if sizes[component[index]] > 1 || children(module, id).contains(&id) {
+            return Err("schema form match graph has a cycle");
+        }
+    }
     Ok(())
 }
 
@@ -486,6 +688,17 @@ fn validate_node_texts(module: &Module, id: NodeId) -> Result<(), ExtractError> 
             }
         },
         Some(Node::Literal(value)) => check_value(value),
+        Some(Node::Match { path, arms, .. }) => {
+            for segment in path {
+                check_text(segment)?;
+            }
+            for arm in arms {
+                if let Some(member) = &arm.member {
+                    check_text(member)?;
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -725,6 +938,54 @@ fn validate_decoded_schema(module: &Module) -> Result<(), ExtractError> {
     let mut starts: Vec<NodeId> = Vec::new();
     for (index, node) in module.arena.iter().enumerate() {
         match node {
+            Node::Match {
+                path,
+                scrutinee,
+                arms,
+            } => {
+                if path.is_empty()
+                    || path.len() > crate::ir::MAX_MATCH_PATH_SEGMENTS
+                    || path.iter().any(|segment| {
+                        segment.is_empty()
+                            || segment.contains('.')
+                            || segment.len() > crate::ir::MAX_MATCH_PATH_SEGMENT_BYTES
+                    })
+                    || match_path_byte_len(path) > crate::ir::MAX_MATCH_PATH_BYTES
+                {
+                    return Err("schema form match path is invalid");
+                }
+                if matches!(
+                    module.get(*scrutinee),
+                    Some(
+                        Node::SchemaField { .. }
+                            | Node::SchemaTable { .. }
+                            | Node::SchemaArray { .. }
+                    )
+                ) {
+                    return Err("schema form match scrutinee is a schema node");
+                }
+                let mut members = HashSet::new();
+                let mut wildcard = false;
+                for arm in arms {
+                    match &arm.member {
+                        Some(member) => {
+                            if !members.insert(member.clone()) {
+                                return Err("schema form match has a duplicate member arm");
+                            }
+                            if wildcard {
+                                return Err("schema form match wildcard arm is not last");
+                            }
+                        }
+                        None => {
+                            if wildcard {
+                                return Err("schema form match has a duplicate wildcard");
+                            }
+                            wildcard = true;
+                        }
+                    }
+                }
+                starts.push(NodeId(index as u32));
+            }
             Node::SchemaTable { contracts, .. } => {
                 let mut seen_indices = HashSet::new();
                 let mut seen_keys = HashSet::new();
@@ -760,7 +1021,94 @@ fn validate_decoded_schema(module: &Module) -> Result<(), ExtractError> {
             _ => {}
         }
     }
-    validate_schema_graph(module, &starts)
+    validate_schema_graph(module, &starts)?;
+    validate_decoded_match_graph(module)
+}
+
+/// Refuse a Match that participates in a cycle. The decoder may rebuild
+/// arbitrary index references, so a Match could otherwise reach itself
+/// through its scrutinee or arm bodies and hang every later graph walk.
+/// The check is SCC-based and linear: a Match in a cyclic strongly
+/// connected component is refused, unrelated cycles are left alone.
+fn validate_decoded_match_graph(module: &Module) -> Result<(), ExtractError> {
+    fn children(module: &Module, id: NodeId) -> Vec<NodeId> {
+        module
+            .get(id)
+            .map(crate::secret::node_children)
+            .unwrap_or_default()
+    }
+    if !module
+        .arena
+        .iter()
+        .any(|node| matches!(node, Node::Match { .. }))
+    {
+        return Ok(());
+    }
+    let count = module.arena.len();
+    // Iterative Kosaraju: finishing order, then reverse-graph components.
+    let mut visited = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    for start in 0..count {
+        if visited[start] {
+            continue;
+        }
+        let mut stack = vec![(start, false)];
+        while let Some((index, exiting)) = stack.pop() {
+            if exiting {
+                order.push(index);
+                continue;
+            }
+            if visited[index] {
+                continue;
+            }
+            visited[index] = true;
+            stack.push((index, true));
+            for child in children(module, NodeId(index as u32)) {
+                let child = child.0 as usize;
+                if child < count && !visited[child] {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+    let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for index in 0..count {
+        for child in children(module, NodeId(index as u32)) {
+            let child = child.0 as usize;
+            if child < count {
+                reverse[child].push(index);
+            }
+        }
+    }
+    let mut component = vec![usize::MAX; count];
+    let mut sizes = Vec::new();
+    for &start in order.iter().rev() {
+        if component[start] != usize::MAX {
+            continue;
+        }
+        let id = sizes.len();
+        sizes.push(0usize);
+        let mut stack = vec![start];
+        while let Some(index) = stack.pop() {
+            if component[index] != usize::MAX {
+                continue;
+            }
+            component[index] = id;
+            sizes[id] += 1;
+            stack.extend(reverse[index].iter().copied());
+        }
+    }
+    for (index, node) in module.arena.iter().enumerate() {
+        if !matches!(node, Node::Match { .. }) {
+            continue;
+        }
+        let id = NodeId(index as u32);
+        let self_loop = children(module, id).contains(&id);
+        if sizes[component[index]] > 1 || self_loop {
+            return Err("schema form Match graph has a cycle");
+        }
+    }
+    Ok(())
 }
 
 /// A module with no value tree, source, or metadata: the container the
@@ -804,6 +1152,7 @@ fn empty_module() -> Module {
         mixed_syntax: false,
         origins: HashMap::new(),
         parse_node_cap: 0,
+        resolved_spellings: HashMap::new(),
     }
 }
 
@@ -891,6 +1240,12 @@ fn collect(
         }
         Node::SchemaArray { element } => children.push(*element),
         Node::Semantic { inner, .. } => children.push(*inner),
+        Node::Match {
+            scrutinee, arms, ..
+        } => {
+            children.push(*scrutinee);
+            children.extend(arms.iter().map(|arm| arm.body));
+        }
         Node::Literal(_) | Node::Ident(_) => {}
     }
     for child in children {
@@ -1105,6 +1460,31 @@ fn encode_node(
                 SemanticTag::Template => 2,
             });
             writer.u32(index_of(*inner, indices)?);
+        }
+        Node::Match {
+            path,
+            scrutinee,
+            arms,
+        } => {
+            writer.u8(T_MATCH);
+            let count = writer.checked_count(path.len());
+            writer.u32(count);
+            for segment in path {
+                writer.text(&sweep(profile, segment));
+            }
+            writer.u32(index_of(*scrutinee, indices)?);
+            let count = writer.checked_count(arms.len());
+            writer.u32(count);
+            for arm in arms {
+                match &arm.member {
+                    Some(member) => {
+                        writer.u8(1);
+                        writer.text(&sweep(profile, member));
+                    }
+                    None => writer.u8(0),
+                }
+                writer.u32(index_of(arm.body, indices)?);
+            }
         }
     }
     Ok(())
@@ -1551,14 +1931,81 @@ fn decode_node(reader: &mut Reader<'_>, count: usize, version: u32) -> Result<No
         },
         T_SEMANTIC => Node::Semantic {
             tag: match reader.u8()? {
-                0 => SemanticTag::Prompt,
-                1 => SemanticTag::Policy,
-                2 => SemanticTag::Template,
+                0 => crate::ir::SemanticTag::Prompt,
+                1 => crate::ir::SemanticTag::Policy,
+                2 => crate::ir::SemanticTag::Template,
                 _ => return Err("schema form semantic tag is invalid"),
             },
             inner: NodeId(reader.index(count)?),
         },
-        T_MATCH => return Err("schema form version does not support Match"),
+        T_MATCH => {
+            if version < 4 {
+                return Err("schema form version does not support Match");
+            }
+            let path_count = reader.count()?;
+            if path_count == 0 || path_count > crate::ir::MAX_MATCH_PATH_SEGMENTS {
+                return Err("schema form match path length is invalid");
+            }
+            let mut path = Vec::with_capacity(path_count);
+            let mut path_bytes = 0usize;
+            for _ in 0..path_count {
+                let segment = reader.text()?;
+                if segment.is_empty()
+                    || segment.contains('.')
+                    || segment.len() > crate::ir::MAX_MATCH_PATH_SEGMENT_BYTES
+                {
+                    return Err("schema form match path segment is invalid");
+                }
+                check_text(&segment)?;
+                if !path.is_empty() {
+                    path_bytes = path_bytes.saturating_add(1);
+                }
+                path_bytes = path_bytes.saturating_add(segment.len());
+                if path_bytes > crate::ir::MAX_MATCH_PATH_BYTES {
+                    return Err("schema form match path is invalid");
+                }
+                path.push(segment);
+            }
+            let scrutinee = NodeId(reader.index(count)?);
+            let arm_count = reader.count()?;
+            let mut arms = Vec::with_capacity(arm_count);
+            let mut members: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut wildcard = false;
+            for _ in 0..arm_count {
+                let presence = reader.u8()?;
+                let member = match presence {
+                    0 => None,
+                    1 => {
+                        let member = reader.text()?;
+                        check_text(&member)?;
+                        if !members.insert(member.clone()) {
+                            return Err("schema form match has a duplicate member arm");
+                        }
+                        Some(member)
+                    }
+                    _ => return Err("schema form match arm presence is invalid"),
+                };
+                if member.is_none() {
+                    if wildcard {
+                        return Err("schema form match has a duplicate wildcard");
+                    }
+                    wildcard = true;
+                } else if wildcard {
+                    return Err("schema form match wildcard arm is not last");
+                }
+                let body = NodeId(reader.index(count)?);
+                arms.push(crate::ir::MatchArm {
+                    member,
+                    body,
+                    span: None,
+                });
+            }
+            Node::Match {
+                path,
+                scrutinee,
+                arms,
+            }
+        }
         T_CLOCK => return Err("schema form version does not support Clock"),
         _ => return Err("schema form node tag is invalid"),
     })

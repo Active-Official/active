@@ -1026,6 +1026,12 @@ pub unsafe extern "C" fn active_eval(
                 set_last(ACTIVE_ERR_UNIT_MISMATCH);
                 std::ptr::null_mut()
             }
+            // L-P23: a static/runtime match refusal is a source refusal,
+            // pinned explicitly rather than left to the catch-all.
+            Err(EvalError::Match { .. }) => {
+                set_last(ACTIVE_ERR_PARSE);
+                std::ptr::null_mut()
+            }
             Err(_) => {
                 set_last(ACTIVE_ERR_PARSE);
                 std::ptr::null_mut()
@@ -1068,7 +1074,7 @@ fn error_code_for(code: &str) -> i32 {
         // expansion pass charges its emitted nodes against that same arena
         // cap, so it must not be filed as a schema failure (the handle-eval
         // path already reports E029/E050/E051 as PARSE through its catch-all).
-        "E029" | "E046" | "E050" | "E051" | "E061" => ACTIVE_ERR_PARSE,
+        "E029" | "E046" | "E050" | "E051" | "E055" | "E061" => ACTIVE_ERR_PARSE,
         // L-P05: a pure refusal keeps its own class through check and
         // validate too (eval maps the error variant directly).
         "E047" => ACTIVE_ERR_PURE_REFUSED,
@@ -1652,6 +1658,10 @@ pub unsafe extern "C" fn active_eval_sandboxed(
                 set_last(ACTIVE_ERR_PURE_REFUSED);
                 std::ptr::null_mut()
             }
+            Err(active_core::EvalError::Match { .. }) => {
+                set_last(ACTIVE_ERR_PARSE);
+                std::ptr::null_mut()
+            }
             Err(_) => {
                 set_last(ACTIVE_ERR_PARSE);
                 std::ptr::null_mut()
@@ -1826,6 +1836,8 @@ mod tests {
         // L-P15: the static comprehension-recursion refusal is the same
         // fail-closed source layer, never the schema default.
         assert_eq!(error_code_for("E061"), ACTIVE_ERR_PARSE);
+        // L-P23: an exhaustive-match refusal is the same source layer.
+        assert_eq!(error_code_for("E055"), ACTIVE_ERR_PARSE);
     }
 
     #[test]

@@ -1964,6 +1964,25 @@ impl<'a> Formatter<'a> {
             Some(Node::Semantic { tag, inner }) => {
                 format!("@{} {}", tag.as_str(), self.render_ml(*inner))
             }
+            Some(Node::Match { path, arms, .. }) => {
+                let mut rendered = format!("match {}", path.join("."));
+                rendered.push_str(" { ");
+                for (index, arm) in arms.iter().enumerate() {
+                    if index > 0 {
+                        rendered.push_str(", ");
+                    }
+                    match &arm.member {
+                        Some(member) => {
+                            rendered.push_str(&format!("\"{}\"", escape(member)));
+                        }
+                        None => rendered.push('_'),
+                    }
+                    rendered.push_str(" => ");
+                    rendered.push_str(&self.render_expr(arm.body));
+                }
+                rendered.push_str(" }");
+                rendered
+            }
             // Unreachable for every node the parser builds (named nodes
             // render by name, literals and containers by structure); the
             // old `<?>` placeholder broke re-parsing for the WHOLE

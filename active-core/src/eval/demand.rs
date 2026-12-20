@@ -9,10 +9,13 @@
 //! (see `spec/budgets.md` §2).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::diag::Diagnostic;
 use crate::ir::{AnnotationKind, Module, Node, NodeId, PatchOp, Value};
 use crate::secret::{node_children, SecretRedactor};
+
+use super::EvalError;
 
 /// What an evaluation is asked to materialise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,20 +120,250 @@ fn starts_with_segment(long: &str, short: &str) -> bool {
 /// body — has no rooted paths, so its whole content is brought in; a
 /// table on the demanded spine contributes only its path members, which
 /// keeps an undemanded sibling's value out.
-pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
-    let root = module.root?;
+/// Local deadline/work counter for the demand-cone closure walk.
+struct DemandTicks {
+    deadline: Option<std::time::Instant>,
+    wall_limit: u64,
+    ticks: u64,
+    limit: u64,
+}
+
+impl DemandTicks {
+    fn new(deadline: Option<std::time::Instant>, wall_limit: u64, limit: u64) -> Self {
+        Self {
+            deadline,
+            wall_limit,
+            ticks: 0,
+            limit,
+        }
+    }
+
+    fn tick(&mut self, module: &Module, node: NodeId, amount: u64) -> Result<(), EvalError> {
+        let before = self.ticks;
+        self.ticks = self.ticks.saturating_add(amount.max(1));
+        if self.ticks > self.limit {
+            return Err(EvalError::budget_exceeded(
+                crate::eval::BudgetKind::Nodes,
+                self.limit,
+                module,
+                Some(node),
+            ));
+        }
+        if before == 0 || before / 256 != self.ticks / 256 {
+            if let Some(end) = self.deadline {
+                if std::time::Instant::now() >= end {
+                    return Err(EvalError::budget_exceeded(
+                        crate::eval::BudgetKind::WallClock,
+                        self.wall_limit,
+                        module,
+                        Some(node),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn nodes_error(&self, module: &Module, node: NodeId) -> EvalError {
+        EvalError::budget_exceeded(
+            crate::eval::BudgetKind::Nodes,
+            self.limit,
+            module,
+            Some(node),
+        )
+    }
+
+    fn pending_error(&self, module: &Module, node: NodeId) -> EvalError {
+        EvalError::budget_exceeded(
+            crate::eval::BudgetKind::Nodes,
+            MAX_CONE_PATH_ENTRIES as u64,
+            module,
+            Some(node),
+        )
+    }
+
+    fn charge_path_bytes(
+        &mut self,
+        module: &Module,
+        node: NodeId,
+        bytes: usize,
+    ) -> Result<(), EvalError> {
+        if bytes > 0 {
+            self.tick(module, node, (bytes as u64 / 64).max(1))?;
+        }
+        Ok(())
+    }
+}
+
+const MAX_CONE_PATH_DEPTH: usize = 256;
+const MAX_CONE_PATH_ENTRIES: usize = 65_536;
+const MAX_CONE_PATH_BYTES: usize = 16_000_000;
+
+/// All document paths per node for the demand cone, with the same
+/// cycle/depth/entry bounds and byte-aware metering as the static path
+/// map. A shared node keeps every alias path so a cone through one alias
+/// still sees the whole demanded subtree.
+fn cone_value_paths(
+    module: &Module,
+    work: &mut DemandTicks,
+) -> Result<HashMap<NodeId, Vec<String>>, EvalError> {
+    enum PathStep {
+        Enter {
+            id: NodeId,
+            path: String,
+            depth: usize,
+        },
+        Exit(NodeId),
+    }
+    let Some(root) = module.root else {
+        return Ok(HashMap::new());
+    };
+    let root_id = root;
+    let mut paths: HashMap<NodeId, Vec<String>> = HashMap::new();
+    let mut active: HashSet<NodeId> = HashSet::new();
+    let mut stack = vec![PathStep::Enter {
+        id: root,
+        path: String::new(),
+        depth: 0,
+    }];
+    let mut entries = 0usize;
+    let mut total_bytes = 0usize;
+    while let Some(step) = stack.pop() {
+        match step {
+            PathStep::Exit(id) => {
+                active.remove(&id);
+            }
+            PathStep::Enter { id, path, depth } => {
+                work.tick(module, id, 1)?;
+                if depth > MAX_CONE_PATH_DEPTH || entries >= MAX_CONE_PATH_ENTRIES {
+                    return Err(work.nodes_error(module, id));
+                }
+                if !active.insert(id) {
+                    return Err(work.nodes_error(module, id));
+                }
+                stack.push(PathStep::Exit(id));
+                match module.get(id) {
+                    Some(Node::Table { fields }) => {
+                        for (key, child) in fields {
+                            work.tick(module, *child, 1)?;
+                            let bytes = path.len().saturating_add(key.len()).saturating_add(1);
+                            work.charge_path_bytes(module, *child, bytes)?;
+                            if entries >= MAX_CONE_PATH_ENTRIES
+                                || depth >= MAX_CONE_PATH_DEPTH
+                                || total_bytes.saturating_add(bytes) > MAX_CONE_PATH_BYTES
+                            {
+                                return Err(work.nodes_error(module, *child));
+                            }
+                            entries += 1;
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            let child_path = if path.is_empty() {
+                                key.clone()
+                            } else {
+                                format!("{path}.{key}")
+                            };
+                            // The map entry retains its own copy beside the
+                            // path string on the traversal stack.
+                            work.charge_path_bytes(module, *child, child_path.len())?;
+                            paths.entry(*child).or_default().push(child_path.clone());
+                            stack.push(PathStep::Enter {
+                                id: *child,
+                                path: child_path,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                    Some(Node::Array { elements }) => {
+                        for (index, child) in elements.iter().enumerate() {
+                            work.tick(module, *child, 1)?;
+                            let index_text = index.to_string();
+                            let bytes = path
+                                .len()
+                                .saturating_add(index_text.len())
+                                .saturating_add(2);
+                            work.charge_path_bytes(module, *child, bytes)?;
+                            if entries >= MAX_CONE_PATH_ENTRIES
+                                || depth >= MAX_CONE_PATH_DEPTH
+                                || total_bytes.saturating_add(bytes) > MAX_CONE_PATH_BYTES
+                            {
+                                return Err(work.nodes_error(module, *child));
+                            }
+                            entries += 1;
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            let child_path = format!("{path}[{index}]");
+                            work.charge_path_bytes(module, *child, child_path.len())?;
+                            paths.entry(*child).or_default().push(child_path.clone());
+                            stack.push(PathStep::Enter {
+                                id: *child,
+                                path: child_path,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for values in paths.values_mut() {
+        let bytes: usize = values.iter().map(String::len).sum();
+        work.tick(module, root_id, values.len() as u64)?;
+        work.charge_path_bytes(module, root_id, bytes)?;
+        values.sort();
+        values.dedup();
+    }
+    Ok(paths)
+}
+
+/// Deterministic path -> node index over every retained cone alias path,
+/// metered before building and sorting.
+fn build_cone_path_index<'a>(
+    module: &Module,
+    node: NodeId,
+    paths: &'a HashMap<NodeId, Vec<String>>,
+    work: &mut DemandTicks,
+) -> Result<HashMap<&'a str, NodeId>, EvalError> {
+    let mut entries: Vec<(&'a str, NodeId)> = Vec::new();
+    for (id, node_paths) in paths {
+        work.tick(module, *id, 1)?;
+        for path in node_paths {
+            work.charge_path_bytes(module, *id, path.len())?;
+            entries.push((path.as_str(), *id));
+        }
+    }
+    work.tick(module, node, entries.len() as u64)?;
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0).then(left.1 .0.cmp(&right.1 .0)));
+    Ok(entries.into_iter().collect())
+}
+
+pub(crate) fn cone_closure_budgeted(
+    module: &Module,
+    path: &str,
+    deadline: Option<std::time::Instant>,
+    wall_limit: u64,
+    tick_limit: u64,
+) -> Result<Option<Closure>, EvalError> {
+    let mut work = DemandTicks::new(deadline, wall_limit, tick_limit);
+    let Some(root) = module.root else {
+        return Ok(None);
+    };
     // Resolve through the root table only: a cone is a document subtree.
+    work.charge_path_bytes(module, root, path.len())?;
     {
         let mut id = root;
         for segment in path.split('.') {
+            work.tick(module, id, 1)?;
             let Some(Node::Table { fields }) = module.get(id) else {
-                return None;
+                return Ok(None);
             };
-            id = *fields.get(segment)?;
+            let Some(next) = fields.get(segment) else {
+                return Ok(None);
+            };
+            id = *next;
         }
     }
     let n = module.arena.len();
-    let paths = module.value_paths();
+    work.tick(module, root, (n as u64 / 256).max(1))?;
+    let paths = cone_value_paths(module, &mut work)?;
     let mut members = vec![false; n];
     // Subtree expansion is tracked apart from membership so a subtree whose
     // root is already a path member still has every child walked (§2.2.3).
@@ -140,9 +373,13 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     mark(root, &mut members, &mut stack);
     // Path members: the demanded subtree, its ancestors, and every value
     // under it. A sibling's path is not in the cone set, so it stays out.
-    for (id, p) in &paths {
-        if path_in_cone(p, path) {
-            mark(*id, &mut members, &mut stack);
+    for (id, node_paths) in &paths {
+        for p in node_paths {
+            work.tick(module, *id, 1)?;
+            if path_in_cone(p, path) {
+                mark(*id, &mut members, &mut stack);
+                break;
+            }
         }
     }
     // Structural and transform inputs the demanded paths read regardless
@@ -150,7 +387,14 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     // the profile selector and bodies the merge reads, a patch whose
     // target is in the cone, and the candidates of an in-cone merge.
     if let Some(envelope) = crate::envelope::envelope_root(module) {
-        include_subtree(module, envelope, &mut members, &mut expanded, &mut stack);
+        include_subtree(
+            module,
+            envelope,
+            &mut members,
+            &mut expanded,
+            &mut stack,
+            &mut work,
+        )?;
     }
     // Document-level selector keys are always demanded. They are a handful
     // of tiny nodes a whole-document diagnostic or the envelope gate reads
@@ -160,14 +404,29 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     if let Some(Node::Table { fields }) = module.get(root) {
         for key in ["active_mode", "active_capabilities", "active_profile"] {
             if let Some(&selector) = fields.get(key) {
-                include_subtree(module, selector, &mut members, &mut expanded, &mut stack);
+                include_subtree(
+                    module,
+                    selector,
+                    &mut members,
+                    &mut expanded,
+                    &mut stack,
+                    &mut work,
+                )?;
             }
         }
     }
     // The profile bodies are the merge inputs; a selector with no bodies
     // still reports W002 above, so this loop is empty in that case.
     for &body in module.profiles.values() {
-        include_subtree(module, body, &mut members, &mut expanded, &mut stack);
+        work.tick(module, body, 1)?;
+        include_subtree(
+            module,
+            body,
+            &mut members,
+            &mut expanded,
+            &mut stack,
+            &mut work,
+        )?;
     }
     // §2.2.6: the runtime secret seeds are material on every demand. The
     // seed text is computed by a `secret(...)` locator expression, so the
@@ -181,14 +440,25 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     // already pays for `value_paths`.
     for index in 0..n {
         let id = NodeId(index as u32);
+        work.tick(module, id, 1)?;
         if matches!(module.get(id), Some(Node::Secret { .. })) {
-            include_subtree(module, id, &mut members, &mut expanded, &mut stack);
+            include_subtree(
+                module,
+                id,
+                &mut members,
+                &mut expanded,
+                &mut stack,
+                &mut work,
+            )?;
         }
     }
+    let mut alias_index: Option<HashMap<&str, NodeId>> = None;
     for &patch in &module.patches {
+        work.tick(module, patch, 1)?;
         let Some(Node::PatchDirective { op }) = module.get(patch) else {
             continue;
         };
+        work.charge_path_bytes(module, patch, op_path_bytes(op))?;
         // A rename writes its destination as well as its source, so it is
         // a member when either path lies in the cone; when only the
         // destination does, the source subtree comes along so the moved
@@ -209,10 +479,22 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
                     || crate::envelope::is_envelope_path(from)
                     || crate::envelope::is_envelope_path(&dest)
                 {
-                    if let Some((source, _)) =
-                        paths.iter().find(|(_, p)| p.as_str() == from.as_str())
+                    if alias_index.is_none() {
+                        alias_index =
+                            Some(build_cone_path_index(module, patch, &paths, &mut work)?);
+                    }
+                    if let Some(source) = alias_index
+                        .as_ref()
+                        .and_then(|index| index.get(from.as_str()).copied())
                     {
-                        include_subtree(module, *source, &mut members, &mut expanded, &mut stack);
+                        include_subtree(
+                            module,
+                            source,
+                            &mut members,
+                            &mut expanded,
+                            &mut stack,
+                            &mut work,
+                        )?;
                     }
                     true
                 } else {
@@ -225,7 +507,10 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
         }
     }
     for (scope, pending) in &module.merge_pending {
+        work.tick(module, *scope, 1)?;
         for entry in pending {
+            work.tick(module, *scope, 1)?;
+            work.charge_path_bytes(module, *scope, entry.path.len())?;
             // The cone names a document path, so membership is tested
             // against `path`, not the scope-relative `local`. A merge into
             // the envelope is always a member for the same reason a patch
@@ -233,13 +518,15 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
             if path_in_cone(&entry.path, path) || crate::envelope::is_envelope_path(&entry.path) {
                 mark(*scope, &mut members, &mut stack);
                 for candidate in &entry.candidates {
+                    work.tick(module, candidate.node, 1)?;
                     include_subtree(
                         module,
                         candidate.node,
                         &mut members,
                         &mut expanded,
                         &mut stack,
-                    );
+                        &mut work,
+                    )?;
                 }
             }
         }
@@ -266,7 +553,8 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
                 &mut members,
                 &mut expanded,
                 &mut stack,
-            );
+                &mut work,
+            )?;
         }
     }
     // An annotation predicate on an in-cone key is validated against the
@@ -275,10 +563,17 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     // nodes — `build_graph` resolves every binding `Ident` to a `Ref` —
     // so an operand outside the cone would read `None` and drop an
     // in-cone `T006` the full run emits.
-    let binding_nodes: std::collections::HashSet<NodeId> =
-        module.bindings.values().copied().collect();
+    let mut binding_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    for (name, binding) in &module.bindings {
+        work.tick(module, *binding, 1)?;
+        work.charge_path_bytes(module, *binding, name.len())?;
+        binding_nodes.insert(*binding);
+    }
     for (node_id, anns) in &module.annotations {
+        work.tick(module, *node_id, 1)?;
         for ann in anns {
+            work.tick(module, *node_id, 1)?;
+            work.charge_path_bytes(module, *node_id, ann.path.len())?;
             let AnnotationKind::Constraint { expr, .. } = &ann.kind else {
                 continue;
             };
@@ -297,13 +592,36 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
             // a `Ref` (and `value` to the annotated node), so the operand
             // subgraph reached from `expr` carries every `Ref` target the
             // predicate reads.
-            include_subtree(module, *expr, &mut members, &mut expanded, &mut stack);
+            include_subtree(
+                module,
+                *expr,
+                &mut members,
+                &mut expanded,
+                &mut stack,
+                &mut work,
+            )?;
         }
     }
     // L-P22 contract checks: a check whose mapped read paths intersect
     // the cone (or a path another check demanded) runs, and its read
     // values enter the closure. Empty/unresolvable footprints always run.
-    let contract_owners = contract_owning_paths(module);
+    let contract_owners = if module.schema_checks.is_empty() {
+        HashMap::new()
+    } else {
+        let (owners, truncated) =
+            contract_owning_paths_budgeted(module, 65_536, |node, amount| {
+                work.tick(module, node, amount)
+            })?;
+        if truncated {
+            return Err(EvalError::budget_exceeded(
+                crate::eval::BudgetKind::Nodes,
+                tick_limit,
+                module,
+                None,
+            ));
+        }
+        owners
+    };
     // `demanded` is the check-driven path set the closure exposes; the
     // cone path itself is tracked separately so it is not reported as a
     // check-demanded name.
@@ -311,16 +629,20 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     let mut path_scope: BTreeSet<String> = BTreeSet::new();
     path_scope.insert(path.to_string());
     if !contract_owners.is_empty() {
-        let path_index: HashMap<&str, NodeId> =
-            paths.iter().map(|(id, p)| (p.as_str(), *id)).collect();
+        if alias_index.is_none() {
+            alias_index = Some(build_cone_path_index(module, root, &paths, &mut work)?);
+        }
+        let path_index = alias_index.as_ref().expect("alias index built");
         let mut included: HashSet<(u32, usize)> = HashSet::new();
         loop {
             let mut changed = false;
             for (contract, owners) in &contract_owners {
+                work.tick(module, *contract, 1)?;
                 let Some(rules) = module.schema_checks.get(contract) else {
                     continue;
                 };
                 for (index, rule) in rules.iter().enumerate() {
+                    work.tick(module, rule.expr, 1)?;
                     if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
                         continue;
                     }
@@ -330,17 +652,28 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
                     let mut include = false;
                     let mut read_paths: Vec<String> = Vec::new();
                     for owner in owners {
-                        match contract_check_paths(module, rule.expr, owner) {
+                        work.tick(module, rule.expr, 1)?;
+                        work.charge_path_bytes(module, rule.expr, owner.len())?;
+                        match contract_check_paths_all(module, rule.expr, owner, &paths, &mut work)?
+                        {
                             None => {
                                 include = true;
                                 break;
                             }
                             Some(candidates) => {
-                                if candidates.iter().any(|candidate| {
-                                    path_scope.iter().any(|wanted| {
-                                        crate::eval::demand::path_in_cone(candidate, wanted)
-                                    })
-                                }) {
+                                let mut scope_hit = false;
+                                'candidates: for candidate in &candidates {
+                                    for wanted in &path_scope {
+                                        work.tick(module, rule.expr, 1)?;
+                                        let compared = candidate.len().min(wanted.len()).max(1);
+                                        work.charge_path_bytes(module, rule.expr, compared)?;
+                                        if crate::eval::demand::path_in_cone(candidate, wanted) {
+                                            scope_hit = true;
+                                            break 'candidates;
+                                        }
+                                    }
+                                }
+                                if scope_hit {
                                     include = true;
                                     read_paths.extend(candidates);
                                 }
@@ -356,7 +689,9 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
                     // The owning table is validated when its check runs,
                     // even when the table itself lies outside the cone.
                     for owner in owners {
+                        work.charge_path_bytes(module, rule.expr, owner.len())?;
                         demanded.insert(owner.clone());
+                        work.charge_path_bytes(module, rule.expr, owner.len())?;
                         path_scope.insert(owner.clone());
                         // Mark the owning table node only: marking its
                         // subtree would drag every undemanded contract key
@@ -366,9 +701,17 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
                         }
                     }
                     for read in read_paths {
+                        work.charge_path_bytes(module, rule.expr, read.len())?;
                         demanded.insert(read.clone());
+                        work.charge_path_bytes(module, rule.expr, read.len())?;
                         path_scope.insert(read.clone());
+                        let prefix_budget = read
+                            .len()
+                            .saturating_mul(read.bytes().filter(|byte| *byte == b'.').count() + 1);
+                        work.charge_path_bytes(module, rule.expr, prefix_budget)?;
                         for prefix in path_prefixes(&read) {
+                            work.tick(module, rule.expr, 1)?;
+                            work.charge_path_bytes(module, rule.expr, prefix.len())?;
                             if let Some(node) = path_index.get(prefix.as_str()).copied() {
                                 include_subtree(
                                     module,
@@ -376,7 +719,8 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
                                     &mut members,
                                     &mut expanded,
                                     &mut stack,
-                                );
+                                    &mut work,
+                                )?;
                             }
                         }
                     }
@@ -403,25 +747,33 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
     // `Ref` target, an inline expression part, an array element) is
     // expanded as it drains, so the result stays a pure function of the
     // module and the path.
-    let footprints: Vec<(NodeId, Vec<NodeId>, Vec<String>)> = module
-        .schema_checks
-        .values()
-        .flatten()
-        .map(|rule| {
-            let (ids, names) = check_footprint(module, rule.expr);
-            (rule.expr, ids, names)
-        })
-        .collect();
+    let mut footprint_cache: HashMap<NodeId, CheckFootprint> = HashMap::new();
+    let mut footprints: Vec<(NodeId, CheckFootprint)> = Vec::new();
+    for rule in module.schema_checks.values().flatten() {
+        work.tick(module, rule.expr, 1)?;
+        let shared = if let Some(shared) = footprint_cache.get(&rule.expr) {
+            shared.clone()
+        } else {
+            let (ids, names) = check_footprint(module, rule.expr, &mut work)?;
+            let shared = Arc::new((ids, names));
+            footprint_cache.insert(rule.expr, shared.clone());
+            shared
+        };
+        footprints.push((rule.expr, shared));
+    }
     // Reverse indexes: a node id, or a demanded name, to the checks that
     // read it. Built once from the footprints, so an event reaches only
     // the checks it can actually pull in.
     let mut node_readers: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut name_readers: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, (_, ids, names)) in footprints.iter().enumerate() {
-        for id in ids {
+    for (index, (_, shared)) in footprints.iter().enumerate() {
+        work.tick(module, footprints[index].0, 1)?;
+        for id in &shared.0 {
+            work.tick(module, *id, 1)?;
             node_readers.entry(id.0).or_default().push(index);
         }
-        for name in names {
+        for name in &shared.1 {
+            work.charge_path_bytes(module, footprints[index].0, name.len())?;
             name_readers.entry(name.clone()).or_default().push(index);
         }
     }
@@ -436,33 +788,77 @@ pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
         // A new member: expand its value dependencies and pull in every
         // check whose predicate ranges over it.
         while let Some(id) = stack.pop() {
-            expand_node(module, &paths, id, &mut members, &mut expanded, &mut stack);
+            work.tick(module, id, 1)?;
+            expand_node(
+                module,
+                &paths,
+                id,
+                &mut members,
+                &mut expanded,
+                &mut stack,
+                &mut work,
+            )?;
             if let Some(readers) = node_readers.get(&id.0) {
                 for &index in readers {
-                    include_check(&mut state, index, &mut members, &mut stack);
+                    work.tick(module, id, 1)?;
+                    include_check(
+                        &mut state,
+                        index,
+                        &mut members,
+                        &mut stack,
+                        module,
+                        &mut work,
+                    )?;
                 }
             }
         }
         // A newly demanded name: carry its schema default and pull in
         // every check whose predicate reads it.
         while let Some(name) = state.name_queue.pop() {
-            include_demanded_default(module, &name, &mut members, &mut expanded, &mut stack);
+            work.charge_path_bytes(module, root, name.len())?;
+            include_demanded_default(
+                module,
+                &name,
+                &mut members,
+                &mut expanded,
+                &mut stack,
+                &mut work,
+            )?;
             if let Some(readers) = name_readers.get(name.as_str()) {
                 for &index in readers {
-                    include_check(&mut state, index, &mut members, &mut stack);
+                    work.tick(module, root, 1)?;
+                    include_check(
+                        &mut state,
+                        index,
+                        &mut members,
+                        &mut stack,
+                        module,
+                        &mut work,
+                    )?;
                 }
             }
         }
     }
     let count = members.iter().filter(|member| **member).count();
-    Some(Closure::Cone {
+    Ok(Some(Closure::Cone {
         path: path.to_string(),
         members,
         count,
         paths: state.demanded.into_iter().collect(),
-    })
+    }))
 }
 
+/// Compute the closure of `path` over `module` (`§2.2`) with a finite
+/// linear work ceiling. Direct callers that do not supply a clock use
+/// this wrapper; `evaluate_demanded` routes through the budgeted form.
+pub fn cone_closure(module: &Module, path: &str) -> Option<Closure> {
+    let tick_limit = (module.arena.len() as u64)
+        .saturating_mul(128)
+        .max(1_000_000);
+    cone_closure_budgeted(module, path, None, 0, tick_limit)
+        .ok()
+        .flatten()
+}
 /// Mark `id` a member (idempotent) and queue it for dependency expansion.
 fn mark(id: NodeId, members: &mut [bool], stack: &mut Vec<NodeId>) {
     let index = id.0 as usize;
@@ -490,9 +886,11 @@ fn include_subtree(
     members: &mut [bool],
     expanded: &mut [bool],
     stack: &mut Vec<NodeId>,
-) {
-    let mut work = vec![root];
-    while let Some(id) = work.pop() {
+    work: &mut DemandTicks,
+) -> Result<(), EvalError> {
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        work.tick(module, id, 1)?;
         let index = id.0 as usize;
         if index >= members.len() || expanded[index] {
             continue;
@@ -500,9 +898,13 @@ fn include_subtree(
         expanded[index] = true;
         mark(id, members, stack);
         if let Some(node) = module.get(id) {
-            work.extend(node_children(node));
+            for child in node_children(node) {
+                work.tick(module, child, 1)?;
+                pending.push(child);
+            }
         }
     }
+    Ok(())
 }
 
 /// Mark the schema default value node of one `§2.2.5`-demanded name that
@@ -517,29 +919,33 @@ fn include_demanded_default(
     members: &mut [bool],
     expanded: &mut [bool],
     stack: &mut Vec<NodeId>,
-) {
+    work: &mut DemandTicks,
+) -> Result<(), EvalError> {
     let Some(schema_id) = module.schema else {
-        return;
+        return Ok(());
     };
     let Some(Node::SchemaTable { fields, .. }) = module.get(schema_id) else {
-        return;
+        return Ok(());
     };
     let Some(&field_id) = fields.get(name) else {
-        return;
+        return Ok(());
     };
     if let Some(Node::SchemaField { field }) = module.get(field_id) {
         if let Some(default_id) = field.default {
-            include_subtree(module, default_id, members, expanded, stack);
+            include_subtree(module, default_id, members, expanded, stack, work)?;
         }
     }
+    Ok(())
 }
 
 /// The `§2.2.5` check-inclusion fixpoint state: each check's static read
 /// footprint (the node ids and `Ident` names its predicate ranges over),
 /// the per-check "already in the closure" flags, the demanded names, and
 /// the queue of newly demanded names still to process.
+type CheckFootprint = Arc<(Vec<NodeId>, Vec<String>)>;
+
 struct CheckDemand {
-    footprints: Vec<(NodeId, Vec<NodeId>, Vec<String>)>,
+    footprints: Vec<(NodeId, CheckFootprint)>,
     included: Vec<bool>,
     demanded: BTreeSet<String>,
     name_queue: Vec<String>,
@@ -555,21 +961,32 @@ fn include_check(
     index: usize,
     members: &mut [bool],
     stack: &mut Vec<NodeId>,
-) {
+    module: &Module,
+    work: &mut DemandTicks,
+) -> Result<(), EvalError> {
     if state.included[index] {
-        return;
+        return Ok(());
     }
     state.included[index] = true;
     let (expr, names) = {
-        let (expr, _, names) = &state.footprints[index];
-        (*expr, names.clone())
+        let (expr, shared) = &state.footprints[index];
+        let bytes: usize = shared
+            .1
+            .iter()
+            .map(|name| name.len().saturating_add(1))
+            .sum();
+        work.charge_path_bytes(module, *expr, bytes)?;
+        (*expr, shared.1.clone())
     };
     for name in names {
+        work.tick(module, expr, 1)?;
+        work.charge_path_bytes(module, expr, name.len())?;
         if state.demanded.insert(name.clone()) {
             state.name_queue.push(name);
         }
     }
     mark(expr, members, stack);
+    Ok(())
 }
 
 /// Mark the constraint-argument nodes of every schema field whose
@@ -578,121 +995,207 @@ fn include_check(
 /// with the document path, where a `SchemaArray` element contributes a
 /// `[]` wildcard. A `one_of` branch shares its field's path, so it is
 /// visited with the same prefix and contributes its own arguments.
+#[allow(clippy::too_many_arguments)]
 fn include_schema_inputs(
     module: &Module,
-    id: NodeId,
-    prefix: &str,
+    root: NodeId,
+    root_prefix: &str,
     cone: &str,
     members: &mut [bool],
     expanded: &mut [bool],
     stack: &mut Vec<NodeId>,
-) {
-    match module.get(id) {
-        Some(Node::SchemaTable {
-            fields, contracts, ..
-        }) => {
-            for (key, child) in fields {
-                let child_path = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                include_schema_inputs(module, *child, &child_path, cone, members, expanded, stack);
+    work: &mut DemandTicks,
+) -> Result<(), EvalError> {
+    enum SchemaStep {
+        Enter {
+            id: NodeId,
+            prefix: String,
+            depth: usize,
+        },
+        Exit(NodeId),
+    }
+    let mut active: HashSet<NodeId> = HashSet::new();
+    let mut visited: HashSet<(u32, String)> = HashSet::new();
+    let mut entries = 0usize;
+    let mut total_bytes = 0usize;
+    let mut pending = vec![SchemaStep::Enter {
+        id: root,
+        prefix: root_prefix.to_string(),
+        depth: 0,
+    }];
+    while let Some(step) = pending.pop() {
+        match step {
+            SchemaStep::Exit(id) => {
+                active.remove(&id);
             }
-            // L-P22: a contract's fields project at the owning table's
-            // path, so they share `prefix`. Skipping the contract edge
-            // left an in-cone contract key's constraints and `requires`
-            // unmaterialised, and validation then read them as absent.
-            for contract in contracts {
-                include_schema_inputs(
-                    module,
-                    contract.schema,
-                    prefix,
-                    cone,
-                    members,
-                    expanded,
-                    stack,
-                );
-            }
-        }
-        Some(Node::SchemaField { field }) => {
-            // `path_in_cone` compares on segment boundaries, so an element
-            // schema path (`a[].f`) sits under the array cone `a`; a cone
-            // only ever names a dotted path through tables (`cone_closure`
-            // resolves segments through `Node::Table` fields), so it never
-            // carries a bracket to match against the wildcard.
-            if path_in_cone(prefix, cone) {
-                // SOLID-005: validation reads the trigger field's value to
-                // decide T004/T010. The argument node alone is a string, so
-                // the trigger field itself must join the cone or the cone
-                // check silently skips T010 that the full run emits.
-                if let Some(requires) = field.requires {
-                    if let Some(target) = literal_requires_target(module, requires) {
-                        if let Some(schema_root) = module.schema {
-                            RequiresChain {
-                                module,
-                                schema: schema_root,
-                                members,
-                                expanded,
-                                stack,
-                                visited: BTreeSet::new(),
+            SchemaStep::Enter { id, prefix, depth } => {
+                work.tick(module, id, 1)?;
+                if depth > MAX_CONE_PATH_DEPTH
+                    || entries >= MAX_CONE_PATH_ENTRIES
+                    || total_bytes > MAX_CONE_PATH_BYTES
+                {
+                    return Err(work.nodes_error(module, id));
+                }
+                if !active.insert(id) {
+                    // A schema cycle cannot be materialised as a finite cone.
+                    return Err(work.nodes_error(module, id));
+                }
+                work.charge_path_bytes(module, id, prefix.len())?;
+                if !visited.insert((id.0, prefix.clone())) {
+                    active.remove(&id);
+                    continue;
+                }
+                entries += 1;
+                pending.push(SchemaStep::Exit(id));
+                match module.get(id) {
+                    Some(Node::SchemaTable {
+                        fields, contracts, ..
+                    }) => {
+                        for (key, child) in fields {
+                            work.tick(module, *child, 1)?;
+                            let bytes = prefix.len().saturating_add(key.len()).saturating_add(1);
+                            work.charge_path_bytes(module, *child, bytes)?;
+                            if pending.len() >= MAX_CONE_PATH_ENTRIES {
+                                return Err(work.pending_error(module, *child));
                             }
-                            .include(prefix, &target);
+                            if entries >= MAX_CONE_PATH_ENTRIES
+                                || depth >= MAX_CONE_PATH_DEPTH
+                                || total_bytes.saturating_add(bytes) > MAX_CONE_PATH_BYTES
+                            {
+                                return Err(work.nodes_error(module, *child));
+                            }
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            let child_path = if prefix.is_empty() {
+                                key.clone()
+                            } else {
+                                format!("{prefix}.{key}")
+                            };
+                            pending.push(SchemaStep::Enter {
+                                id: *child,
+                                prefix: child_path,
+                                depth: depth + 1,
+                            });
+                        }
+                        for contract in contracts {
+                            work.tick(module, contract.schema, 1)?;
+                            work.charge_path_bytes(module, contract.schema, prefix.len())?;
+                            if pending.len() >= MAX_CONE_PATH_ENTRIES {
+                                return Err(work.pending_error(module, contract.schema));
+                            }
+                            if entries >= MAX_CONE_PATH_ENTRIES
+                                || depth >= MAX_CONE_PATH_DEPTH
+                                || total_bytes.saturating_add(prefix.len()) > MAX_CONE_PATH_BYTES
+                            {
+                                return Err(work.nodes_error(module, contract.schema));
+                            }
+                            total_bytes = total_bytes.saturating_add(prefix.len());
+                            pending.push(SchemaStep::Enter {
+                                id: contract.schema,
+                                prefix: prefix.clone(),
+                                depth: depth + 1,
+                            });
                         }
                     }
-                }
-                for arg in [
-                    field.min,
-                    field.max,
-                    field.min_len,
-                    field.max_len,
-                    field.pattern,
-                    field.format,
-                    field.enum_descriptions,
-                    field.requires,
-                    field.default,
-                    field.blob_media_type,
-                    field.blob_max_size,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    include_subtree(module, arg, members, expanded, stack);
+                    Some(Node::SchemaField { field }) => {
+                        if path_in_cone(&prefix, cone) {
+                            if let Some(requires) = field.requires {
+                                if let Some(target) = literal_requires_target(module, requires) {
+                                    if let Some(schema_root) = module.schema {
+                                        RequiresChain {
+                                            module,
+                                            schema: schema_root,
+                                            members,
+                                            expanded,
+                                            stack,
+                                            work,
+                                            visited: BTreeSet::new(),
+                                        }
+                                        .include(&prefix, target)?;
+                                    }
+                                }
+                            }
+                            for arg in [
+                                field.min,
+                                field.max,
+                                field.min_len,
+                                field.max_len,
+                                field.pattern,
+                                field.format,
+                                field.enum_descriptions,
+                                field.requires,
+                                field.default,
+                                field.blob_media_type,
+                                field.blob_max_size,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                work.tick(module, arg, 1)?;
+                                include_subtree(module, arg, members, expanded, stack, work)?;
+                            }
+                        }
+                        for branch in &field.one_of {
+                            work.tick(module, *branch, 1)?;
+                            work.charge_path_bytes(module, *branch, prefix.len())?;
+                            if pending.len() >= MAX_CONE_PATH_ENTRIES {
+                                return Err(work.pending_error(module, *branch));
+                            }
+                            if entries >= MAX_CONE_PATH_ENTRIES
+                                || depth >= MAX_CONE_PATH_DEPTH
+                                || total_bytes.saturating_add(prefix.len()) > MAX_CONE_PATH_BYTES
+                            {
+                                return Err(work.nodes_error(module, *branch));
+                            }
+                            total_bytes = total_bytes.saturating_add(prefix.len());
+                            pending.push(SchemaStep::Enter {
+                                id: *branch,
+                                prefix: prefix.clone(),
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                    Some(Node::SchemaArray { element }) => {
+                        work.tick(module, *element, 1)?;
+                        let element_prefix = if prefix.is_empty() {
+                            "[]".to_string()
+                        } else {
+                            format!("{prefix}[]")
+                        };
+                        work.charge_path_bytes(module, *element, element_prefix.len())?;
+                        if pending.len() >= MAX_CONE_PATH_ENTRIES {
+                            return Err(work.pending_error(module, *element));
+                        }
+                        if entries >= MAX_CONE_PATH_ENTRIES
+                            || depth >= MAX_CONE_PATH_DEPTH
+                            || total_bytes.saturating_add(element_prefix.len())
+                                > MAX_CONE_PATH_BYTES
+                        {
+                            return Err(work.nodes_error(module, *element));
+                        }
+                        total_bytes = total_bytes.saturating_add(element_prefix.len());
+                        pending.push(SchemaStep::Enter {
+                            id: *element,
+                            prefix: element_prefix,
+                            depth: depth + 1,
+                        });
+                    }
+                    _ => {}
                 }
             }
-            for branch in &field.one_of {
-                include_schema_inputs(module, *branch, prefix, cone, members, expanded, stack);
-            }
         }
-        Some(Node::SchemaArray { element }) => {
-            let element_prefix = if prefix.is_empty() {
-                "[]".to_string()
-            } else {
-                format!("{prefix}[]")
-            };
-            include_schema_inputs(
-                module,
-                *element,
-                &element_prefix,
-                cone,
-                members,
-                expanded,
-                stack,
-            );
-        }
-        _ => {}
     }
+    Ok(())
 }
 
 /// The literal `requires` target, or a `let`-bound literal target.
 /// A computed target (`requires = env("T")`) is only known at run time,
 /// so it cannot seed the static cone; validation still reads it from
 /// the argument node, which `include_schema_inputs` materialises.
-fn literal_requires_target(module: &Module, id: NodeId) -> Option<String> {
+fn literal_requires_target(module: &Module, id: NodeId) -> Option<&str> {
     match module.get(id)? {
-        Node::Literal(Value::String(text)) => Some(text.clone()),
+        Node::Literal(Value::String(text)) => Some(text.as_str()),
         Node::Ref(to) => match module.get(*to)? {
-            Node::Literal(Value::String(text)) => Some(text.clone()),
+            Node::Literal(Value::String(text)) => Some(text.as_str()),
             _ => None,
         },
         _ => None,
@@ -743,43 +1246,75 @@ struct RequiresChain<'a> {
     members: &'a mut [bool],
     expanded: &'a mut [bool],
     stack: &'a mut Vec<NodeId>,
+    work: &'a mut DemandTicks,
     visited: BTreeSet<String>,
 }
 
 impl RequiresChain<'_> {
-    fn include(&mut self, field_path: &str, target: &str) {
-        let mut candidates: Vec<String> = Vec::new();
-        // A field under an array wildcard has no single static sibling
-        // table; the root spelling can still resolve.
-        if !field_path.contains("[]") {
-            if let Some((parent, _)) = field_path.rsplit_once('.') {
-                if !parent.is_empty() {
-                    candidates.push(format!("{parent}.{target}"));
+    fn include(&mut self, field_path: &str, target: &str) -> Result<(), EvalError> {
+        // Iterative so a host-built long `requires` chain cannot recurse
+        // past the thread stack; `visited` breaks cycles.
+        let mut pending: Vec<(String, String)> = vec![(field_path.to_string(), target.to_string())];
+        while let Some((field_path, target)) = pending.pop() {
+            let mut candidates: Vec<String> = Vec::new();
+            // A field under an array wildcard has no single static sibling
+            // table; the root spelling can still resolve.
+            if !field_path.contains("[]") {
+                if let Some((parent, _)) = field_path.rsplit_once('.') {
+                    if !parent.is_empty() {
+                        let bytes = parent.len().saturating_add(target.len()).saturating_add(1);
+                        self.work.tick(self.module, self.schema, 1)?;
+                        self.work
+                            .charge_path_bytes(self.module, self.schema, bytes)?;
+                        candidates.push(format!("{parent}.{target}"));
+                    }
                 }
             }
-        }
-        candidates.push(target.to_string());
-        for candidate in candidates {
-            if !self.visited.insert(candidate.clone()) {
-                continue;
+            self.work.tick(self.module, self.schema, 1)?;
+            self.work
+                .charge_path_bytes(self.module, self.schema, target.len())?;
+            candidates.push(target);
+            for candidate in candidates {
+                self.work.tick(self.module, self.schema, 1)?;
+                self.work
+                    .charge_path_bytes(self.module, self.schema, candidate.len())?;
+                if !self.visited.insert(candidate.clone()) {
+                    continue;
+                }
+                self.work.tick(
+                    self.module,
+                    self.schema,
+                    candidate.matches('.').count() as u64 + 1,
+                )?;
+                if let Some(value) = resolve_document_path(self.module, &candidate) {
+                    include_subtree(
+                        self.module,
+                        value,
+                        self.members,
+                        self.expanded,
+                        self.stack,
+                        self.work,
+                    )?;
+                }
+                let Some(schema_id) = schema_node_at(self.module, self.schema, &candidate) else {
+                    continue;
+                };
+                let Some(Node::SchemaField { field }) = self.module.get(schema_id) else {
+                    continue;
+                };
+                let Some(next) = field
+                    .requires
+                    .and_then(|id| literal_requires_target(self.module, id))
+                else {
+                    continue;
+                };
+                self.work.tick(self.module, self.schema, 1)?;
+                self.work
+                    .charge_path_bytes(self.module, self.schema, next.len())?;
+                pending.push((candidate, next.to_string()));
             }
-            if let Some(value) = resolve_document_path(self.module, &candidate) {
-                include_subtree(self.module, value, self.members, self.expanded, self.stack);
-            }
-            let Some(schema_id) = schema_node_at(self.module, self.schema, &candidate) else {
-                continue;
-            };
-            let Some(Node::SchemaField { field }) = self.module.get(schema_id) else {
-                continue;
-            };
-            let Some(next) = field
-                .requires
-                .and_then(|id| literal_requires_target(self.module, id))
-            else {
-                continue;
-            };
-            self.include(&candidate, &next);
         }
+        Ok(())
     }
 }
 
@@ -790,15 +1325,17 @@ impl RequiresChain<'_> {
 /// members, so an undemanded sibling of the demanded path stays out.
 fn expand_node(
     module: &Module,
-    paths: &HashMap<NodeId, String>,
+    paths: &HashMap<NodeId, Vec<String>>,
     id: NodeId,
     members: &mut [bool],
     expanded: &mut [bool],
     stack: &mut Vec<NodeId>,
-) {
+    work: &mut DemandTicks,
+) -> Result<(), EvalError> {
     let Some(node) = module.get(id) else {
-        return;
+        return Ok(());
     };
+    work.tick(module, id, 1)?;
     match node {
         Node::Table { fields } => {
             // A table member that is a spine ancestor keeps only its
@@ -806,8 +1343,9 @@ fn expand_node(
             // reached as a value has no rooted paths, so its whole
             // content comes in.
             for child in fields.values() {
+                work.tick(module, *child, 1)?;
                 if !paths.contains_key(child) {
-                    include_subtree(module, *child, members, expanded, stack);
+                    include_subtree(module, *child, members, expanded, stack, work)?;
                 }
             }
         }
@@ -819,7 +1357,8 @@ fn expand_node(
             // the cone, so `mark` alone would leave its fields
             // unmaterialised.
             for child in node_children(node) {
-                include_subtree(module, child, members, expanded, stack);
+                work.tick(module, child, 1)?;
+                include_subtree(module, child, members, expanded, stack, work)?;
             }
         }
     }
@@ -827,8 +1366,10 @@ fn expand_node(
         op: PatchOp::Set { value, .. },
     } = node
     {
-        include_subtree(module, *value, members, expanded, stack);
+        work.tick(module, *value, 1)?;
+        include_subtree(module, *value, members, expanded, stack, work)?;
     }
+    Ok(())
 }
 
 /// The static read footprint of one check predicate: every node in its
@@ -842,27 +1383,44 @@ fn expand_node(
 /// footprint always runs). A bare identifier (a single-segment value
 /// path) is relative to the owning table; a dotted or indexed path is
 /// root-anchored and maps to itself (L-P22 demand-cone ruling).
-pub(crate) fn contract_check_paths(
+fn contract_check_paths_inner<F, P>(
     module: &Module,
     expr: NodeId,
     owning_path: &str,
-) -> Option<Vec<String>> {
-    let paths = module.value_paths();
+    mut for_each_path: F,
+    mut poll: P,
+) -> Result<Option<Vec<String>>, EvalError>
+where
+    F: FnMut(
+        NodeId,
+        &mut Vec<String>,
+        &mut dyn FnMut(usize) -> Result<(), EvalError>,
+    ) -> Result<bool, EvalError>,
+    P: FnMut(usize) -> Result<(), EvalError>,
+{
     let mut reads: Vec<String> = Vec::new();
     let mut stack = vec![expr];
     let mut seen = std::collections::HashSet::new();
     let mut resolvable = true;
     while let Some(id) = stack.pop() {
+        poll(0)?;
         if !seen.insert(id) {
             continue;
         }
         match module.get(id) {
-            Some(Node::Ident(name)) => reads.push(join_owned_path(owning_path, name)),
-            Some(Node::Ref(target)) => match paths.get(target) {
-                Some(path) if path.contains('.') || path.contains('[') => reads.push(path.clone()),
-                Some(path) => reads.push(join_owned_path(owning_path, path)),
-                None => resolvable = false,
-            },
+            Some(Node::Ident(name)) => {
+                poll(
+                    name.len()
+                        .saturating_add(owning_path.len())
+                        .saturating_add(1),
+                )?;
+                reads.push(join_owned_path(owning_path, name));
+            }
+            Some(Node::Ref(target)) => {
+                if !for_each_path(*target, &mut reads, &mut poll)? {
+                    resolvable = false;
+                }
+            }
             Some(Node::Binary { lhs, rhs, .. }) => {
                 stack.push(*lhs);
                 stack.push(*rhs);
@@ -881,6 +1439,12 @@ pub(crate) fn contract_check_paths(
                     stack.push(*child);
                 }
             }
+            Some(Node::Match {
+                scrutinee, arms, ..
+            }) => {
+                stack.push(*scrutinee);
+                stack.extend(arms.iter().map(|arm| arm.body));
+            }
             Some(Node::Literal(_)) => {}
             // Any other expression kind does not resolve to a value path;
             // the footprint is unresolvable and the check runs.
@@ -889,24 +1453,175 @@ pub(crate) fn contract_check_paths(
         }
     }
     if !resolvable || reads.is_empty() {
-        return None;
+        return Ok(None);
+    }
+    for read in &reads {
+        poll(read.len())?;
     }
     reads.sort();
+    for read in &reads {
+        poll(read.len())?;
+    }
     reads.dedup();
-    Some(reads)
+    Ok(Some(reads))
 }
 
+/// Cumulative byte/work budget for contract predicate read-path derivation.
+/// One budget lives for the whole validation pass so a shared contract
+/// mounted on many owner tables cannot reset its allowance per owner.
+pub(crate) struct ContractPathBudget {
+    deadline: Option<std::time::Instant>,
+    wall_limit: u64,
+    spent: u64,
+    limit: u64,
+}
+
+impl ContractPathBudget {
+    pub(crate) fn new(deadline: Option<std::time::Instant>, wall_limit: u64, limit: u64) -> Self {
+        Self {
+            deadline,
+            wall_limit,
+            spent: 0,
+            limit,
+        }
+    }
+
+    fn poll(&mut self, module: &Module, node: NodeId, bytes: usize) -> Result<(), EvalError> {
+        let before = self.spent;
+        self.spent = self.spent.saturating_add(bytes as u64);
+        // Every polled node/edge costs at least one unit even when it
+        // contributes no path bytes.
+        self.spent = self.spent.saturating_add(1);
+        if self.spent > self.limit {
+            return Err(EvalError::budget_exceeded(
+                crate::eval::BudgetKind::Nodes,
+                self.limit,
+                module,
+                Some(node),
+            ));
+        }
+        if before == 0 || before / 256 != self.spent / 256 {
+            if let Some(end) = self.deadline {
+                if std::time::Instant::now() >= end {
+                    return Err(EvalError::budget_exceeded(
+                        crate::eval::BudgetKind::WallClock,
+                        self.wall_limit,
+                        module,
+                        Some(node),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn contract_check_paths(
+    module: &Module,
+    expr: NodeId,
+    owning_path: &str,
+    paths: &HashMap<NodeId, String>,
+    budget: &mut ContractPathBudget,
+) -> Result<Option<Vec<String>>, EvalError> {
+    contract_check_paths_inner(
+        module,
+        expr,
+        owning_path,
+        |target, reads, poll: &mut dyn FnMut(usize) -> Result<(), EvalError>| {
+            let Some(path) = paths.get(&target) else {
+                return Ok(false);
+            };
+            poll(
+                path.len()
+                    .saturating_add(owning_path.len())
+                    .saturating_add(1),
+            )?;
+            if path.contains('.') || path.contains('[') {
+                reads.push(path.clone());
+            } else {
+                reads.push(join_owned_path(owning_path, path));
+            }
+            Ok(true)
+        },
+        |bytes: usize| budget.poll(module, expr, bytes),
+    )
+}
+
+fn contract_check_paths_all(
+    module: &Module,
+    expr: NodeId,
+    owning_path: &str,
+    paths: &HashMap<NodeId, Vec<String>>,
+    work: &mut DemandTicks,
+) -> Result<Option<Vec<String>>, EvalError> {
+    contract_check_paths_inner(
+        module,
+        expr,
+        owning_path,
+        |target, reads, poll: &mut dyn FnMut(usize) -> Result<(), EvalError>| {
+            let Some(node_paths) = paths.get(&target) else {
+                return Ok(false);
+            };
+            for path in node_paths {
+                poll(
+                    path.len()
+                        .saturating_add(owning_path.len())
+                        .saturating_add(1),
+                )?;
+                if path.contains('.') || path.contains('[') {
+                    reads.push(path.clone());
+                } else {
+                    reads.push(join_owned_path(owning_path, path));
+                }
+            }
+            Ok(true)
+        },
+        |bytes: usize| -> Result<(), EvalError> {
+            work.tick(module, expr, 1)?;
+            work.charge_path_bytes(module, expr, bytes)
+        },
+    )
+}
 /// Every owning table path for each contract in the schema tree (a shared
-/// contract node can sit on more than one table).
-fn contract_owning_paths(module: &Module) -> HashMap<NodeId, Vec<String>> {
+/// contract node can sit on more than one table). A shared schema DAG has
+/// exponentially many `(node, path)` pairs; callers that can be reached
+/// from host-built modules pass a tick callback, a path bound, and handle
+/// the truncated flag as fail-closed.
+pub(crate) fn contract_owning_paths_budgeted<F>(
+    module: &Module,
+    max_entries: usize,
+    mut tick: F,
+) -> Result<(HashMap<NodeId, Vec<String>>, bool), EvalError>
+where
+    F: FnMut(NodeId, u64) -> Result<(), EvalError>,
+{
+    fn charge_copy<F>(tick: &mut F, node: NodeId, bytes: usize) -> Result<(), EvalError>
+    where
+        F: FnMut(NodeId, u64) -> Result<(), EvalError>,
+    {
+        if bytes > 0 {
+            tick(node, (bytes as u64 / 64).max(1))?;
+        }
+        Ok(())
+    }
+    const MAX_DEPTH: usize = 256;
     let Some(root) = module.schema else {
-        return HashMap::new();
+        return Ok((HashMap::new(), false));
     };
     let mut map: HashMap<NodeId, Vec<String>> = HashMap::new();
+    let mut owner_sets: HashMap<NodeId, HashSet<String>> = HashMap::new();
     let mut stack = vec![(root, String::new(), 0usize)];
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: HashSet<(u32, String)> = HashSet::new();
+    let mut owner_entries = 0usize;
+    let mut truncated = false;
     while let Some((id, path, depth)) = stack.pop() {
-        if depth > 256 || !seen.insert((id.0, path.clone())) {
+        tick(id, 1)?;
+        if depth > MAX_DEPTH || seen.len() >= max_entries || owner_entries >= max_entries {
+            truncated = true;
+            break;
+        }
+        charge_copy(&mut tick, id, path.len())?;
+        if !seen.insert((id.0, path.clone())) {
             continue;
         }
         match module.get(id) {
@@ -914,13 +1629,44 @@ fn contract_owning_paths(module: &Module) -> HashMap<NodeId, Vec<String>> {
                 fields, contracts, ..
             }) => {
                 for contract in contracts {
-                    let owners = map.entry(contract.schema).or_default();
-                    if !owners.contains(&path) {
-                        owners.push(path.clone());
+                    tick(contract.schema, 1)?;
+                    if owner_entries >= max_entries || stack.len() >= max_entries {
+                        truncated = true;
+                        break;
                     }
+                    // O(1) membership: a shared contract reachable at many
+                    // owner paths must not pay a linear Vec scan per path.
+                    tick(contract.schema, 1)?;
+                    charge_copy(&mut tick, contract.schema, path.len())?;
+                    let inserted = owner_sets
+                        .entry(contract.schema)
+                        .or_default()
+                        .insert(path.clone());
+                    if inserted {
+                        tick(contract.schema, 1)?;
+                        charge_copy(&mut tick, contract.schema, path.len())?;
+                        map.entry(contract.schema).or_default().push(path.clone());
+                        owner_entries += 1;
+                    }
+                    tick(contract.schema, 1)?;
+                    charge_copy(&mut tick, contract.schema, path.len())?;
                     stack.push((contract.schema, path.clone(), depth + 1));
                 }
+                if truncated {
+                    break;
+                }
                 for (name, child) in fields {
+                    tick(*child, 1)?;
+                    if seen.len() >= max_entries || stack.len() >= max_entries || depth >= MAX_DEPTH
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    charge_copy(
+                        &mut tick,
+                        *child,
+                        path.len().saturating_add(name.len()).saturating_add(1),
+                    )?;
                     let child_path = if path.is_empty() {
                         name.clone()
                     } else {
@@ -928,23 +1674,59 @@ fn contract_owning_paths(module: &Module) -> HashMap<NodeId, Vec<String>> {
                     };
                     stack.push((*child, child_path, depth + 1));
                 }
+                if truncated {
+                    break;
+                }
             }
             Some(Node::SchemaField { field }) => {
                 for branch in &field.one_of {
+                    tick(*branch, 1)?;
+                    if seen.len() >= max_entries || stack.len() >= max_entries || depth >= MAX_DEPTH
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    charge_copy(&mut tick, *branch, path.len())?;
                     stack.push((*branch, path.clone(), depth + 1));
+                }
+                if truncated {
+                    break;
                 }
             }
             Some(Node::SchemaArray { element }) => {
+                tick(*element, 1)?;
+                if seen.len() >= max_entries || stack.len() >= max_entries || depth >= MAX_DEPTH {
+                    truncated = true;
+                    break;
+                }
+                charge_copy(&mut tick, *element, path.len())?;
                 stack.push((*element, path.clone(), depth + 1));
             }
             _ => {}
         }
     }
-    map
+    Ok((map, truncated))
+}
+
+/// Every owning table path for each contract in the schema tree (a shared
+/// contract node can sit on more than one table). Test-only compatibility
+/// wrapper; production callers use the budgeted walk.
+#[cfg(test)]
+pub(crate) fn contract_owning_paths(module: &Module) -> HashMap<NodeId, Vec<String>> {
+    contract_owning_paths_budgeted(module, usize::MAX, |_, _| Ok(()))
+        .map(|(map, _)| map)
+        .unwrap_or_default()
 }
 
 /// A path and every dotted ancestor prefix (array indices stay with their
 /// segment).
+fn op_path_bytes(op: &PatchOp) -> usize {
+    match op {
+        PatchOp::Set { path, .. } | PatchOp::Remove { path } => path.len(),
+        PatchOp::Rename { from, to } => from.len().saturating_add(to.len()),
+    }
+}
+
 fn path_prefixes(path: &str) -> Vec<String> {
     let segments: Vec<&str> = path.split('.').collect();
     (1..=segments.len())
@@ -954,7 +1736,7 @@ fn path_prefixes(path: &str) -> Vec<String> {
 }
 
 /// Prepend the owning table's projected path to a relative contract read.
-fn join_owned_path(owning_path: &str, read: &str) -> String {
+pub(crate) fn join_owned_path(owning_path: &str, read: &str) -> String {
     if owning_path.is_empty() {
         read.to_string()
     } else {
@@ -962,30 +1744,40 @@ fn join_owned_path(owning_path: &str, read: &str) -> String {
     }
 }
 
-fn check_footprint(module: &Module, expr: NodeId) -> (Vec<NodeId>, Vec<String>) {
+fn check_footprint(
+    module: &Module,
+    expr: NodeId,
+    work: &mut DemandTicks,
+) -> Result<(Vec<NodeId>, Vec<String>), EvalError> {
     let mut ids: Vec<NodeId> = Vec::new();
     let mut names: Vec<String> = Vec::new();
-    let mut work = vec![expr];
+    let mut pending = vec![expr];
     let mut seen = std::collections::HashSet::new();
-    while let Some(id) = work.pop() {
+    while let Some(id) = pending.pop() {
+        work.tick(module, id, 1)?;
         if !seen.insert(id) {
             continue;
         }
         ids.push(id);
         if let Some(node) = module.get(id) {
             if let Node::Ident(name) = node {
+                work.charge_path_bytes(module, id, name.len())?;
                 names.push(name.clone());
             }
-            work.extend(node_children(node));
+            for child in node_children(node) {
+                work.tick(module, child, 1)?;
+                pending.push(child);
+            }
             if let Node::PatchDirective {
                 op: PatchOp::Set { value, .. },
             } = node
             {
-                work.push(*value);
+                work.tick(module, *value, 1)?;
+                pending.push(*value);
             }
         }
     }
-    (ids, names)
+    Ok((ids, names))
 }
 
 /// What one evaluation cost, in the DP units `spec/budgets.md` already

@@ -1017,6 +1017,12 @@ fn ref_targets(module: &Module, id: NodeId) -> HashSet<NodeId> {
                 stack.push(*element);
                 stack.push(*source);
             }
+            Some(Node::Match {
+                scrutinee, arms, ..
+            }) => {
+                stack.push(*scrutinee);
+                stack.extend(arms.iter().map(|arm| arm.body));
+            }
             _ => {}
         }
     }
@@ -1233,6 +1239,15 @@ fn operator_count(module: &Module, id: NodeId) -> u64 {
                 stack.push(*element);
                 stack.push(*source);
             }
+            Some(Node::Match {
+                scrutinee, arms, ..
+            }) => {
+                // L-P23: a Match is one operator; its scrutinee and every
+                // arm body are operands (eager semantics).
+                count += 1;
+                stack.push(*scrutinee);
+                stack.extend(arms.iter().map(|arm| arm.body));
+            }
             _ => {}
         }
     }
@@ -1418,6 +1433,16 @@ fn hardcoded_secrets(module: &Module) -> Vec<Diagnostic> {
                             }
                             _ => stack.push((child, path.clone())),
                         }
+                    }
+                }
+                Some(Node::Match {
+                    scrutinee, arms, ..
+                }) => {
+                    // L-P23: literals in the scrutinee and in every arm
+                    // body are candidates at the Match's path.
+                    stack.push((*scrutinee, path.clone()));
+                    for arm in arms {
+                        stack.push((arm.body, path.clone()));
                     }
                 }
                 _ => {}

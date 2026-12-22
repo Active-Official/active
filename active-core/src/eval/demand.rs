@@ -45,6 +45,14 @@ pub enum Closure {
         /// the value the full run sees. Sorted and deduped.
         paths: Vec<String>,
     },
+    /// L-P33 overlay apply: the whole evaluated document (root, selected
+    /// profile, patches, schema inputs) without inactive profile bodies
+    /// or undemanded bindings. Post-walk transforms and validation run
+    /// over the whole tree, like `All`.
+    Set {
+        members: Vec<bool>,
+        count: usize,
+    },
 }
 
 impl Closure {
@@ -57,14 +65,16 @@ impl Closure {
     pub fn contains(&self, id: NodeId) -> bool {
         match self {
             Closure::All => true,
-            Closure::Cone { members, .. } => members.get(id.0 as usize).copied().unwrap_or(false),
+            Closure::Cone { members, .. } | Closure::Set { members, .. } => {
+                members.get(id.0 as usize).copied().unwrap_or(false)
+            }
         }
     }
 
-    /// The demanded path, or `None` for `All`.
+    /// The demanded path, or `None` for `All` and a root closure.
     pub fn path(&self) -> Option<&str> {
         match self {
-            Closure::All => None,
+            Closure::All | Closure::Set { .. } => None,
             Closure::Cone { path, .. } => Some(path.as_str()),
         }
     }
@@ -72,10 +82,11 @@ impl Closure {
     /// Whether `path` is an extra demanded path (`§2.2.5`): a check in
     /// the closure reads it but no value node carries it, so the field
     /// must be validated anyway (a schema default fill can then supply
-    /// the operand the check needs). `All` demands every path.
+    /// the operand the check needs). `All` and a root closure demand
+    /// every path.
     pub fn demands_path(&self, path: &str) -> bool {
         match self {
-            Closure::All => true,
+            Closure::All | Closure::Set { .. } => true,
             Closure::Cone { paths, .. } => paths.binary_search_by(|p| p.as_str().cmp(path)).is_ok(),
         }
     }
@@ -84,7 +95,7 @@ impl Closure {
     pub fn member_count(&self) -> Option<usize> {
         match self {
             Closure::All => None,
-            Closure::Cone { count, .. } => Some(*count),
+            Closure::Cone { count, .. } | Closure::Set { count, .. } => Some(*count),
         }
     }
 }
@@ -846,6 +857,219 @@ pub(crate) fn cone_closure_budgeted(
         count,
         paths: state.demanded.into_iter().collect(),
     }))
+}
+
+/// Include the schema subtree and every constraint/default/requires
+/// argument node (schema nodes have no `node_children`).
+fn include_schema_subtree(
+    module: &Module,
+    id: NodeId,
+    members: &mut [bool],
+    expanded: &mut [bool],
+    stack: &mut Vec<NodeId>,
+    work: &mut DemandTicks,
+) -> Result<(), EvalError> {
+    let mut pending = vec![id];
+    while let Some(current) = pending.pop() {
+        work.tick(module, current, 1)?;
+        mark(current, members, stack);
+        let Some(node) = module.get(current) else {
+            continue;
+        };
+        match node {
+            Node::SchemaTable { fields, .. } => {
+                for child in fields.values() {
+                    pending.push(*child);
+                }
+            }
+            Node::SchemaArray { element } => pending.push(*element),
+            Node::SchemaField { field } => {
+                let args = [
+                    field.min,
+                    field.max,
+                    field.min_len,
+                    field.max_len,
+                    field.pattern,
+                    field.format,
+                    field.description,
+                    field.enum_descriptions,
+                    field.requires,
+                    field.default,
+                    field.blob_media_type,
+                    field.blob_max_size,
+                ];
+                for arg in args.into_iter().flatten() {
+                    include_subtree(module, arg, members, expanded, stack, work)?;
+                }
+                for branch in &field.one_of {
+                    pending.push(*branch);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// L-P33 overlay-apply base closure: the whole evaluated document (root
+/// subtree, selected profile, patches, schema inputs, check and
+/// annotation operands) with inactive profile bodies and undemanded
+/// bindings left out, so a secret locator only there is unreached.
+pub(crate) fn overlay_root_closure_budgeted(
+    module: &Module,
+    profile_override: Option<&str>,
+    deadline: Option<std::time::Instant>,
+    wall_limit: u64,
+    tick_limit: u64,
+) -> Result<Closure, EvalError> {
+    let mut work = DemandTicks::new(deadline, wall_limit, tick_limit);
+    let n = module.arena.len();
+    let mut members = vec![false; n];
+    let mut expanded = vec![false; n];
+    let mut stack: Vec<NodeId> = Vec::new();
+    let Some(root) = module.root else {
+        return Ok(Closure::Set { members, count: 0 });
+    };
+    include_subtree(
+        module,
+        root,
+        &mut members,
+        &mut expanded,
+        &mut stack,
+        &mut work,
+    )?;
+    // Selected profile: override, else a literal active_profile root key,
+    // else (dynamic selector) every profile body conservatively.
+    if !module.profiles.is_empty() {
+        let selector_field = match module.get(root) {
+            Some(Node::Table { fields }) => fields.get("active_profile").copied(),
+            _ => None,
+        };
+        let literal_selected: Option<String> = match selector_field {
+            Some(id) => match module.get(id) {
+                Some(Node::Literal(Value::String(name))) => Some(name.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        match (profile_override, selector_field.is_some(), literal_selected) {
+            (Some(name), _, _) => {
+                if let Some(&body) = module.profiles.get(name) {
+                    include_subtree(
+                        module,
+                        body,
+                        &mut members,
+                        &mut expanded,
+                        &mut stack,
+                        &mut work,
+                    )?;
+                }
+            }
+            (None, _, Some(name)) => {
+                if let Some(&body) = module.profiles.get(&name) {
+                    include_subtree(
+                        module,
+                        body,
+                        &mut members,
+                        &mut expanded,
+                        &mut stack,
+                        &mut work,
+                    )?;
+                }
+            }
+            (None, true, None) => {
+                for &body in module.profiles.values() {
+                    include_subtree(
+                        module,
+                        body,
+                        &mut members,
+                        &mut expanded,
+                        &mut stack,
+                        &mut work,
+                    )?;
+                }
+            }
+            (None, false, _) => {}
+        }
+    }
+    // Patches always apply; include every directive and its Set value.
+    for &patch in &module.patches {
+        work.tick(module, patch, 1)?;
+        mark(patch, &mut members, &mut stack);
+        if let Some(Node::PatchDirective {
+            op: PatchOp::Set { value, .. },
+        }) = module.get(patch)
+        {
+            include_subtree(
+                module,
+                *value,
+                &mut members,
+                &mut expanded,
+                &mut stack,
+                &mut work,
+            )?;
+        }
+    }
+    // Deferred include merges on member scopes.
+    for (scope, pending) in &module.merge_pending {
+        if members.get(scope.0 as usize).copied().unwrap_or(false) {
+            for entry in pending {
+                for candidate in &entry.candidates {
+                    include_subtree(
+                        module,
+                        candidate.node,
+                        &mut members,
+                        &mut expanded,
+                        &mut stack,
+                        &mut work,
+                    )?;
+                }
+            }
+        }
+    }
+    // Post-apply validation inputs: schema arguments, check predicates,
+    // annotation constraint operands.
+    if let Some(schema) = module.schema {
+        include_schema_subtree(
+            module,
+            schema,
+            &mut members,
+            &mut expanded,
+            &mut stack,
+            &mut work,
+        )?;
+    }
+    for rules in module.schema_checks.values() {
+        for rule in rules {
+            if crate::convert::schema_extract::is_decoded_check_sentinel(rule) {
+                continue;
+            }
+            include_subtree(
+                module,
+                rule.expr,
+                &mut members,
+                &mut expanded,
+                &mut stack,
+                &mut work,
+            )?;
+        }
+    }
+    for annotations in module.annotations.values() {
+        for annotation in annotations {
+            if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                include_subtree(
+                    module,
+                    *expr,
+                    &mut members,
+                    &mut expanded,
+                    &mut stack,
+                    &mut work,
+                )?;
+            }
+        }
+    }
+    let count = members.iter().filter(|member| **member).count();
+    Ok(Closure::Set { members, count })
 }
 
 /// Compute the closure of `path` over `module` (`§2.2`) with a finite
@@ -2155,7 +2379,7 @@ mod tests {
         }
         let demanded = match closure {
             Closure::Cone { paths, .. } => paths.clone(),
-            Closure::All => Vec::new(),
+            Closure::All | Closure::Set { .. } => Vec::new(),
         };
         SchemaProbe {
             field_defaults,

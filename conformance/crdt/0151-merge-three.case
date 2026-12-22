@@ -1,0 +1,6 @@
+operation = "merge"
+left = "0151-a.active"
+right = "0151-b.active"
+keys = "keys-0151.toml"
+expected_file = "expected/0151-merge-three.out"
+expect_exit = 0

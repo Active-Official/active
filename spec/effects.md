@@ -47,6 +47,19 @@ An alias's effects are its base target's effects; a profile winner at the
 target never flows through an alias, because profile application is
 post-evaluation and never re-resolves aliases.
 
+Applying a CRDT overlay (L-P33, `spec/crdt-overlays.md`) adds the merged
+operations' effects to the base: a winning `map_put`/`lww_set` carries
+the effects of its authored closed expression (a secret locator
+contributes `contains-secret`), a `gset_add` contributes its own value's
+effects plus the base array's effects, and a tombstoned or losing
+operation still evaluates (whole-overlay evaluation) so its reads and
+secrets are part of the run's effect boundary even though it never
+mutates the tree. Redaction follows the merged value: the union profile
+and final-tree material paths make every secret-derived subpath material,
+so an overlay secret copied into a base string and a base secret copied
+into an overlay winner both cross the output boundary only as the
+marker.
+
 ### 2.2 Merges: the winner decides, the losers are retained
 
 For a merged value, L-P21's rule is the only rule:

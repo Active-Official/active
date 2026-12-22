@@ -13,7 +13,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A trusted key set: key id → public key, plus revoked ids. Cloned into
 /// the parser when overlay enforcement is on (small maps; no lifetimes).
@@ -23,6 +23,20 @@ pub struct TrustedKeys {
     /// Key ids this trust file has revoked: a sidecar naming one fails
     /// closed (E038), even if its public half is still listed.
     pub revoked: HashSet<String>,
+    /// L-P33 overlay agent authorisation: key id -> the agents that key
+    /// may sign for. Populated only in Strict mode; Ordinary mode always
+    /// leaves it empty.
+    pub agents: HashMap<String, BTreeSet<String>>,
+}
+
+/// How a trusted-keys file is validated. Ordinary is the live loader
+/// used by every existing caller; Strict is the overlay scope
+/// (`overlay merge`/`overlay apply --trust-keys`), which type-checks the
+/// `agents` map and tightens the revoked-entry grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedKeysMode {
+    Strict,
+    Ordinary,
 }
 
 impl TrustedKeys {
@@ -60,7 +74,24 @@ pub fn valid_kid(id: &str) -> bool {
 /// Parse a trusted-keys TOML document (`[[keys]] id/public`, optional
 /// `revoked = [...]`) into the trust set. Malformed entries are hard
 /// errors naming the entry, never key material.
+///
+/// This is the Ordinary entry used by every existing caller; its
+/// behaviour is byte-identical to the pre-L-P33 loader. Overlay commands
+/// use [`load_trusted_keys_mode`] with [`TrustedKeysMode::Strict`].
 pub fn load_trusted_keys(text: &str) -> Result<TrustedKeys, String> {
+    load_trusted_keys_mode(text, TrustedKeysMode::Ordinary)
+}
+
+/// L-P33: parse a trusted-keys file under the requested mode. Ordinary
+/// keeps the live loader; Strict is the overlay-only validation scope.
+pub fn load_trusted_keys_mode(text: &str, mode: TrustedKeysMode) -> Result<TrustedKeys, String> {
+    match mode {
+        TrustedKeysMode::Ordinary => load_trusted_keys_ordinary(text),
+        TrustedKeysMode::Strict => load_trusted_keys_strict(text),
+    }
+}
+
+fn load_trusted_keys_ordinary(text: &str) -> Result<TrustedKeys, String> {
     let doc: toml::Value =
         toml::from_str(text).map_err(|e| format!("invalid trusted-keys file: {e}"))?;
     let keys = doc
@@ -104,6 +135,112 @@ pub fn load_trusted_keys(text: &str) -> Result<TrustedKeys, String> {
                 return Err("`revoked` holds an invalid key id".to_string());
             }
             out.revoked.insert(id.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Strict-only revoked-entry predicate: live `valid_kid` plus no
+/// whitespace anywhere. Characters outside controls/whitespace and the
+/// four TOML metacharacters stay admitted.
+fn valid_strict_revoked_kid(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().all(|c| {
+            !c.is_control() && !c.is_whitespace() && c != '"' && c != '\\' && c != '\'' && c != '#'
+        })
+}
+
+fn load_trusted_keys_strict(text: &str) -> Result<TrustedKeys, String> {
+    let doc: toml::Value =
+        toml::from_str(text).map_err(|e| format!("invalid trusted-keys file: {e}"))?;
+    let table = doc
+        .as_table()
+        .ok_or_else(|| "trusted-keys file must be a TOML table".to_string())?;
+    let mut unknown_top: Vec<&str> = table
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "keys" | "revoked"))
+        .collect();
+    unknown_top.sort_unstable();
+    if let Some(key) = unknown_top.first() {
+        return Err(format!(
+            "trusted-keys file has unknown top-level field '{key}'"
+        ));
+    }
+    let keys = table
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "trusted-keys file needs a [[keys]] array".to_string())?;
+    let mut out = TrustedKeys::default();
+    for (i, entry) in keys.iter().enumerate() {
+        let entry_table = entry
+            .as_table()
+            .ok_or_else(|| format!("trusted-keys entry {i} must be a table"))?;
+        let mut unknown_entry: Vec<&str> = entry_table
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !matches!(*key, "id" | "public" | "agents"))
+            .collect();
+        unknown_entry.sort_unstable();
+        if let Some(key) = unknown_entry.first() {
+            return Err(format!("trusted-keys entry {i} has unknown field '{key}'"));
+        }
+        let id = entry_table
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("trusted-keys entry {i} needs a string `id`"))?;
+        if !valid_kid(id) {
+            return Err(format!("trusted-keys entry {i} has an invalid id"));
+        }
+        let public = entry_table
+            .get("public")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("trusted-keys entry '{id}' needs a hex `public` key"))?;
+        let bytes = hex_bytes(public).ok_or_else(|| {
+            format!("trusted-keys entry '{id}' has a malformed public key (want 64 hex chars)")
+        })?;
+        let key = VerifyingKey::from_bytes(&bytes)
+            .map_err(|_| format!("trusted-keys entry '{id}' is not a valid Ed25519 public key"))?;
+        if out.keys.insert(id.to_string(), key).is_some() {
+            return Err(format!("duplicate trusted-keys id '{id}'"));
+        }
+        if let Some(agents_value) = entry_table.get("agents") {
+            let list = agents_value
+                .as_array()
+                .ok_or_else(|| format!("trusted-keys entry '{id}' has a non-array `agents`"))?;
+            let mut set = BTreeSet::new();
+            for agent in list {
+                let name = agent.as_str().ok_or_else(|| {
+                    format!("trusted-keys entry '{id}' has a non-string `agents` entry")
+                })?;
+                if name.is_empty() {
+                    return Err(format!(
+                        "trusted-keys entry '{id}' has an empty `agents` entry"
+                    ));
+                }
+                if !set.insert(name.to_string()) {
+                    return Err(format!(
+                        "trusted-keys entry '{id}' has a duplicate `agents` entry"
+                    ));
+                }
+            }
+            out.agents.insert(id.to_string(), set);
+        }
+    }
+    if let Some(revoked) = table.get("revoked") {
+        let list = revoked
+            .as_array()
+            .ok_or_else(|| "`revoked` must be an array of key ids".to_string())?;
+        for entry in list {
+            let id = entry
+                .as_str()
+                .ok_or_else(|| "`revoked` entries must be strings".to_string())?;
+            if !valid_strict_revoked_kid(id) {
+                return Err("`revoked` holds an invalid key id".to_string());
+            }
+            if !out.revoked.insert(id.to_string()) {
+                return Err(format!("`revoked` lists key id '{id}' more than once"));
+            }
         }
     }
     Ok(out)
@@ -198,6 +335,26 @@ fn signed_digest(binding: &SignBinding<'_>, bytes: &[u8]) -> [u8; 32] {
 /// Sign file bytes into a sidecar body. The key id is validated first —
 /// raw interpolation into TOML would otherwise admit injection via
 /// quotes, escapes, or newlines.
+/// L-P33 identity refusal: a C0 control or DEL (not C1), or a double
+/// quote, makes a supplied identity spelling refusable.
+fn has_c0_del_or_quote(text: &str) -> bool {
+    text.chars()
+        .any(|c| (c as u32) <= 0x1f || c as u32 == 0x7f || c == '"')
+}
+
+/// A role/version field additionally refuses a backslash.
+fn has_c0_del_quote_or_backslash(text: &str) -> bool {
+    text.chars()
+        .any(|c| (c as u32) <= 0x1f || c as u32 == 0x7f || c == '"' || c == '\\')
+}
+
+/// L-P33: an identity is refusable iff the supplied spelling carries a
+/// C0 control, DEL, or double quote, or normalises to empty. Backslash
+/// is a separator on all platforms.
+fn identity_refusable(path: &str) -> bool {
+    has_c0_del_or_quote(path) || normalize_identity(path).is_empty()
+}
+
 pub fn sign_bytes(
     key: &SigningKey,
     kid: &str,
@@ -209,6 +366,17 @@ pub fn sign_bytes(
     }
     if binding.path.trim().is_empty() {
         return Err("refusing to sign without an identity path".to_string());
+    }
+    // L-P33 identity refusal: a sidecar that could only be written by raw
+    // quote/control/backslash interpolation is never emitted. This runs
+    // after the kid check and before the expires check, and beats --force.
+    if identity_refusable(binding.path)
+        || binding.role.is_some_and(has_c0_del_quote_or_backslash)
+        || binding.version.is_some_and(has_c0_del_quote_or_backslash)
+    {
+        return Err(
+            "refusing to sign a refusable identity (control, DEL, quote, or backslash)".to_string(),
+        );
     }
     if let Some(expires) = binding.expires {
         if date_to_days(expires).is_none() {
@@ -298,9 +466,61 @@ pub fn verify_bytes(
     sidecar_text: &str,
     trusted: &TrustedKeys,
 ) -> Result<String, VerifyFailure> {
+    verify_bytes_impl(
+        file_label,
+        expected_path,
+        bytes,
+        sidecar_text,
+        trusted,
+        true,
+        false,
+    )
+}
+
+/// L-P33: the overlay and state verification entry. Same parameters and
+/// return as [`verify_bytes`]; refuses a sidecar carrying `role` or
+/// `version` (present even as an empty string) with E039 immediately
+/// after sidecar parse, and refuses a refusable expected or bound path
+/// with E039 at the bound-path point, before revoked/unknown-kid/expiry/
+/// signature. `expires` stays allowed.
+pub fn verify_bytes_no_role_version(
+    file_label: &str,
+    expected_path: &str,
+    bytes: &[u8],
+    sidecar_text: &str,
+    trusted: &TrustedKeys,
+) -> Result<String, VerifyFailure> {
+    verify_bytes_impl(
+        file_label,
+        expected_path,
+        bytes,
+        sidecar_text,
+        trusted,
+        false,
+        true,
+    )
+}
+
+fn verify_bytes_impl(
+    file_label: &str,
+    expected_path: &str,
+    bytes: &[u8],
+    sidecar_text: &str,
+    trusted: &TrustedKeys,
+    allow_role_version: bool,
+    refuse_refusable: bool,
+) -> Result<String, VerifyFailure> {
     let failure = |code: &'static str, message: String| VerifyFailure { code, message };
     let sidecar =
         parse_sidecar(sidecar_text).map_err(|e| failure("E032", format!("{file_label}: {e}")))?;
+    if !allow_role_version && (sidecar.role.is_some() || sidecar.version.is_some()) {
+        return Err(failure(
+            "E039",
+            format!(
+                "{file_label}: sidecar carries role or version; overlay verification refuses it"
+            ),
+        ));
+    }
     let bound_path = sidecar.path.as_deref().ok_or_else(|| {
         failure(
             "E039",
@@ -310,6 +530,12 @@ pub fn verify_bytes(
             ),
         )
     })?;
+    if refuse_refusable && (identity_refusable(expected_path) || identity_refusable(bound_path)) {
+        return Err(failure(
+            "E039",
+            format!("{file_label}: signature identity is refusable"),
+        ));
+    }
     if normalize_identity(bound_path) != normalize_identity(expected_path) {
         return Err(failure(
             "E039",

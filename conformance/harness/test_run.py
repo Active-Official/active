@@ -251,6 +251,7 @@ class RegistryTest(unittest.TestCase):
             "query",
             "query-cli",
             "contracts",
+            "crdt",
             "differential",
         }
         wired = {name for name, _, _, _ in PATHS}

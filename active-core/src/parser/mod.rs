@@ -6922,6 +6922,22 @@ impl Parser {
                         }
                     }
                 } else {
+                    // L-P33: the `secret(env.NAME)` spelling carries the
+                    // parser/eval canonical uppercase env fold; the string
+                    // spelling `secret.env("NAME")` stays exact.
+                    if let Some(Node::Env {
+                        name,
+                        default: None,
+                    }) = self.module.get(arg)
+                    {
+                        let folded = crate::eval::canonical_env_name(name);
+                        if folded != *name {
+                            self.module.arena[arg.0 as usize] = Node::Env {
+                                name: folded,
+                                default: None,
+                            };
+                        }
+                    }
                     arg
                 };
                 self.add_spanned(Node::Secret { locator }, &tok)

@@ -1,0 +1,3 @@
+kid = "fixture"
+path = "0152-overlay.active"
+sig = "01954e3f71a51f3ceadf8522d6f8b587f88df29cb666e179afcf3b417c54529b49ca9d5d1f9b4f93219aa91f82c23152c31ac075f641d480c86600fd7bdf0f06"

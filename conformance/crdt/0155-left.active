@@ -1,0 +1,6 @@
+overlay_version = 1
+overlay_kind = "authored"
+agents = ["agent-a"]
+operations = [
+  { kind = "map_put", path = "a", value = 1, agent = "agent-a", counter = 1 }
+]

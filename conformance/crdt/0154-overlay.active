@@ -1,0 +1,6 @@
+overlay_version = 1
+overlay_kind = "authored"
+agents = ["agent-a"]
+operations = [
+  { kind = "lww_set", path = "a", value = "bad", agent = "agent-a", counter = 1 }
+]

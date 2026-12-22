@@ -3807,6 +3807,36 @@ struct WalkChannels<'a> {
     seeds: Option<&'a mut SecretRedactor>,
     validate: bool,
     charge: Option<&'a mut ChargeReport>,
+    /// L-P33 overlay apply: skip the arena read-secrets pre-scan, gate
+    /// `read-secrets` per reached `Node::Secret`, and resolve admitted
+    /// secret locators from the process environment only.
+    overlay_secret_mode: bool,
+    /// L-P33 overlay apply hook, run after profile/patch transforms and
+    /// before schema validation.
+    overlay: Option<OverlayWalk<'a>>,
+    /// Keep diagnostics raw (redact once at the caller's emission).
+    raw_diagnostics: bool,
+    /// Copy the walk's diagnostics into this sink on success and on every
+    /// error path (prefix included), so a fatal error still carries the
+    /// warnings collected before it.
+    capture: Option<&'a mut Vec<Diagnostic>>,
+}
+
+/// L-P33: the overlay-apply hook carried through the base walk.
+struct OverlayWalk<'a> {
+    overlay_module: &'a Module,
+    overlay_engine: &'a Engine,
+    overlay: &'a crate::overlay::Overlay,
+    success: &'a mut Option<(
+        crate::overlay::ConflictReport,
+        crate::secret::SecretProfile,
+        bool,
+    )>,
+    failure: &'a mut Option<crate::overlay::OverlayApplyError>,
+    overlay_diag_range: &'a mut Option<(usize, usize)>,
+    profile: &'a mut Option<crate::secret::SecretProfile>,
+    truncated: &'a mut bool,
+    error_fallback: &'a mut Option<String>,
 }
 
 impl Engine {
@@ -4151,10 +4181,207 @@ impl Engine {
                 seeds: has_match.then_some(&mut seeds),
                 validate: false,
                 charge: None,
+                overlay_secret_mode: false,
+                overlay: None,
+                raw_diagnostics: false,
+                capture: None,
             },
         )
         .map(|(value, diagnostics, _)| (value, diagnostics))
         .map_err(|e| attach_progressive_warnings(module, &self.budget.resolve(), e))
+    }
+
+    /// L-P33: the overlay-facing apply caller. Evaluates the base under
+    /// the overlay root closure (inactive profiles and undemanded
+    /// bindings unreached), evaluates the whole overlay under its own
+    /// fresh strict engine and seeds, applies the operations, and
+    /// validates the final tree against the base module's schema with
+    /// the union redaction profile. Returns raw non-error diagnostics in
+    /// production order plus the success product or the failure.
+    pub fn evaluate_overlay_apply(
+        base_engine: &Engine,
+        base_module: &Module,
+        overlay_engine: &Engine,
+        overlay_module: &Module,
+        overlay: &crate::overlay::Overlay,
+    ) -> crate::overlay::OverlayApplyOutcome {
+        use crate::overlay::{OverlayApplyError, OverlayApplyOutcome};
+        let budget = base_engine.budget.resolve();
+        let deadline = budget.wall_deadline();
+        let wall_limit = if budget.max_wall_ms == 0 {
+            Budget::default().max_wall_ms
+        } else {
+            budget.max_wall_ms
+        };
+        let tick_limit = (base_module.arena.len() as u64)
+            .saturating_mul(128)
+            .max(1_000_000);
+        let closure = match demand::overlay_root_closure_budgeted(
+            base_module,
+            base_engine.profile_override.as_deref(),
+            deadline,
+            wall_limit,
+            tick_limit,
+        ) {
+            Ok(closure) => closure,
+            Err(error) => {
+                return OverlayApplyOutcome {
+                    result: None,
+                    report: None,
+                    profile: None,
+                    truncated: false,
+                    diagnostics: Vec::new(),
+                    error: Some(OverlayApplyError::Eval(error)),
+                    error_fallback: Some(base_module.source_name.clone()),
+                };
+            }
+        };
+        let mut seeds = SecretRedactor::new();
+        let mut capture: Vec<Diagnostic> = Vec::new();
+        let mut success: Option<(
+            crate::overlay::ConflictReport,
+            crate::secret::SecretProfile,
+            bool,
+        )> = None;
+        let mut failure: Option<OverlayApplyError> = None;
+        let mut overlay_diag_range: Option<(usize, usize)> = None;
+        let mut profile_out: Option<crate::secret::SecretProfile> = None;
+        let mut truncated_out = false;
+        let mut error_fallback: Option<String> = None;
+        let walk_result = base_engine.evaluate_walk(
+            base_module,
+            &closure,
+            WalkChannels {
+                memo: None,
+                steps: None,
+                seeds: Some(&mut seeds),
+                validate: true,
+                charge: None,
+                overlay_secret_mode: true,
+                overlay: Some(OverlayWalk {
+                    overlay_module,
+                    overlay_engine,
+                    overlay,
+                    success: &mut success,
+                    failure: &mut failure,
+                    overlay_diag_range: &mut overlay_diag_range,
+                    profile: &mut profile_out,
+                    truncated: &mut truncated_out,
+                    error_fallback: &mut error_fallback,
+                }),
+                raw_diagnostics: true,
+                capture: Some(&mut capture),
+            },
+        );
+        // Strip the base parse contribution (module diagnostics then
+        // healing); parse contributions are stored separately by the CLI.
+        let base_prefix = base_module.diagnostics.len() + base_module.healing.len();
+        if capture.len() >= base_prefix {
+            capture.drain(0..base_prefix);
+        } else {
+            capture.clear();
+        }
+        let mut eval_diags = capture;
+        // Fill the fallback file for diagnostics without a span-bearing
+        // file: overlay-evaluation diagnostics name the overlay input,
+        // base evaluation and post-apply validation name the document.
+        for (index, diagnostic) in eval_diags.iter_mut().enumerate() {
+            if diagnostic.file.is_none() {
+                let in_overlay = overlay_diag_range
+                    .map(|(start, len)| index >= start && index < start + len)
+                    .unwrap_or(false);
+                diagnostic.file = Some(if in_overlay {
+                    overlay_module.source_name.clone()
+                } else {
+                    base_module.source_name.clone()
+                });
+            }
+        }
+        let mut diagnostics: Vec<Diagnostic> = eval_diags
+            .into_iter()
+            .filter(|d| d.severity != Severity::Error)
+            .collect();
+        let mut error = failure;
+        let mut result_value: Option<Value> = None;
+        if error.is_none() {
+            match walk_result {
+                Ok((value, _, _)) => {
+                    result_value = Some(value);
+                }
+                Err(EvalError::ValidationFailed {
+                    diagnostics: error_diags,
+                }) => {
+                    let errors: Vec<Diagnostic> = error_diags
+                        .into_iter()
+                        .filter(|d| d.severity == Severity::Error)
+                        .map(|mut d| {
+                            if d.file.is_none() {
+                                d.file = Some(base_module.source_name.clone());
+                            }
+                            d
+                        })
+                        .collect();
+                    error = Some(OverlayApplyError::Eval(EvalError::ValidationFailed {
+                        diagnostics: errors,
+                    }));
+                }
+                Err(other) => {
+                    error = Some(OverlayApplyError::Eval(attach_progressive_warnings(
+                        base_module,
+                        &base_engine.budget.resolve(),
+                        other,
+                    )));
+                }
+            }
+        }
+        if let Some(OverlayApplyError::Eval(e)) = &error {
+            for warning in e.attached_warnings() {
+                let already = diagnostics.iter().any(|d| {
+                    d.code == warning.code
+                        && d.message == warning.message
+                        && d.span.as_ref().map(|s| (s.line, s.column))
+                            == warning.span.as_ref().map(|s| (s.line, s.column))
+                });
+                if !already {
+                    let mut warning = warning.clone();
+                    if warning.file.is_none() {
+                        warning.file = Some(base_module.source_name.clone());
+                    }
+                    diagnostics.push(warning);
+                }
+            }
+        }
+        let (report, profile, truncated) = if error.is_none() {
+            match success {
+                Some((report, profile, truncated)) => (Some(report), Some(profile), truncated),
+                None => {
+                    error = Some(OverlayApplyError::Diagnostic(Diagnostic {
+                        severity: Severity::Error,
+                        code: "E058".to_string(),
+                        message: "apply: overlay apply produced no result".to_string(),
+                        path: None,
+                        span: None,
+                        repair: None,
+                        confidence: 1.0,
+                        file: Some(overlay_module.source_name.clone()),
+                    }));
+                    result_value = None;
+                    (None, profile_out, truncated_out)
+                }
+            }
+        } else {
+            result_value = None;
+            (None, profile_out, truncated_out)
+        };
+        OverlayApplyOutcome {
+            result: result_value,
+            report,
+            profile,
+            truncated,
+            diagnostics,
+            error,
+            error_fallback: error_fallback.or_else(|| Some(base_module.source_name.clone())),
+        }
     }
 
     /// Evaluate and also return the runtime secret seeds observed by the
@@ -4324,6 +4551,10 @@ impl Engine {
                 seeds,
                 validate: true,
                 charge: charge_out,
+                overlay_secret_mode: false,
+                overlay: None,
+                raw_diagnostics: false,
+                capture: None,
             },
         )
         .map_err(|e| {
@@ -4393,11 +4624,60 @@ impl Engine {
         channels: WalkChannels<'_>,
     ) -> Result<(Value, Vec<Diagnostic>, std::borrow::Cow<'a, Module>), EvalError> {
         let WalkChannels {
+            memo,
+            steps,
+            seeds,
+            validate,
+            charge,
+            overlay_secret_mode,
+            overlay,
+            raw_diagnostics,
+            capture,
+        } = channels;
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        let result = self.evaluate_walk_with(
+            module,
+            demand,
+            WalkChannels {
+                memo,
+                steps,
+                seeds,
+                validate,
+                charge,
+                overlay_secret_mode,
+                overlay,
+                raw_diagnostics,
+                capture: None,
+            },
+            &mut diagnostics,
+        );
+        if let Some(out) = capture {
+            match &result {
+                Ok((_, diags, _)) => *out = diags.clone(),
+                Err(EvalError::ValidationFailed { diagnostics: d }) => *out = d.clone(),
+                Err(_) => *out = diagnostics,
+            }
+        }
+        result
+    }
+
+    fn evaluate_walk_with<'a>(
+        &self,
+        module: &'a Module,
+        demand: &Closure,
+        channels: WalkChannels<'_>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<(Value, Vec<Diagnostic>, std::borrow::Cow<'a, Module>), EvalError> {
+        let WalkChannels {
             mut memo,
             steps,
             mut seeds,
             validate,
             charge: charge_out,
+            overlay_secret_mode,
+            overlay,
+            raw_diagnostics,
+            capture: _,
         } = channels;
         // L-P05: purity is a structural pre-scan, so every entry point
         // (value, seeds, tree-only) refuses the same ambient inputs and
@@ -4432,7 +4712,7 @@ impl Engine {
                 span: None,
             });
         }
-        if !granted.contains(crate::authority::Capability::ReadSecrets) {
+        if !overlay_secret_mode && !granted.contains(crate::authority::Capability::ReadSecrets) {
             for (index, node) in module.arena.iter().enumerate() {
                 if matches!(node, Node::Env { .. } | Node::Secret { .. }) {
                     return Err(EvalError::CapabilityDenied {
@@ -4741,7 +5021,7 @@ impl Engine {
         // `charge`, so the seed cannot hide a trip (§5).
         let seed_total = match demand {
             Closure::All => dp_total,
-            Closure::Cone { members, .. } => {
+            Closure::Cone { members, .. } | Closure::Set { members, .. } => {
                 materialization_bounds(
                     module,
                     &order,
@@ -4762,13 +5042,15 @@ impl Engine {
                 Closure::All => {
                     materialization_bounds(module, &order, &budget, DpScope::WholeReport, clamp)?
                 }
-                Closure::Cone { members, .. } => materialization_bounds(
-                    module,
-                    &order,
-                    &budget,
-                    DpScope::Closure(members.as_slice()),
-                    clamp,
-                )?,
+                Closure::Cone { members, .. } | Closure::Set { members, .. } => {
+                    materialization_bounds(
+                        module,
+                        &order,
+                        &budget,
+                        DpScope::Closure(members.as_slice()),
+                        clamp,
+                    )?
+                }
             };
             (bounds.total, bounds.size)
         } else {
@@ -4839,7 +5121,8 @@ impl Engine {
         let tainted_blob_salt = self
             .blob_salt
             .unwrap_or_else(|| crate::blob::document_salt(module));
-        let mut diagnostics = module.diagnostics.clone();
+        diagnostics.clear();
+        diagnostics.extend(module.diagnostics.iter().cloned());
         diagnostics.extend(module.healing.iter().cloned());
         diagnostics.extend(progressive_warnings(module, &budget));
         // Wall-clock backstop (spec/budgets.md §2): sampled every 1024
@@ -5224,10 +5507,40 @@ impl Engine {
                 }
 
                 Node::Secret { locator } => {
-                    let loc = values.get(locator).cloned().unwrap_or(Value::Null);
-                    let secret = match loc {
-                        Value::String(s) => Value::Secret(zeroize::Zeroizing::new(s)),
-                        _ => Value::Secret(zeroize::Zeroizing::new(String::new())),
+                    let secret = if overlay_secret_mode {
+                        // L-P33: the read-secrets engine gate is judged per
+                        // reached locator, before any secret read. Admitted
+                        // secret.env/secret(env.NAME) locators resolve the
+                        // exact name from the process environment only; other
+                        // locator forms use their (hermetic) locator value.
+                        if !granted.contains(crate::authority::Capability::ReadSecrets) {
+                            return Err(EvalError::CapabilityDenied {
+                                capability: crate::authority::Capability::ReadSecrets.as_str(),
+                                span: module.node_spans.get(&node_id).cloned(),
+                            });
+                        }
+                        match module.get(*locator) {
+                            Some(Node::Env {
+                                name,
+                                default: None,
+                            }) => {
+                                let text = std::env::var(name).unwrap_or_default();
+                                Value::Secret(zeroize::Zeroizing::new(text))
+                            }
+                            _ => {
+                                let loc = values.get(locator).cloned().unwrap_or(Value::Null);
+                                match loc {
+                                    Value::String(s) => Value::Secret(zeroize::Zeroizing::new(s)),
+                                    _ => Value::Secret(zeroize::Zeroizing::new(String::new())),
+                                }
+                            }
+                        }
+                    } else {
+                        let loc = values.get(locator).cloned().unwrap_or(Value::Null);
+                        match loc {
+                            Value::String(s) => Value::Secret(zeroize::Zeroizing::new(s)),
+                            _ => Value::Secret(zeroize::Zeroizing::new(String::new())),
+                        }
                     };
                     // Dynamic content: the DP counted 1, so charge the
                     // string bytes as delta and record the actual for
@@ -5777,7 +6090,7 @@ impl Engine {
                                 pending,
                                 &mut map,
                                 &values,
-                                &mut diagnostics,
+                                diagnostics,
                                 &mut account,
                                 deadline,
                                 &budget,
@@ -6172,7 +6485,7 @@ impl Engine {
             module,
             &values,
             result,
-            &mut diagnostics,
+            diagnostics,
             &mut account,
             transforms,
         )?;
@@ -6181,7 +6494,7 @@ impl Engine {
             module,
             &values,
             &mut result,
-            &mut diagnostics,
+            diagnostics,
             &mut account,
             transforms,
         )?;
@@ -6192,6 +6505,145 @@ impl Engine {
         // Ref clone materializes), so a plain walk stays linear.
         if !module.patches.is_empty() && budget.max_depth != 0 {
             check_result_depth(&result, budget.max_depth)?;
+        }
+        // L-P33 overlay apply: evaluate the whole overlay under its own
+        // fresh budget and seeds, apply the operations to the base tree,
+        // and carry the union redaction profile into post-apply schema
+        // validation. Production order is base evaluation then overlay
+        // evaluation; the overlay diagnostics append here.
+        if let Some(hook) = overlay {
+            let overlay_module = hook.overlay_module;
+            let overlay_engine = hook.overlay_engine;
+            let overlay_data = hook.overlay;
+            let mut overlay_seeds = SecretRedactor::new();
+            let mut overlay_capture: Vec<Diagnostic> = Vec::new();
+            let overlay_result = overlay_engine.evaluate_walk(
+                overlay_module,
+                &Closure::all(),
+                WalkChannels {
+                    memo: None,
+                    steps: None,
+                    seeds: Some(&mut overlay_seeds),
+                    validate: false,
+                    charge: None,
+                    overlay_secret_mode: true,
+                    overlay: None,
+                    raw_diagnostics: true,
+                    capture: Some(&mut overlay_capture),
+                },
+            );
+            let overlay_prefix = overlay_module.diagnostics.len() + overlay_module.healing.len();
+            let mut overlay_diags = overlay_capture;
+            if overlay_diags.len() >= overlay_prefix {
+                overlay_diags.drain(0..overlay_prefix);
+            } else {
+                overlay_diags.clear();
+            }
+            let base_prefix = module.diagnostics.len() + module.healing.len();
+            let overlay_start = diagnostics.len().saturating_sub(base_prefix);
+            diagnostics.extend(overlay_diags.iter().cloned());
+            *hook.overlay_diag_range = Some((overlay_start, overlay_diags.len()));
+            let overlay_root = match overlay_result {
+                Ok((value, _, _)) => {
+                    let errors: Vec<Diagnostic> = overlay_diags
+                        .iter()
+                        .filter(|d| d.severity == Severity::Error)
+                        .cloned()
+                        .map(|mut d| {
+                            if d.file.is_none() {
+                                d.file = Some(overlay_module.source_name.clone());
+                            }
+                            d
+                        })
+                        .collect();
+                    if !errors.is_empty() {
+                        *hook.error_fallback = Some(overlay_module.source_name.clone());
+                        *hook.failure = Some(crate::overlay::OverlayApplyError::Eval(
+                            EvalError::ValidationFailed {
+                                diagnostics: errors,
+                            },
+                        ));
+                        return Err(EvalError::ValidationFailed {
+                            diagnostics: std::mem::take(diagnostics),
+                        });
+                    }
+                    value
+                }
+                Err(error) => {
+                    let error = attach_progressive_warnings(
+                        overlay_module,
+                        &overlay_engine.budget.resolve(),
+                        error,
+                    );
+                    *hook.error_fallback = Some(overlay_module.source_name.clone());
+                    *hook.failure = Some(crate::overlay::OverlayApplyError::Eval(error));
+                    return Err(EvalError::ValidationFailed {
+                        diagnostics: std::mem::take(diagnostics),
+                    });
+                }
+            };
+            let (base_profile, mut union_profile) = {
+                let base_seeds_view = match seeds.as_deref() {
+                    Some(view) => view,
+                    None => {
+                        *hook.error_fallback = Some(module.source_name.clone());
+                        *hook.failure =
+                            Some(crate::overlay::OverlayApplyError::Diagnostic(Diagnostic {
+                                severity: Severity::Error,
+                                code: "E058".to_string(),
+                                message: "apply: base evaluation did not collect seeds".to_string(),
+                                path: None,
+                                span: None,
+                                repair: None,
+                                confidence: 1.0,
+                                file: None,
+                            }));
+                        return Err(EvalError::ValidationFailed {
+                            diagnostics: std::mem::take(diagnostics),
+                        });
+                    }
+                };
+                let mut union_seeds = base_seeds_view.clone();
+                union_seeds.merge(&overlay_seeds);
+                let base_profile = SecretProfile::for_engine(module, self, base_seeds_view);
+                let mut union_profile = SecretProfile::for_engine(module, self, &union_seeds);
+                let overlay_profile =
+                    SecretProfile::for_engine(overlay_module, overlay_engine, &overlay_seeds);
+                union_profile.absorb_material_profile(&overlay_profile);
+                (base_profile, union_profile)
+            };
+            *hook.profile = Some(union_profile.clone());
+            *hook.truncated = union_profile.truncated();
+            let applied = crate::overlay::apply_overlay_to_base(
+                overlay_module,
+                overlay_data,
+                &overlay_root,
+                &mut result,
+                &base_profile,
+                &mut union_profile,
+            );
+            *hook.profile = Some(union_profile.clone());
+            *hook.truncated = union_profile.truncated();
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(diagnostic) => {
+                    *hook.error_fallback = Some(overlay_module.source_name.clone());
+                    *hook.failure =
+                        Some(crate::overlay::OverlayApplyError::Diagnostic(*diagnostic));
+                    return Err(EvalError::ValidationFailed {
+                        diagnostics: std::mem::take(diagnostics),
+                    });
+                }
+            };
+            if let Some(root_id) = module.root {
+                values.insert(root_id, result.clone());
+            }
+            if let Some(seed_sink) = seeds.as_deref_mut() {
+                seed_sink.merge(&overlay_seeds);
+            }
+            secret_profile = Some(union_profile.clone());
+            let truncated = union_profile.truncated();
+            *hook.success = Some((applied.report, union_profile, truncated));
         }
         // Schema validation runs last: post-evaluation, post-profile,
         // post-patch, pre-export (spec/validation.md §1). Resilient
@@ -6210,7 +6662,7 @@ impl Engine {
                 module,
                 &values,
                 &mut result,
-                &mut diagnostics,
+                diagnostics,
                 BudgetCx {
                     deadline,
                     wall_limit: budget.max_wall_ms,
@@ -6230,7 +6682,7 @@ impl Engine {
                 module,
                 &values,
                 &result,
-                &mut diagnostics,
+                diagnostics,
                 crate::validate::AnnotationRuntime {
                     deadline,
                     wall_limit: budget.max_wall_ms,
@@ -6251,7 +6703,7 @@ impl Engine {
                 module,
                 &values,
                 &result,
-                &mut diagnostics,
+                diagnostics,
                 deadline,
                 budget.max_wall_ms,
                 demand,
@@ -6359,16 +6811,20 @@ impl Engine {
                 // The taint refusal is fatal in strict mode. Redact the
                 // whole carried set — repairs and runtime seeds included —
                 // exactly as the terminal refusal does (round-14 review).
-                redact_walk_diagnostics(
-                    module,
-                    self.profile_override.as_deref(),
-                    env_view,
-                    seeds.as_deref(),
-                    &values,
-                    material_profile.as_ref(),
-                    &mut diagnostics,
-                );
-                return Err(EvalError::ValidationFailed { diagnostics });
+                if !raw_diagnostics {
+                    redact_walk_diagnostics(
+                        module,
+                        self.profile_override.as_deref(),
+                        env_view,
+                        seeds.as_deref(),
+                        &values,
+                        material_profile.as_ref(),
+                        diagnostics,
+                    );
+                }
+                return Err(EvalError::ValidationFailed {
+                    diagnostics: std::mem::take(diagnostics),
+                });
             }
         }
         // Post-transform envelope verification (L-T06 review C1/C2):
@@ -6410,7 +6866,7 @@ impl Engine {
         // and the capability/budget families are never annotated.
         if !diagnostics.is_empty() {
             if let Some(provenance) = crate::unify::snapshot_recording() {
-                crate::contracts::annotate(&mut diagnostics, &provenance, &module.include_sources);
+                crate::contracts::annotate(diagnostics, &provenance, &module.include_sources);
             }
         }
         // Diagnostics can quote schema prose (a media type, format, or
@@ -6418,7 +6874,7 @@ impl Engine {
         // CLI check/eval, LSP diagnostics, repair findings — sees the
         // same safe message. The analysis is skipped when the document
         // defines no secret at all.
-        if has_secret || !module.profiles.is_empty() {
+        if !raw_diagnostics && (has_secret || !module.profiles.is_empty()) {
             redact_walk_diagnostics(
                 module,
                 self.profile_override.as_deref(),
@@ -6426,7 +6882,7 @@ impl Engine {
                 seeds.as_deref(),
                 &values,
                 material_profile.as_ref(),
-                &mut diagnostics,
+                diagnostics,
             );
         }
         // LANG-C-014: a strict evaluation fails closed on every
@@ -6436,13 +6892,11 @@ impl Engine {
         // redacted — a refusal must not carry raw material.
         if validate && !self.resilient && diagnostics.iter().any(|d| d.severity == Severity::Error)
         {
-            return Err(EvalError::ValidationFailed { diagnostics });
+            return Err(EvalError::ValidationFailed {
+                diagnostics: std::mem::take(diagnostics),
+            });
         }
-        crate::trace::record(
-            "eval_done",
-            crate::trace::count_nodes(&result),
-            &diagnostics,
-        );
+        crate::trace::record("eval_done", crate::trace::count_nodes(&result), diagnostics);
         // Report what this demand cost (L-P40 §3.4): the accountant's
         // final spend against the cumulative ceiling, so a caller sees
         // the charge without a second evaluation.
@@ -6479,7 +6933,7 @@ impl Engine {
 
             evict_memo(memo, module.arena.len().saturating_mul(4).max(1024));
         }
-        Ok((result, diagnostics, expanded))
+        Ok((result, std::mem::take(diagnostics), expanded))
     }
 
     /// Evaluate with per-value layer provenance (LANG-F-014): the returned

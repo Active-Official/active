@@ -1,0 +1,5 @@
+operation = "merge"
+left = "0155-left.active"
+right = "0155-right.active"
+expect_exit = 1
+expect_codes = ["E032"]

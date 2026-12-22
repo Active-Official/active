@@ -169,7 +169,7 @@ fn cost_model_for(
     profile: &crate::secret::SecretProfile,
 ) -> CostModel {
     let demand = match closure {
-        Closure::All => None,
+        Closure::All | Closure::Set { .. } => None,
         Closure::Cone { path, .. } => Some(path.clone()),
     };
     let n = module.arena.len();
@@ -178,7 +178,7 @@ fn cost_model_for(
     let scope_nodes = closure.member_count().unwrap_or(n) as u64;
     let scope_edges = match closure {
         Closure::All => module.graph.edge_count() as u64,
-        Closure::Cone { members, .. } => module
+        Closure::Cone { members, .. } | Closure::Set { members, .. } => module
             .graph
             .edge_indices()
             .filter(|edge| {
@@ -217,7 +217,9 @@ fn cost_model_for(
     // `All` counts the whole arena.
     let dp_scope = match closure {
         Closure::All => super::DpScope::WholeReport,
-        Closure::Cone { members, .. } => super::DpScope::Closure(members.as_slice()),
+        Closure::Cone { members, .. } | Closure::Set { members, .. } => {
+            super::DpScope::Closure(members.as_slice())
+        }
     };
     // Material nodes are sized at the redacted marker, and each parent
     // aggregates the clamped child, so no reported unit derives from

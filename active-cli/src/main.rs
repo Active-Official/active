@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+mod overlay_cmd;
 mod test_runner;
 
 /// Write to stdout without panicking on a closed reader.
@@ -1570,6 +1571,44 @@ enum Commands {
         /// Output format: text (default) or json
         #[arg(long, default_value = "text")]
         format: String,
+    },
+    /// CRDT overlays for fleet state: merge and apply (L-P33)
+    Overlay {
+        #[command(subcommand)]
+        command: OverlayCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum OverlayCommands {
+    /// Merge two signed overlays into canonical source
+    Merge {
+        /// Left overlay input
+        left: PathBuf,
+        /// Right overlay input
+        right: PathBuf,
+        /// Trusted-keys TOML (Strict validation)
+        #[arg(long)]
+        trust_keys: Option<PathBuf>,
+        /// Write merged canonical source to this file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Apply a signed overlay to a document
+    Apply {
+        /// Signed overlay input
+        overlay: PathBuf,
+        /// Base document input
+        document: PathBuf,
+        /// Trusted-keys TOML (Strict validation)
+        #[arg(long)]
+        trust_keys: Option<PathBuf>,
+        /// Write redacted result JSON to this file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the redacted conflict report to this file instead of stderr
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
 }
 
@@ -5948,6 +5987,25 @@ struct Prepared {
     /// The target's permissions, applied after the rename so a secret
     /// temporary file never inherits a wider mode before it is published.
     permissions: Option<std::fs::Permissions>,
+    /// L-P33 replace-link mode: a symlink/junction/reparse target is
+    /// replaced by name, and publish performs the mandatory Unix
+    /// parent-directory sync.
+    replace_link: bool,
+}
+
+/// Internal test seam for the atomic-write primitive: `tokens` supplies
+/// deterministic temp tokens (planted-temp sub-case).
+#[derive(Default)]
+pub(crate) struct WriteSeams {
+    pub tokens: Option<std::collections::VecDeque<u128>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only parent-directory-sync fault seam: pins the
+    /// PublishedParentSync row by unit instance.
+    pub(crate) static FAIL_PARENT_SYNC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 impl Drop for Prepared {
@@ -5989,6 +6047,12 @@ pub(crate) enum AtomicWriteError {
         target: PathBuf,
         error: std::io::Error,
     },
+    /// L-P33: the new bytes are published, but the mandatory Unix
+    /// parent-directory sync failed (never rolled back).
+    PublishedParentSync {
+        target: PathBuf,
+        error: std::io::Error,
+    },
 }
 
 impl std::fmt::Debug for AtomicWriteError {
@@ -6018,6 +6082,10 @@ impl std::fmt::Debug for AtomicWriteError {
             AtomicWriteError::PublishedRestorePermissions { error, .. } => write!(
                 f,
                 "AtomicWriteError::PublishedRestorePermissions {{ error: {error:?} }}"
+            ),
+            AtomicWriteError::PublishedParentSync { error, .. } => write!(
+                f,
+                "AtomicWriteError::PublishedParentSync {{ error: {error:?} }}"
             ),
         }
     }
@@ -6057,41 +6125,103 @@ impl std::fmt::Display for AtomicWriteError {
                 "published {} but could not restore its permissions: {error}",
                 display_path(target)
             ),
+            AtomicWriteError::PublishedParentSync { target, error } => write!(
+                f,
+                "published {} but could not sync its parent directory: {error}",
+                display_path(target)
+            ),
         }
     }
 }
 
 impl std::error::Error for AtomicWriteError {}
 
+/// A symlink, junction, or other reparse point at `meta` (dangling
+/// included). Ordinary prepare refuses symlinks; replace-link replaces
+/// the link itself and never writes through it.
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn temp_component(stem: &str, pid: u32, token: u128, attempt: usize) -> String {
+    format!(".{stem}.tmp-{pid}-{token:x}-{attempt}")
+}
+
+/// The sibling temp stem: the target's final name, or `file` when the
+/// name is absent/non-UTF-8 or the derived component would exceed 240
+/// UTF-16 code units.
+fn temp_stem(path: &Path, pid: u32, token: u128, attempt: usize) -> String {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return "file".to_string();
+    };
+    if temp_component(name, pid, token, attempt)
+        .encode_utf16()
+        .count()
+        > 240
+    {
+        "file".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Create the temporary file for an atomic publish, owner-only on Unix
 /// and never following a pre-created path. The caller publishes it.
 #[allow(clippy::permissions_set_readonly_false)]
 fn prepare_write(path: &Path, bytes: &[u8]) -> Result<Prepared, AtomicWriteError> {
-    // A symlink at the target is not a file to replace.
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() {
-            return Err(AtomicWriteError::SymlinkRefused {
-                target: path.to_path_buf(),
-            });
+    prepare_write_seamed(path, bytes, false, &mut WriteSeams::default())
+}
+
+/// L-P33 replace-link primitive: identical to `prepare_write` except a
+/// symlink/junction/reparse point at the target (dangling included) is
+/// replaced by name and its target is never opened, written through,
+/// truncated, permission-cleared, or permission-restored.
+pub(crate) fn prepare_write_replace_link(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Prepared, AtomicWriteError> {
+    prepare_write_seamed(path, bytes, true, &mut WriteSeams::default())
+}
+
+pub(crate) fn prepare_write_seamed(
+    path: &Path,
+    bytes: &[u8],
+    replace_link: bool,
+    seams: &mut WriteSeams,
+) -> Result<Prepared, AtomicWriteError> {
+    if !replace_link {
+        // A symlink at the target is not a file to replace (Item 2).
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() {
+                return Err(AtomicWriteError::SymlinkRefused {
+                    target: path.to_path_buf(),
+                });
+            }
         }
     }
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
+    let pid = std::process::id();
     for attempt in 0..16 {
         // An unpredictable name: a local squatter cannot pre-create the
         // one file the write will use. The create_new open remains the
         // authority; a collision retries with a fresh token.
-        let tmp = parent.join(format!(
-            ".{name}.tmp-{}-{:x}-{attempt}",
-            std::process::id(),
-            random_token()
-        ));
+        let token = seams
+            .tokens
+            .as_mut()
+            .and_then(|tokens| tokens.pop_front())
+            .unwrap_or_else(random_token);
+        let stem = temp_stem(path, pid, token, attempt);
+        let tmp = parent.join(temp_component(&stem, pid, token, attempt));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -6113,11 +6243,22 @@ fn prepare_write(path: &Path, bytes: &[u8]) -> Result<Prepared, AtomicWriteError
         drop(file);
         // Capture but do not apply the target's permissions: the temp
         // stays owner-only until the rename, then the mode is restored.
-        let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+        // A replaced link and an absent target capture nothing.
+        let permissions = if replace_link {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if !is_link_or_reparse(&meta) && meta.file_type().is_file() => {
+                    Some(meta.permissions())
+                }
+                _ => None,
+            }
+        } else {
+            std::fs::metadata(path).ok().map(|meta| meta.permissions())
+        };
         return Ok(Prepared {
             path: tmp,
             published: false,
             permissions,
+            replace_link,
         });
     }
     Err(AtomicWriteError::TempCreateExhausted {
@@ -6128,6 +6269,10 @@ fn prepare_write(path: &Path, bytes: &[u8]) -> Result<Prepared, AtomicWriteError
 /// Publish a prepared temporary file over its target.
 #[allow(clippy::permissions_set_readonly_false)]
 fn publish(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError> {
+    #[cfg(test)]
+    let fail_parent_sync = FAIL_PARENT_SYNC.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let fail_parent_sync = false;
     let tmp = prepared.path.clone();
     // The temp stays owner-only until the rename; the target's mode is
     // restored afterwards (a read-only target must be writable to rename
@@ -6165,12 +6310,49 @@ fn publish(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError>
             });
         }
     }
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent() {
-            if let Ok(directory) = std::fs::File::open(parent) {
-                let _ = directory.sync_all();
+    if prepared.replace_link {
+        #[cfg(unix)]
+        {
+            if fail_parent_sync {
+                return Err(AtomicWriteError::PublishedParentSync {
+                    target: path.to_path_buf(),
+                    error: std::io::Error::other("test parent-directory sync failure"),
+                });
             }
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+                return Err(AtomicWriteError::PublishedParentSync {
+                    target: path.to_path_buf(),
+                    error,
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows performs no parent-directory sync; the test-only
+            // seam still pins the failure row by unit instance.
+            if fail_parent_sync {
+                return Err(AtomicWriteError::PublishedParentSync {
+                    target: path.to_path_buf(),
+                    error: std::io::Error::other("test parent-directory sync failure"),
+                });
+            }
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            if let Some(parent) = path.parent() {
+                if let Ok(directory) = std::fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fail_parent_sync;
         }
     }
     Ok(())
@@ -6446,6 +6628,7 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         | Commands::Serve { .. }
         | Commands::Verify { .. }
         | Commands::Lint { .. }
+        | Commands::Overlay { .. }
         | Commands::Fmt { write: false, .. } => None,
     }
 }
@@ -6552,6 +6735,80 @@ fn main() -> anyhow::Result<()> {
         }
     };
     HELD_CAPABILITIES.set(held).ok();
+    // L-P33: overlay secondary authorities (inspect/apply or
+    // evaluate/apply), the non-closure-wired sandbox refusal (never loads
+    // a manifest), and output aliasing all run before any file read.
+    if let Commands::Overlay { command } = &cli.command {
+        use active_core::Capability;
+        let mut required = Vec::new();
+        match command {
+            OverlayCommands::Merge { out, .. } => {
+                required.push(Capability::Inspect);
+                if out.is_some() {
+                    required.push(Capability::Apply);
+                }
+            }
+            OverlayCommands::Apply { out, report, .. } => {
+                required.push(Capability::Evaluate);
+                if out.is_some() || report.is_some() {
+                    required.push(Capability::Apply);
+                }
+            }
+        }
+        for capability in required {
+            if !held.contains(capability) {
+                eprintln!(
+                    "[Error] E049: capability '{}' is not granted",
+                    capability.as_str()
+                );
+                std::process::exit(1);
+            }
+        }
+        if cli.sandbox_closure.is_some() {
+            for arg in std::env::args_os().skip(1) {
+                let arg = arg.to_string_lossy();
+                let flag = arg.split('=').next().unwrap_or(&arg);
+                if matches!(
+                    flag,
+                    "--profile"
+                        | "--trust-keys"
+                        | "--lockfile"
+                        | "--store"
+                        | "--cache"
+                        | "--trace"
+                        | "--materialise-blobs"
+                        | "--path"
+                        | "--peer"
+                        | "--audit-trail"
+                        | "--envelope"
+                        | "--envelope-trust"
+                        | "--sandbox"
+                        | "--reader-version"
+                        | "--pure"
+                        | "--budget-profile"
+                        | "--allow-parent-escapes"
+                        | "--max-nodes"
+                        | "--max-depth"
+                        | "--max-array-len"
+                        | "--max-keys"
+                        | "--max-wall-ms"
+                        | "--max-value-size"
+                        | "--max-total-value-size"
+                ) {
+                    anyhow::bail!(
+                        "--sandbox-closure does not silently drop `{flag}`; configure it in the closure/engine or remove it"
+                    );
+                }
+            }
+            anyhow::bail!(
+                "--sandbox-closure is not closure-wired for this command yet; use eval, check, convert, graph, impact, why, or inspect"
+            );
+        }
+        if let Some(line) = overlay_cmd::aliasing_refusal(command) {
+            eprintln!("{line}");
+            std::process::exit(1);
+        }
+    }
     // L-P58: query requires evaluate, then inspect, before validation,
     // parsing or any file read. The core re-checks the same order.
     if matches!(cli.command, Commands::Query { .. }) {
@@ -6742,6 +6999,12 @@ fn main() -> anyhow::Result<()> {
         }
     }
     match cli.command {
+        Commands::Overlay { command } => {
+            let code = overlay_cmd::dispatch(command);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Commands::Eval {
             file,
             format,
@@ -12339,14 +12602,19 @@ fn print_query_failure(failure: &active_core::QueryFailure) {
 }
 
 #[cfg(unix)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+fn file_identity_with_links(path: &Path) -> Option<((u64, u64), u32)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+    Some(((metadata.dev(), metadata.ino()), metadata.nlink() as u32))
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    file_identity_with_links(path).map(|(identity, _)| identity)
 }
 
 #[cfg(windows)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+fn file_identity_with_links(path: &Path) -> Option<((u64, u64), u32)> {
     use std::os::windows::ffi::OsStrExt;
     type Handle = *mut std::ffi::c_void;
     #[repr(C)]
@@ -12403,10 +12671,23 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
             return None;
         }
         Some((
-            info.volume as u64,
-            ((info.index_high as u64) << 32) | info.index_low as u64,
+            (
+                info.volume as u64,
+                ((info.index_high as u64) << 32) | info.index_low as u64,
+            ),
+            info.links,
         ))
     }
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    file_identity_with_links(path).map(|(identity, _)| identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity_with_links(_path: &Path) -> Option<((u64, u64), u32)> {
+    None
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -12522,6 +12803,9 @@ fn simulate_write_reason(error: &AtomicWriteError) -> String {
         }
         AtomicWriteError::RenameRestorePermissions { restore, .. } => {
             format!("rename failed and destination permissions could not be restored: {restore}")
+        }
+        AtomicWriteError::PublishedParentSync { error, .. } => {
+            format!("published but could not sync its parent directory: {error}")
         }
     }
 }

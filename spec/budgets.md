@@ -480,6 +480,32 @@ ceiling in decimal (the machine form uses the `min` above). No view flag
 raises `max_view_bytes`, and the ceiling is never a budget-profile
 evaluation limit.
 
+## 2g. Overlay caps and apply budgets (L-P33)
+
+CRDT overlays (`spec/crdt-overlays.md`) have shape caps, not a second
+budget system:
+
+| Cap | `authored` | `merged` |
+|---|---|---|
+| operations | 50,000 | 100,000 |
+| agents | 1,024 | 2,048 |
+| observed dots total | 1,000,000 | 2,000,000 |
+| observed dots per `map_remove` | 64 | 64 |
+| path segments | 256 | 256 |
+
+Authored caps are judged per input at the shape layer. Merged caps are
+the semantic preflight after authorisation, judged on the deduped union
+(union agents, distinct dots, distinct `(remove-dot, observed-dot)`
+pairs), never on the sum of the inputs; exceeding any cap is E058 naming
+the cap. `overlay merge` does not evaluate values and spends no
+evaluation budget. `overlay apply` evaluates the base and the overlay
+under two separate fresh full strict budgets with separate accountants:
+neither evaluation's charges carry into or share the other's allowance,
+and no combined base+overlay ceiling exists. Strict wins in every budget
+dimension over any document/profile default. Post-apply schema
+validation is not a third budgeted evaluation. A budget trip is the
+ordinary X-code.
+
 ## 3. Why wall-clock is special
 
 Counts are deterministic: same input always trips (or clears) the

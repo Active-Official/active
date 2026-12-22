@@ -45,11 +45,19 @@ before or after evaluation.
 
 | Authority | Operations |
 |---|---|
-| `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, `why` (its effect/loser record), FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
-| `read-secrets` | Any evaluation of a document that can read an environment value or construct a secret. The evaluator pre-scans the arena and refuses with E049 when absent |
-| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `inspect`, `explain`, `schema`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify`, `debug --trace-replay` and its queries (source-backed `debug` modes evaluate, so they need `evaluate`) |
-| `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `debug --trace` (also `evaluate` and `inspect`: it evaluates and the envelope grants inspect), `fetch --out`, `publish` (the registry write)) |
+| `evaluate` | Any evaluation of a document (`eval`, `check`, `convert`, `audit`, `lock`, `why` (its effect/loser record), `overlay apply`, FFI/WASM/LSP/server evaluation). The evaluator refuses with E049 when absent |
+| `read-secrets` | Any evaluation of a document that can read an environment value or construct a secret. The evaluator pre-scans the arena and refuses with E049 when absent. `overlay apply` is the sole supersession: the engine gate is judged per reached secret locator (a secret locator where evaluation does not reach it demands no `read-secrets` and reads no secret); `read-secrets` is never an up-front authority on overlay commands |
+| `inspect` | Tree- and document-reading surfaces: `graph`, `impact`, `inspect`, `explain`, `schema`, `viz`, `capability`, `compatibility`, `diff`, `plan` (without `--output`), `overlay merge` (without `--out`), `doc`, `budget`, `mode`, `doctor`, `gate` (without `--receipt`), `fetch` (without `--out`), `log verify`, `debug --trace-replay` and its queries (source-backed `debug` modes evaluate, so they need `evaluate`) |
+| `apply` | Workspace mutation: `apply`, `repair`, `store`, writes to source/plan/lock/receipt/output paths (`fmt --write`, `plan --output`, `lock --output`, `propose --output`, `gate --receipt`, `eval --envelope/--audit-trail/--store`, `debug --trace` (also `evaluate` and `inspect`: it evaluates and the envelope grants inspect), `fetch --out`, `publish` (the registry write)), `overlay merge --out` (also `inspect`), `overlay apply --out`/`--report` (also `evaluate`) |
 | `sign` | `sign`, `keygen`, `publish` (the publication signature). Verification is public and needs no authority |
+
+Overlay authorities are ordered and checked before any file read:
+`overlay merge` requires `inspect`, then `apply` iff `--out` is present;
+`overlay apply` requires `evaluate`, then `apply` iff `--out` or
+`--report` is present (stdout-only apply needs no `apply`). The first
+missing authority is E049 exit 1. `read-secrets` is the engine gate only
+for `overlay apply`, judged inside evaluation when a secret locator is
+reached.
 
 The tool handshake names in `active_capabilities` (`check`, `eval`,
 `convert`, ...) are a separate namespace: they are tools this host

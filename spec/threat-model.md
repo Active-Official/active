@@ -206,6 +206,58 @@ trust file may revoke key ids (LANG-I-002).
   without trust plumbing — hermetic and budgeted, but unsealed:
   do not open untrusted workspaces with secrets in env.
 
+### 4.1 Overlay signatures and agent authorisation (L-P33)
+
+CRDT overlays (`active overlay merge`/`active overlay apply`,
+`spec/crdt-overlays.md`) reuse the sidecar and trust file with one
+unsigned policy:
+
+- A byte-identical merge no-op is the only unsigned overlay operation;
+  it returns `canon(a)` after both inputs parse and shape-validate and
+  after a supplied `--trust-keys` file is read and strict-validated.
+  Every non-noop merge and every apply (including an empty overlay)
+  requires a valid signature on each input and agent authorisation.
+- `TrustedKeys` carries `pub agents: HashMap<String, BTreeSet<String>>`.
+  `sign::load_trusted_keys_mode(text, mode)` selects
+  `TrustedKeysMode::Strict` (overlay merge/apply `--trust-keys` only) or
+  `TrustedKeysMode::Ordinary` (the existing `load_trusted_keys` entry,
+  byte-identical behaviour for existing callers except a duplicate
+  `agents` key in one `[[keys]]` entry is E032 in both modes). Ordinary
+  mode never type-checks a present `agents` value and returns the agents
+  map empty. Strict mode rejects unknown top-level or entry fields, a
+  duplicate kid, a malformed `agents` array (each entry a non-empty
+  string with no duplicates in one entry; an empty array is legal and
+  authorises no agent), and a malformed or duplicate `revoked` entry (each revoked
+  kid is non-empty with no control, whitespace, `"`, `\`, `'`, or `#`);
+  `keys = []` is legal; a valid pre-emptive revoked kid with no key entry
+  is retained and refuses only a sidecar signed under it (E038).
+- Authorisation is set-based: the signer kid's `agents` set must contain
+  every agent in the overlay's `agents` list; absent or empty `agents`
+  authorises no agent (E059). There is no super-key: re-signing a merged
+  overlay requires one key whose `agents` covers the full sorted union.
+  Merge output is unsigned canonical source, signed with the shipped
+  `active sign --as`; no overlay sign command exists.
+- `sign::verify_bytes_no_role_version` is the overlay verification entry
+  (same parameters and return as `verify_bytes`, which delegates with
+  role/version allowed). It refuses a sidecar carrying `role` or
+  `version` (even empty) with E039 immediately after sidecar parse,
+  before bound-path, revoked, unknown-kid, expiry, and signature checks.
+- Identity refusal scope: an identity is refusable iff the supplied
+  spelling contains a C0 control, DEL, or a double quote, or
+  `normalize_identity(supplied)` is empty (backslash is a separator on
+  all platforms). `sign_bytes` refuses a refusable `binding.path` and a
+  present refusable `role`/`version` (which also refuses backslash),
+  after the kid check and before the `expires` check, through its live
+  String-error channel (no new code, no sidecar written). Ordinary
+  `verify_bytes`, `active verify`, signed-include, and registry
+  verification are unchanged. `verify_bytes_no_role_version` adds the
+  refusable-expected-or-bound-path E039 at the bound-path point, before
+  revoked/unknown-kid/expiry/signature, even when both sides normalise
+  equal.
+- Overlay verification is scoped to the supplied spelling of each input
+  (never canonicalised, never truncated to a basename): a copied overlay
+  under another path fails E039 even with the same basename.
+
 ## 5. Key-management expectations
 
 1. Generate per-purpose keys (release, team, automation);

@@ -1,0 +1,6 @@
+operation = "apply"
+left = "0154-overlay.active"
+document = "0154-document.active"
+keys = "keys-0154.toml"
+expect_exit = 1
+expect_codes = ["T002"]

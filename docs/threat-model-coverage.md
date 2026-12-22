@@ -16,7 +16,7 @@ protection regresses. "Residual" = accepted risk written in the model itself.
 | Never in lockfiles | Test: `lock.rs::manifest_records_plain_secret_and_unset_vars` (hash only), `transitive_secret_flows_are_secret_bound` |
 | Never in generated bindings | Test: generators render types plus the schema's declared static defaults (`generate.rs`); material defaults are omitted or key-redacted (SOLID-011, `converters.md` §7); a schema injects only values it declares (model §3.4) |
 | Config integrity (hashes) | Test: `lock.rs` content-hash stability (`redacted tree, same hash` case) |
-| Overlay signatures | Test: `sign.rs` + `cli.rs::keygen_sign_verify_round_trip` |
+| Overlay signatures | Test: `sign.rs` + `cli.rs::keygen_sign_verify_round_trip`; CRDT overlay trust, strict-scope agents and role/version refusal in `crdt_cli.rs::crdt_trust_strict_overlay_scope_only` and `crdt_cli.rs::crdt_unauthorised_agent_e059`, bundles 0151-0155 in `crdt_conformance.rs` |
 | Provenance accuracy | Test: `lock.rs` manifest shape (plain/secret/unset, includes, profile) |
 | Budgets bound every dimension | Test: `budgets.rs` (fail-closed X001–X006, both modes) |
 

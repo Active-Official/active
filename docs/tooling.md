@@ -449,6 +449,59 @@ published atomically. Symlinked documents are refused. Refusals carry a stable c
 only. Treat it as a deployment action: the approver must have reviewed
 that local plan, and the baseline must be the reviewed one.
 
+## CRDT overlays (`active overlay`)
+
+```sh
+active overlay merge <a.active> <b.active> [--trust-keys <keys.toml>] [--out <merged.active>]
+active overlay apply <overlay.active> <document.active> [--trust-keys <keys.toml>] [--out <doc.json>] [--report <report.json>]
+```
+
+Overlays are mergeable state operations for agent fleets; they never
+touch schema (`spec/crdt-overlays.md`). `merge` unions two overlays by
+dot `(agent, counter)` and emits canonical source (`overlay_kind =
+"merged"`); `apply` evaluates the base document and the whole overlay,
+applies winners in the pinned apply order, revalidates the final tree
+against the base document's declared schema, and emits redacted JSON.
+Convergence is not correctness: a post-apply schema violation is the
+ordinary T-code and refuses the result.
+
+- **Signatures**: a byte-identical merge no-op is the only unsigned
+  operation; every non-noop merge and every apply requires a valid
+  Ed25519 sidecar (`<file>.sig`) and agent authorisation from a
+  `--trust-keys` file whose `[[keys]]` entry carries an `agents` array
+  covering the overlay's agents (E032/E037/E038/E039/E059; see
+  `spec/threat-model.md` §4.1). Merge output is unsigned canonical
+  source: sign it with `active sign --key <secret> --kid <id> --as
+  <merged-path> <merged-path>`. There is no overlay sign command and no
+  super-key.
+- **Authorities**: `merge` needs `inspect` (`+ apply` with `--out`);
+  `apply` needs `evaluate` (`+ apply` with `--out` or `--report`);
+  `read-secrets` is the engine gate only, required iff a secret locator
+  is reached in either input. `--sandbox-closure` is not closure-wired
+  for overlay commands.
+- **Flags**: only the globals `--max-input-bytes`, `--parse-wall-ms`,
+  `--sandbox-closure`, `--capability` plus the command flags above; an
+  unlisted flag (for example `--profile`, `--resilient`, `--report` on
+  merge) is a usage error (exit 2).
+- **Streams**: on success, merge writes canonical source to `--out` or
+  stdout; apply writes result JSON to `--out` or stdout and the conflict
+  report to `--report` or stderr. Non-error diagnostics go to stderr in
+  production order before any output. A refusal before the write phase
+  emits no report bytes and leaves pre-existing `--out`/`--report`
+  untouched. Report bytes are success-only (`{"conflicts":[]}` + LF when
+  empty).
+- **Writes and aliasing**: every output is written atomically through
+  the replace-link primitive (sibling temp, fsync, rename over the target
+  name, Unix parent-directory fsync; a symlink/junction at the target is
+  replaced itself and its target is never written through). Outputs that
+  alias an input, the trust file, a sidecar, or each other by canonical
+  path or hardlink are refused before any read; on Windows, ADS colons
+  and reserved device components are refused for every output component.
+  When both `--out` and `--report` are files, both temps are prepared
+  before either rename, then `--report` is renamed before `--out`; there
+  is no pair atomicity across the two files.
+- **Exits**: 0 success, 1 domain refusal/diagnostic/IO, 2 usage.
+
 ## Toolchain self-check
 
 ```sh

@@ -1,0 +1,7 @@
+overlay_version = 1
+overlay_kind = "authored"
+agents = ["agent-b"]
+operations = [
+  { kind = "map_put", path = "cfg.a", value = 2, agent = "agent-b", counter = 2 },
+  { kind = "gset_add", path = "tags", value = "blue", agent = "agent-b", counter = 3 }
+]

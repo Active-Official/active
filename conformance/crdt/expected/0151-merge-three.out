@@ -1,0 +1,10 @@
+overlay_version = 1
+overlay_kind = "merged"
+agents = ["agent-a", "agent-b", "agent-c"]
+operations = [
+  { kind = "map_put", path = "cfg.a", value = 1, agent = "agent-a", counter = 1 },
+  { kind = "map_put", path = "cfg.a", value = 2, agent = "agent-b", counter = 2 },
+  { kind = "map_remove", path = "cfg.a", agent = "agent-c", counter = 1, observed = [{ agent = "agent-a", counter = 1 }] },
+  { kind = "lww_set", path = "cfg.b", value = "x", agent = "agent-a", counter = 2 },
+  { kind = "gset_add", path = "tags", value = "blue", agent = "agent-b", counter = 3 }
+]

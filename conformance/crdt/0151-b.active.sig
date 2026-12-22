@@ -1,0 +1,3 @@
+kid = "fixture"
+path = "0151-b.active"
+sig = "ee214d673387094ea9fc333f3b13d214f5dbd998d4c000a5e6e415b4394d47dba971c9c73a5450f7bf61e6d436e63ae5c4333ca23fdf4c45be50f730dfd2b90c"

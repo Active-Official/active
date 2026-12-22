@@ -1,0 +1,2 @@
+schema = { a = Int }
+a = 0

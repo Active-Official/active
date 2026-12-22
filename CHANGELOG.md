@@ -10,6 +10,30 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P33: CRDT overlays for agent fleet state land as `active overlay
+  merge` and `active overlay apply` (no new crate). An overlay is an
+  ordinary Active document with `overlay_version = 1`, `overlay_kind =
+  "authored" | "merged"`, unique non-empty `agents` (any input order;
+  canonical output sorted), and `operations` of
+  `map_put`, `map_remove` (path-scoped observed-remove), `lww_set`, and
+  `gset_add`, each carrying a dot `(agent, counter)`. Merge is a
+  dot-keyed union to canonical source (ACI on canonical forms; a
+  byte-identical no-op is the only unsigned operation); apply evaluates
+  the base and the whole overlay, applies winners in the pinned
+  `(identifier segment count, path, kind, agent, counter)` order, reports
+  losers in a redacted conflict report, revalidates the final tree
+  against the base schema, and emits redacted JSON. Secrets are
+  locator-only (`secret.env("NAME")`/`secret(env.NAME)`) in overlays;
+  `read-secrets` is gated per reached locator on apply; redaction uses
+  the union profile and final-tree material paths. Signatures reuse the
+  Ed25519 sidecar with a Strict-loaded trusted-keys `agents` map (E059
+  unauthorised agent, E058 overlay shape/conflict/apply/cap, E039
+  role/version-carrying or refusable identity). Overlay outputs use a
+  replace-link atomic write primitive, canonical/file-identity aliasing
+  checks, and roles-only IO lines. Conformance vectors 0151-0155 run on
+  the `crdt` harness path. Schema is never touched: convergence is not
+  correctness, and post-apply validation wins. `spec/crdt-overlays.md`
+  is the normative specification.
 - L-P23: exhaustive `match` lands as one expression form,
   `match <dotted-path> { "member" => expr, _ => expr }`. `match` stays a
   contextual identifier (no keyword), so existing key/identifier forms are

@@ -23,6 +23,7 @@ pub mod layers;
 pub mod lineage;
 pub mod lint;
 pub(crate) mod match_check;
+pub mod overlay;
 pub mod parser;
 pub mod provenance;
 pub mod query;

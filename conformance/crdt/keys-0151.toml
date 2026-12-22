@@ -1,0 +1,4 @@
+[[keys]]
+id = "fixture"
+public = "437743f6d23ff08fa5b64ef6e42a3242e0df39f549bd1c9eeb9ab8fcbadb5f15"
+agents = ["agent-a", "agent-b", "agent-c"]

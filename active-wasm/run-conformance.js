@@ -180,6 +180,25 @@ function selfCheck() {
 	);
 	assert.strictEqual(shadowed.cases.length, 1, "only [[cases]] entries count");
 	assert.deepStrictEqual(shadowed.pins, {}, "bundle fields never become pins");
+	const unknownSection = parseManifest(
+		'[[cases]]\nid = "a"\nfile = "a.active"\nkind = "clean"\n' +
+			'[[something_else]]\nid = "b"\nfile = "b.active"\nkind = "clean"\n',
+	);
+	assert.deepStrictEqual(
+		unknownSection.cases,
+		[{ id: "a", file: "a.active", kind: "clean" }],
+		"an unknown [[...]] section must not overwrite the preceding case",
+	);
+	assert.strictEqual(
+		unknownSection.cases.length,
+		1,
+		"only [[cases]] entries count after an unknown section",
+	);
+	assert.deepStrictEqual(
+		unknownSection.pins,
+		{},
+		"unknown section fields never become pins",
+	);
 	const pinned = parseManifest(
 		'[[bundles]]\nid = "b"\n[[cases]]\nid = "a"\nfile = "a.active"\n' +
 			'[[pins]]\nid = "a"\nreason = "pinned"\n',

@@ -1106,3 +1106,39 @@ kind = "clean"
 id = "0150-match-secret-scrutinee"
 file = "cases/0150-match-secret-scrutinee.active"
 kind = "refused"
+
+
+[[bundles]]
+id = "0151-merge-three"
+surface = "crdt"
+file = "crdt/0151-merge-three.case"
+kind = "clean"
+harness = "crdt"
+
+[[bundles]]
+id = "0152-add-wins"
+surface = "crdt"
+file = "crdt/0152-add-wins.case"
+kind = "clean"
+harness = "crdt"
+
+[[bundles]]
+id = "0153-lww-loser"
+surface = "crdt"
+file = "crdt/0153-lww-loser.case"
+kind = "clean"
+harness = "crdt"
+
+[[bundles]]
+id = "0154-convergent-schema-violation"
+surface = "crdt"
+file = "crdt/0154-convergent-schema-violation.case"
+kind = "refused"
+harness = "crdt"
+
+[[bundles]]
+id = "0155-unsigned-cross-agent"
+surface = "crdt"
+file = "crdt/0155-unsigned-cross-agent.case"
+kind = "refused"
+harness = "crdt"

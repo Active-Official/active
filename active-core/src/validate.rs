@@ -1486,7 +1486,7 @@ impl<'a> Validator<'a> {
     /// §2.2.5 inclusions) or its rendered path lies under the cone path.
     fn in_demand(&self, segments: &[PathSeg], value_id: Option<NodeId>) -> bool {
         let cone = match self.demand {
-            Closure::All => return true,
+            Closure::All | Closure::Set { .. } => return true,
             Closure::Cone { path, .. } => path,
         };
         if let Some(id) = value_id {
@@ -1521,7 +1521,7 @@ impl<'a> Validator<'a> {
         table: &indexmap::IndexMap<String, Value>,
         target: &str,
     ) -> bool {
-        if matches!(self.demand, Closure::All) {
+        if matches!(self.demand, Closure::All | Closure::Set { .. }) {
             return true;
         }
         // `requires_enabled` reads the trigger sibling-first, then the
@@ -3713,7 +3713,7 @@ impl<'a> Validator<'a> {
     /// Whether a schema-table path lies in the demanded cone.
     fn contract_path_demanded(&self, path: &str) -> bool {
         match self.demand {
-            Closure::All => true,
+            Closure::All | Closure::Set { .. } => true,
             Closure::Cone { path: cone, .. } => {
                 path.is_empty() || crate::eval::demand::path_in_cone(path, cone)
             }
@@ -3727,7 +3727,7 @@ impl<'a> Validator<'a> {
         owning_path: &str,
     ) -> Result<bool, EvalError> {
         match self.demand {
-            Closure::All => Ok(true),
+            Closure::All | Closure::Set { .. } => Ok(true),
             Closure::Cone { path: cone, .. } => {
                 let Some(rules) = self.module.schema_checks.get(&contract.schema) else {
                     return Ok(false);
@@ -3794,7 +3794,7 @@ impl<'a> Validator<'a> {
         owning_path: &str,
     ) -> Result<bool, EvalError> {
         match self.demand {
-            Closure::All => Ok(true),
+            Closure::All | Closure::Set { .. } => Ok(true),
             Closure::Cone { path: cone, .. } => {
                 match crate::eval::demand::contract_check_paths(
                     self.module,

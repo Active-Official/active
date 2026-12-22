@@ -1,0 +1,6 @@
+operation = "apply"
+left = "0152-overlay.active"
+document = "0152-document.active"
+keys = "keys-0152.toml"
+expected_file = "expected/0152-add-wins.json"
+expect_exit = 0

@@ -4400,6 +4400,18 @@ impl SecretProfile {
         self.exact_literals.merge(&other.exact_literals);
         self.material_envs
             .extend(other.material_envs.iter().cloned());
+        self.truncated |= other.truncated;
+    }
+
+    /// L-P33: absorb final-tree material paths into the fail-closed path
+    /// set consulted by [`Self::path_is_secret`]. Overlay apply computes
+    /// these by provenance (winner secret-derived subpaths, gset material
+    /// trailing indices) and retains the base profile's material paths.
+    pub fn absorb_material_paths<I>(&mut self, paths: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.fallback_secret_paths.extend(paths);
     }
 
     /// Insert every material environment value into the literal set.

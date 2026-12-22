@@ -1,0 +1,7 @@
+overlay_version = 1
+overlay_kind = "authored"
+agents = ["agent-c"]
+operations = [
+  { kind = "map_remove", path = "cfg.a", agent = "agent-c", counter = 1,
+    observed = [{ agent = "agent-a", counter = 1 }] }
+]

@@ -1,0 +1,7 @@
+operation = "apply"
+left = "0153-overlay.active"
+document = "0153-document.active"
+keys = "keys-0153.toml"
+expected_file = "expected/0153-lww-loser.json"
+report_file = "expected/0153-lww-loser.report.json"
+expect_exit = 0

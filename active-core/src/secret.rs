@@ -2386,6 +2386,14 @@ pub fn active_profile_name(module: &Module) -> Option<String> {
     }
 }
 
+/// Whether the document carries an `active_profile` selector at all,
+/// named literal or computed expression alike. Record's receipt
+/// profile-selector gate needs presence: a receipt without a `profile`
+/// member cannot bind any authored selector.
+pub fn active_profile_selector_present(module: &Module) -> bool {
+    !matches!(profile_selection(module), ProfileSelection::None)
+}
+
 /// Map schema-default paths to their default expression nodes. Runs
 /// after explicit values, so a document value always wins.
 fn collect_default_paths(
@@ -4465,6 +4473,31 @@ impl SecretProfile {
     /// length-gated path.
     pub fn redact_authored_text(&self, text: &str) -> Option<String> {
         self.exact_literals.redact_every_occurrence(text)
+    }
+
+    /// L-P17 source_name redaction: an exact material literal occurring
+    /// across a `/` boundary replaces the whole name with the marker;
+    /// otherwise each `/`-separated component containing any exact
+    /// material literal at any length is replaced whole by the marker
+    /// component, and a component with no exact-literal occurrence goes
+    /// through the length-gated `redact_text` pass.
+    pub fn redact_source_name(&self, relative: &str) -> String {
+        for literal in self.exact_literals.values_snapshot() {
+            if literal.contains('/') && relative.contains(&literal) {
+                return crate::secret::MARKER.to_string();
+            }
+        }
+        let mut parts = Vec::new();
+        for component in relative.split('/') {
+            if self.exact_literals.contains_substring(component, 1) {
+                parts.push(crate::secret::MARKER.to_string());
+            } else if let Some(marker) = self.redact_text(component) {
+                parts.push(marker);
+            } else {
+                parts.push(component.to_string());
+            }
+        }
+        parts.join("/")
     }
 
     /// Redact a diagnostic repair record. Repair text quotes source

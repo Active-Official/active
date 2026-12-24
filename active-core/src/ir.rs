@@ -2739,6 +2739,16 @@ pub(crate) fn wire_key(key: &str) -> String {
     }
 }
 
+/// Inverse of [`wire_key`]: strip the one escape character from an
+/// escaped reserved/backslash key. The encoding is a prefix code, so
+/// this is unambiguous.
+pub(crate) fn wire_key_decode(key: &str) -> String {
+    match key.strip_prefix('\\') {
+        Some(rest) => rest.to_string(),
+        None => key.to_string(),
+    }
+}
+
 impl Value {
     pub fn as_str(&self) -> Option<&str> {
         match self {

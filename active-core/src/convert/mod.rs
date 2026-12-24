@@ -12,6 +12,7 @@ pub mod export;
 pub mod gen;
 pub mod import;
 pub mod inspect;
+pub mod json_value;
 pub mod membrane;
 pub mod project;
 pub mod repair;

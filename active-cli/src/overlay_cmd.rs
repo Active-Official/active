@@ -75,7 +75,7 @@ fn sidecar_of(path: &Path) -> PathBuf {
 
 /// Lexically absolute, `.`/`..`-normalised path (used when canonicalisation
 /// cannot run). Never touches the filesystem.
-fn lexical_absolute(path: &Path) -> PathBuf {
+pub(crate) fn lexical_absolute(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -104,7 +104,7 @@ fn lexical_absolute(path: &Path) -> PathBuf {
 /// Canonical identity: the canonicalised path when it exists, otherwise
 /// the canonicalised parent plus the final name, otherwise the absolute
 /// lexically-normalised path.
-fn canonical_identity(path: &Path) -> PathBuf {
+pub(crate) fn canonical_identity(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
@@ -122,7 +122,7 @@ fn canonical_identity(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn full_case_fold(text: &str) -> String {
+pub(crate) fn full_case_fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
@@ -153,7 +153,7 @@ fn windows_key(path: &Path) -> String {
     out
 }
 
-fn identities_equal(left: &Path, right: &Path) -> bool {
+pub(crate) fn identities_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         windows_key(left) == windows_key(right)
@@ -192,6 +192,10 @@ fn windows_reserved_base(component: &str) -> bool {
 }
 
 fn windows_component_refusal(role: OutputRole, path: &Path) -> Option<String> {
+    windows_component_refusal_label(role.label(), path)
+}
+
+pub(crate) fn windows_component_refusal_label(role: &str, path: &Path) -> Option<String> {
     #[cfg(windows)]
     {
         // Inspect the supplied spelling's components directly so a
@@ -244,8 +248,7 @@ fn windows_component_refusal(role: OutputRole, path: &Path) -> Option<String> {
             let all_dots_or_spaces = part.chars().all(|c| c == '.' || c == ' ');
             if part.contains(':') || all_dots_or_spaces || windows_reserved_base(part) {
                 return Some(format!(
-                    "Error: refusing aliased output path: {} has a Windows alternate-data-stream or reserved-device component",
-                    role.label()
+                    "Error: refusing aliased output path: {role} has a Windows alternate-data-stream or reserved-device component"
                 ));
             }
         }
@@ -461,19 +464,8 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-fn escape_controls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            c if (c as u32) <= 0x1f || c as u32 == 0x7f => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+pub(crate) fn escape_controls(text: &str) -> String {
+    active_core::diag::escape_controls(text)
 }
 
 fn redact_identity_field(profile: &SecretProfile, text: &str) -> String {
@@ -535,7 +527,7 @@ fn redact_diagnostic(diagnostic: &Diagnostic, profile: Option<&SecretProfile>) -
     }
 }
 
-fn format_diagnostic_line(
+pub(crate) fn format_diagnostic_line(
     diagnostic: &Diagnostic,
     fallback: &str,
     profile: Option<&SecretProfile>,
@@ -597,11 +589,11 @@ fn emit_plain(stderr: &mut dyn Write, line: &str) {
     let _ = stderr.flush();
 }
 
-fn plain_io(role: &str) -> String {
+pub(crate) fn plain_io(role: &str) -> String {
     format!("Error: cannot read {role}\n")
 }
 
-fn plain_write(role: &str) -> String {
+pub(crate) fn plain_write(role: &str) -> String {
     format!("Error: cannot write {role}\n")
 }
 
@@ -2032,6 +2024,37 @@ mod tests {
         assert!(format!("{error:?}").starts_with("AtomicWriteError::PublishedParentSync { error: "));
         assert!(format!("{error}").contains("but could not sync its parent directory"));
         assert_eq!(std::fs::read(&sync_target).unwrap(), b"sync-new");
+
+        // Overlay publication keeps the strict PublishedParentSync
+        // contract when the parent directory is writable+executable but
+        // unreadable (its fsync cannot open the directory read-only):
+        // bytes are published and the error is reported. n/a when the
+        // user bypasses directory read bits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = dir.join("unreadable-parent");
+            std::fs::create_dir(&unreadable).unwrap();
+            let parent_sync_target = unreadable.join("out.bin");
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o311)).unwrap();
+            let bypasses_read_bits = std::fs::read_dir(&unreadable).is_ok();
+            if bypasses_read_bits {
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                eprintln!("n/a: directory read bits are bypassed on this platform/user");
+            } else {
+                let mut prepared =
+                    prepare_write_replace_link(&parent_sync_target, b"overlay-new").unwrap();
+                let error = publish(&mut prepared, &parent_sync_target).unwrap_err();
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                assert!(matches!(
+                    error,
+                    AtomicWriteError::PublishedParentSync { .. }
+                ));
+                assert_eq!(std::fs::read(&parent_sync_target).unwrap(), b"overlay-new");
+            }
+        }
 
         // Long final name: fallback stem `file` past 240 UTF-16 units.
         let long_name = "a".repeat(220);

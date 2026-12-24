@@ -990,7 +990,7 @@ pub fn attenuation_value(
 
 /// L-P35 rename: `profile` in v2, `capability` accepted as the legacy
 /// alias; both present must agree. Unknown/malformed is E043.
-fn v2_budget_profile(fields: &indexmap::IndexMap<String, Value>) -> Result<String, EvalError> {
+pub fn v2_budget_profile(fields: &indexmap::IndexMap<String, Value>) -> Result<String, EvalError> {
     let profile = value_text(fields, "profile");
     let capability = value_text(fields, "capability");
     let text = |value: &FieldText| match value {

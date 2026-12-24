@@ -127,6 +127,7 @@ impl Engine {
             material_guard: None,
             material: selected_material.as_ref().or(cx.material),
             env: cx.env,
+            env_reads: self.env_read_log.as_ref(),
         };
         validator.contract_identity_pre_pass(schema_id)?;
         validator.validate_node(schema_id, module.root, result, &mut Vec::new())?;
@@ -529,6 +530,7 @@ impl Engine {
                 result,
                 scope: None,
                 env,
+                env_reads: self.env_read_log.as_ref(),
                 fallback: self.env_fallback.as_ref(),
                 profile: &profile,
                 redactor: &redactor,
@@ -662,6 +664,9 @@ struct CheckEval<'a> {
     result: &'a Value,
     scope: Option<&'a CheckScope<'a>>,
     env: &'a HashMap<String, String>,
+    /// L-P17 read-set collector: a check-predicate environment lookup
+    /// that validation actually performs records its canonical name.
+    env_reads: Option<&'a crate::eval::EnvReads>,
     fallback: Option<&'a crate::eval::EnvLookup>,
     profile: &'a crate::secret::SecretProfile,
     redactor: &'a crate::secret::SecretRedactor,
@@ -1224,6 +1229,9 @@ fn check_value_inner(
             if profile.env_is_material(&key) {
                 return Ok(None);
             }
+            if let Some(reads) = cx.env_reads {
+                reads.record(key.clone());
+            }
             // The walk's pinned answers come first when the snapshot has
             // no value: a pinned hit is that text, and a pinned miss means
             // the host refused, so the authored default applies. Never
@@ -1476,6 +1484,8 @@ struct Validator<'a> {
     /// `charge.total` with the secret's length (L-P40 §3.4, C2).
     material: Option<&'a crate::secret::SecretProfile>,
     env: &'a HashMap<String, String>,
+    /// L-P17 read-set collector for contract check predicates.
+    env_reads: Option<&'a crate::eval::EnvReads>,
 }
 
 impl<'a> Validator<'a> {
@@ -3974,6 +3984,7 @@ impl<'a> Validator<'a> {
                 result: self.root.as_ref(),
                 scope: Some(&scope),
                 env: self.env,
+                env_reads: self.env_reads,
                 fallback: None,
                 profile: profile.as_ref(),
                 redactor: redactor.as_ref(),
@@ -4993,6 +5004,7 @@ mod round17_tests {
             result: &result_value,
             scope: None,
             env: &env,
+            env_reads: None,
             fallback: None,
             profile: &profile,
             redactor: &redactor,

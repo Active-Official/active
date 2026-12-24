@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod overlay_cmd;
+mod state_cmd;
 mod test_runner;
 
 /// Write to stdout without panicking on a closed reader.
@@ -1576,6 +1577,70 @@ enum Commands {
     Overlay {
         #[command(subcommand)]
         command: OverlayCommands,
+    },
+    /// Applied-state artifacts: record and show (L-P17)
+    State {
+        #[command(subcommand)]
+        command: StateCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum StateCommands {
+    /// Recompute, sign, and record the applied state of a document
+    Record {
+        /// Document input
+        document: PathBuf,
+        /// v2 tool-result envelope (JSON) to verify
+        #[arg(long)]
+        receipt: PathBuf,
+        /// Ed25519 secret key file (64 hex chars)
+        #[arg(long)]
+        key: PathBuf,
+        /// Key id recorded in the state sidecar
+        #[arg(long)]
+        kid: String,
+        /// Sidecar expiry date (YYYY-MM-DD)
+        #[arg(long)]
+        expires: Option<String>,
+        /// Lockfile bytes to record
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        /// Environment snapshot for evaluation
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        /// State head path (defaults to <document>.state)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Reason for this record (genesis, apply, rollback)
+        #[arg(long, value_parser = ["genesis", "apply", "rollback"])]
+        reason: Option<String>,
+        /// Trusted keys for the receipt sender signature
+        #[arg(long)]
+        envelope_trust: Option<PathBuf>,
+        /// Permit recording a state whose document contains secret material
+        #[arg(long)]
+        allow_secret_hash: bool,
+    },
+    /// Verify a state and recompute staleness
+    Show {
+        /// Document input
+        document: PathBuf,
+        /// State head path (defaults to <document>.state)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Trusted-keys TOML for the state sidecar
+        #[arg(long)]
+        trust_keys: Option<PathBuf>,
+        /// Lockfile to compare against the recorded hash
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        /// Environment snapshot for recomputation
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        /// Exit 1 when the document or lockfile is stale
+        #[arg(long)]
+        require_current: bool,
     },
 }
 
@@ -5981,7 +6046,7 @@ fn normalize_approve(approve: &str) -> String {
 }
 
 /// A prepared temporary file that removes itself unless published.
-struct Prepared {
+pub(crate) struct Prepared {
     path: PathBuf,
     published: bool,
     /// The target's permissions, applied after the rename so a secret
@@ -6175,7 +6240,7 @@ fn temp_stem(path: &Path, pid: u32, token: u128, attempt: usize) -> String {
 /// Create the temporary file for an atomic publish, owner-only on Unix
 /// and never following a pre-created path. The caller publishes it.
 #[allow(clippy::permissions_set_readonly_false)]
-fn prepare_write(path: &Path, bytes: &[u8]) -> Result<Prepared, AtomicWriteError> {
+pub(crate) fn prepare_write(path: &Path, bytes: &[u8]) -> Result<Prepared, AtomicWriteError> {
     prepare_write_seamed(path, bytes, false, &mut WriteSeams::default())
 }
 
@@ -6267,8 +6332,27 @@ pub(crate) fn prepare_write_seamed(
 }
 
 /// Publish a prepared temporary file over its target.
+pub(crate) fn publish(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError> {
+    publish_with(prepared, path, false)
+}
+
+/// State-record publication: like [`publish`], but a writable+executable
+/// yet unreadable parent directory (whose parent fsync cannot open the
+/// directory read-only on Unix) is not a write refusal - the rename
+/// already published the file, and record's pinned unreadable-parent
+/// arm requires success. Overlay publication keeps the strict
+/// [`publish`] contract (`PublishedParentSync` on any parent open/sync
+/// failure).
+pub(crate) fn publish_state(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError> {
+    publish_with(prepared, path, true)
+}
+
 #[allow(clippy::permissions_set_readonly_false)]
-fn publish(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError> {
+fn publish_with(
+    prepared: &mut Prepared,
+    path: &Path,
+    tolerate_unreadable_parent_sync: bool,
+) -> Result<(), AtomicWriteError> {
     #[cfg(test)]
     let fail_parent_sync = FAIL_PARENT_SYNC.with(|flag| flag.get());
     #[cfg(not(test))]
@@ -6323,17 +6407,38 @@ fn publish(prepared: &mut Prepared, path: &Path) -> Result<(), AtomicWriteError>
                 Some(parent) if !parent.as_os_str().is_empty() => parent,
                 _ => Path::new("."),
             };
-            if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-                return Err(AtomicWriteError::PublishedParentSync {
-                    target: path.to_path_buf(),
-                    error,
-                });
+            match std::fs::File::open(parent) {
+                Ok(dir) => {
+                    if let Err(error) = dir.sync_all() {
+                        return Err(AtomicWriteError::PublishedParentSync {
+                            target: path.to_path_buf(),
+                            error,
+                        });
+                    }
+                }
+                // A writable+executable but unreadable parent directory
+                // cannot be opened read-only for fsync, while the rename
+                // itself needs only write+execute and already published
+                // the file. Only state publication tolerates the
+                // unavailable parent sync; overlay publication keeps the
+                // strict PublishedParentSync contract.
+                Err(error)
+                    if tolerate_unreadable_parent_sync
+                        && error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => {
+                    return Err(AtomicWriteError::PublishedParentSync {
+                        target: path.to_path_buf(),
+                        error,
+                    });
+                }
             }
         }
         #[cfg(not(unix))]
         {
-            // Windows performs no parent-directory sync; the test-only
-            // seam still pins the failure row by unit instance.
+            // Windows performs no parent-directory sync, so the Unix
+            // unreadable-parent tolerance has nothing to apply to; the
+            // test-only seam still pins the failure row by unit instance.
+            let _ = tolerate_unreadable_parent_sync;
             if fail_parent_sync {
                 return Err(AtomicWriteError::PublishedParentSync {
                     target: path.to_path_buf(),
@@ -6630,6 +6735,7 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
         | Commands::Lint { .. }
         | Commands::Overlay { .. }
         | Commands::Fmt { write: false, .. } => None,
+        Commands::State { .. } => None,
     }
 }
 
@@ -6806,6 +6912,69 @@ fn main() -> anyhow::Result<()> {
         }
         if let Some(line) = overlay_cmd::aliasing_refusal(command) {
             eprintln!("{line}");
+            std::process::exit(1);
+        }
+    }
+    // L-P17: applied-state secondary authorities (record evaluate/apply/sign;
+    // show inspect/evaluate), the non-closure-wired sandbox refusal (never
+    // loads a manifest), the lexical state-path identity refusal, and the
+    // metadata-only record aliasing check all run before any file read.
+    if let Commands::State { command } = &cli.command {
+        if let Some(line) = state_cmd::authority_refusal(command, held) {
+            eprint!("{line}");
+            std::process::exit(1);
+        }
+        if cli.sandbox_closure.is_some() {
+            for arg in std::env::args_os().skip(1) {
+                let arg = arg.to_string_lossy();
+                let flag = arg.split('=').next().unwrap_or(&arg);
+                if matches!(
+                    flag,
+                    "--profile"
+                        | "--trust-keys"
+                        | "--lockfile"
+                        | "--store"
+                        | "--cache"
+                        | "--trace"
+                        | "--materialise-blobs"
+                        | "--path"
+                        | "--peer"
+                        | "--audit-trail"
+                        | "--envelope"
+                        | "--envelope-trust"
+                        | "--sandbox"
+                        | "--reader-version"
+                        | "--pure"
+                        | "--budget-profile"
+                        | "--allow-parent-escapes"
+                        | "--max-nodes"
+                        | "--max-depth"
+                        | "--max-array-len"
+                        | "--max-keys"
+                        | "--max-wall-ms"
+                        | "--max-value-size"
+                        | "--max-total-value-size"
+                        | "--env-file"
+                        | "--state"
+                        | "--receipt"
+                        | "--key"
+                        | "--kid"
+                        | "--expires"
+                        | "--reason"
+                        | "--allow-secret-hash"
+                        | "--require-current"
+                ) {
+                    anyhow::bail!(
+                        "--sandbox-closure does not silently drop `{flag}`; configure it in the closure/engine or remove it"
+                    );
+                }
+            }
+            anyhow::bail!(
+                "--sandbox-closure is not closure-wired for this command yet; use eval, check, convert, graph, impact, why, or inspect"
+            );
+        }
+        if let Some(line) = state_cmd::pre_dispatch_refusal(command) {
+            eprint!("{line}");
             std::process::exit(1);
         }
     }
@@ -7001,6 +7170,12 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Overlay { command } => {
             let code = overlay_cmd::dispatch(command);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::State { command } => {
+            let code = state_cmd::dispatch(command);
             if code != 0 {
                 std::process::exit(code);
             }
@@ -12695,8 +12870,19 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+/// L-P17 applied-state wrapper over the reviewed file-identity helper
+/// (kept private so the RB-063 unsafe exception matches its function).
+pub(crate) fn state_file_identity_with_links(path: &Path) -> Option<((u64, u64), u32)> {
+    file_identity_with_links(path)
+}
+
+/// L-P17 applied-state wrapper over the reviewed file-identity helper.
+pub(crate) fn state_file_identity(path: &Path) -> Option<(u64, u64)> {
+    file_identity(path)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum IdentityMeta {
+pub(crate) enum IdentityMeta {
     Absent,
     Present,
     Failed,
@@ -12738,7 +12924,7 @@ fn identity_verdict(
     IdentityVerdict::Allow
 }
 
-fn identity_meta(path: &Path) -> IdentityMeta {
+pub(crate) fn identity_meta(path: &Path) -> IdentityMeta {
     match std::fs::metadata(path) {
         Ok(_) => IdentityMeta::Present,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => IdentityMeta::Absent,

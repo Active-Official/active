@@ -101,3 +101,22 @@ pub mod thresholds {
     pub const MEDIUM: f64 = 0.70;
     // below MEDIUM → never auto-apply
 }
+
+/// Item 10's escaped single-line diagnostic format: CR and LF become `\r`
+/// and `\n`, other C0 controls and DEL become `\u00xx`, everything else
+/// stays verbatim. One implementation shared by overlay diagnostics and
+/// state error lines so the two surfaces can never drift.
+pub fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) <= 0x1f || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}

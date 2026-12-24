@@ -18,6 +18,7 @@ registry   L-P31 registry protocol via `cargo test -p active-cli --test registry
   query-cli  L-P58 real CLI on the 0124 subset via `cargo test -p active-cli --test query_cli`
   contracts L-P22 contract projections via `cargo test -p active-core --test contracts_conformance`
   crdt       L-P33 CRDT overlay bundles via `cargo test -p active-cli --test crdt_conformance`
+  state      L-P17 applied-state bundles via `cargo test -p active-cli --test cli state_bundles_execute_all_five -- --exact`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -160,6 +161,25 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
             "--test",
             "crdt_conformance",
             "crdt_bundles_execute_exactly_five",
+            "--",
+            "--exact",
+        ],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
+        # L-P17: applied-state bundles (record/show, trust, lockfile,
+        # secret refusal, rollback chain).
+        # Tier-1: sole executor; no generic runner evaluates 0156-0160.
+        "state",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-cli",
+            "--test",
+            "cli",
+            "state_bundles_execute_all_five",
             "--",
             "--exact",
         ],
@@ -564,6 +584,7 @@ TIER1 = frozenset(
         "query",
         "contracts",
         "crdt",
+        "state",
     }
 )
 

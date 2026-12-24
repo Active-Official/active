@@ -502,6 +502,79 @@ ordinary T-code and refuses the result.
   is no pair atomicity across the two files.
 - **Exits**: 0 success, 1 domain refusal/diagnostic/IO, 2 usage.
 
+## Applied state (`active state`)
+
+```sh
+active state record <document> --receipt <envelope.active> --key <secret> --kid <id> [--expires <date>] [--lockfile <file>] [--env-file <file>] [--state <path>] [--reason genesis|apply|rollback] [--envelope-trust <file>] [--allow-secret-hash]
+active state show <document> [--state <path>] [--trust-keys <keys.toml>] [--lockfile <file>] [--env-file <file>] [--require-current]
+```
+
+The state artifact (`spec/applied-state.md`) is a signed, canonical-JSON
+record of what was applied: the recomputed v2 bound content hash, the
+receipt digest, the evaluation tuple, the applier, and a bounded
+history chain. `record` recomputes the document hash from the on-disk
+document and the receipt's own budget/profile/mode/schema tuple,
+verifies payload, taint, and an optional sender signature, then signs
+the head and sidecar and archives the predecessor. `show` verifies the
+sidecar and trust file, checks the generation-1 chain, and recomputes
+staleness under the stored tuple; it never probes infrastructure.
+
+- **Paths**: `--state` is used as supplied; otherwise the state path is
+  exactly `<document>.state`, the sidecar is `<state>.sig`, and archives
+  are `<state>.<generation>`. The state path spelling is the sidecar
+  identity and `applier.path`; `--state` overrides the document-derived
+  spelling for show as well.
+- **Authorities**: `record` needs `evaluate`, `apply`, and `sign` up
+  front, plus `read-secrets` when the composed document module
+  (including included fragments) contains env/secret nodes, or the
+  envelope is tainted (checked after receipt/document parse, before any
+  `--key`/`--env-file` read, evaluation, signing, or writing). `show` needs `inspect` then `evaluate`, then `read-secrets`
+  after trust passes and only when the verified head requires it
+  (`env_names` non-empty or `tainted`). `--sandbox-closure` is not
+  closure-wired for state commands.
+- **Verification**: `show` requires `--trust-keys`; without it the
+  outcome is `{"reason":"no-trust-keys","state":"unverifiable"}`.
+  The trust file uses the Ordinary loader (an `agents` value is not
+  type-checked; a duplicate `agents` key is E032 in both modes), and
+  the sidecar must be role/version-free (E039), bound to the state path
+  (E039), unexpired (E037), unrevoked (E038), and signed by a trusted
+  kid (E032). Record verifies its predecessor under an in-memory trust
+  set derived from `--key`; key rotation cannot extend an existing
+  state and starts a new genesis.
+- **Environment**: `--env-file` supplies the evaluation environment
+  snapshot as `NAME=VALUE` lines (LF/CRLF, `#` comments, no BOM, no
+  quote processing). `record` stores only the names actually read
+  (`env_names`), sorted and canonical uppercase; show requires the
+  supplied name set to equal it exactly. Env-file errors name only the
+  role and a 1-based line number, never content.
+- **Secrets**: a document with a non-empty structural secret report is
+  refused without `--allow-secret-hash`; the artifact records
+  `secret_hash_allowed` only when that flag and the report are both
+  present. The state hash commits to the secret marker; `source_name`
+  is relativised/redacted with the record evaluation's exact profile.
+  A truncated record profile refuses with
+  `[Error] E048: secret analysis truncated; refusing to record state`.
+- **Atomicity**: archives are written before the head through the
+  replace-link atomic primitive; head and sidecar temps are both
+  prepared before either rename, then head, then sidecar (the commit
+  point). On Unix a writable+executable but unreadable parent
+  directory cannot be opened for the directory fsync; state record
+  still succeeds with the renames as the commit point and no
+  parent-sync durability claimed, while a real sync failure refuses
+  (overlay publication keeps the strict parent-sync contract). A crash
+  between renames leaves the head unverified. The OS lock file is never
+  deleted and a leftover unheld file does not block.
+- **Output**: record prints `{"generation":N,"state":"<path>"}`;
+  show prints exactly one current, stale, or unverifiable JSON shape.
+  Non-error diagnostics precede the output/error on stderr; refusals
+  are one escaped stderr line and no success JSON. Pruning failure is
+  one plain `Warning: could not prune old state archive(s); committed
+  state head is valid` line after the stored diagnostics and before
+  stdout.
+- **Exits**: 0 success/current, 0 stale unless `--require-current`, 1
+  refusal/unverifiable/stale-with-`--require-current`, 2 usage
+  (including invalid reason combinations).
+
 ## Toolchain self-check
 
 ```sh

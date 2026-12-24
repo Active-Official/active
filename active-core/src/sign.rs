@@ -253,6 +253,25 @@ pub fn load_secret_key(text: &str) -> Result<SigningKey, String> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
+/// Whether `text` is a valid `YYYY-MM-DD` expiry date.
+pub fn valid_expiry(text: &str) -> bool {
+    date_to_days(text).is_some()
+}
+
+/// L-P17: an in-memory trust set holding only the verifying half of
+/// `key` under `kid`, with an empty revocation list and no agent
+/// authorisation — exactly the set a state record uses to verify its
+/// predecessor sidecar.
+pub fn single_key_trust(kid: &str, key: &SigningKey) -> TrustedKeys {
+    let mut keys = HashMap::new();
+    keys.insert(kid.to_string(), key.verifying_key());
+    TrustedKeys {
+        keys,
+        revoked: HashSet::new(),
+        agents: HashMap::new(),
+    }
+}
+
 /// Generate a fresh secret seed from OS randomness.
 pub fn generate_secret_key() -> Result<SigningKey, String> {
     let mut seed = [0u8; 32];
@@ -351,7 +370,7 @@ fn has_c0_del_quote_or_backslash(text: &str) -> bool {
 /// L-P33: an identity is refusable iff the supplied spelling carries a
 /// C0 control, DEL, or double quote, or normalises to empty. Backslash
 /// is a separator on all platforms.
-fn identity_refusable(path: &str) -> bool {
+pub fn identity_refusable(path: &str) -> bool {
     has_c0_del_or_quote(path) || normalize_identity(path).is_empty()
 }
 
@@ -639,12 +658,26 @@ pub fn read_sidecar(path: &std::path::Path, label: &str) -> Result<String, Verif
 
 /// Days since 1970-01-01 for a `YYYY-MM-DD` date (proleptic Gregorian,
 /// Howard Hinnant's algorithm). None for a malformed or impossible date.
+/// The shape is strict: exactly four ASCII digits, `-`, two ASCII
+/// digits, `-`, two ASCII digits; no whitespace, sign, or variable-width
+/// fields.
 fn date_to_days(text: &str) -> Option<i64> {
-    let mut parts = text.trim().split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let day: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let digit = |byte: u8| i64::from(byte - b'0');
+    let year =
+        digit(bytes[0]) * 1000 + digit(bytes[1]) * 100 + digit(bytes[2]) * 10 + digit(bytes[3]);
+    let month = digit(bytes[5]) * 10 + digit(bytes[6]);
+    let day = digit(bytes[8]) * 10 + digit(bytes[9]);
+    if !(1..=12).contains(&month) {
         return None;
     }
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
@@ -720,5 +753,14 @@ mod tests {
         assert_eq!(date_to_days("2024-13-01"), None);
         assert_eq!(date_to_days("2024-02-31"), None);
         assert_eq!(date_to_days("not-a-date"), None);
+        // Strict YYYY-MM-DD: no whitespace, sign, or variable-width fields.
+        assert_eq!(date_to_days(" 2026-01-01"), None);
+        assert_eq!(date_to_days("2026-01-01 "), None);
+        assert_eq!(date_to_days("2026-1-1"), None);
+        assert_eq!(date_to_days("+2026-01-01"), None);
+        assert_eq!(date_to_days("02026-1-1"), None);
+        assert_eq!(date_to_days("2026-01-1"), None);
+        assert_eq!(date_to_days("2026-1-01"), None);
+        assert_eq!(date_to_days("2026/01/01"), None);
     }
 }

@@ -1,6 +1,6 @@
 # Spec → test matrix (test-supremacy goal)
 
-Every `spec/*.md` chapter (all 46 files) is mapped below to the test targets
+Every `spec/*.md` chapter (all 47 files) is mapped below to the test targets
 that pin it. `★` marks coverage added by this goal. `readiness-1.0.md` is a
 meta record, so its row names the full gate instead of a test target. A new
 chapter lands with its row in the same change. Oracles (`conformance.rs`
@@ -40,6 +40,7 @@ changes.
 | `threat-model.md` | `docs/threat-model-coverage.md` (item → test/residual), `sign.rs`, CLI keygen/sign/verify round-trip + `0600` test |
 | `conformance.md` | `conformance.rs`, `corpus.rs` (spec pairs), `ported.rs` |
 | `crdt-overlays.md` (L-P33) | `overlay.rs` (shape, merge/apply, canonical renderer, conflict report), `sign.rs`, `crdt_cli.rs` (trust, identity, precedence, authorities, apply), `overlay_cmd.rs` (atomicity, replace-link writes), `crdt_conformance.rs` (bundles 0151-0155), `test_run.py` |
+| `applied-state.md` (L-P17) | `state.rs` unit tests (format, canonical bytes, version boundary), `convert/json_value.rs`, `state_cmd.rs` unit tests (lock mapping, pure alias verdicts, E048 gate), `cli.rs` (18 named state tests), statecase bundles 0156-0160, `run.py` / `test_run.py` |
 | `schema-library.md` | `schema_library.rs`, `tests/schemas_lib/` good/bad/bare/vendored |
 | `readiness-1.0.md` | meta (C-090 record); exercised via the full gate, not unit-tested |
 | diagnostics catalog (`docs/diagnostics.md`) | `diagnostics_spans.rs`, per-code tests above |

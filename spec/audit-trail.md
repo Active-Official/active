@@ -110,6 +110,16 @@ with a stable failure class. The two families share the same principle -
 an adversarial outcome leaves evidence - but a commit receipt never
 substitutes for an evaluation audit.
 
+**Applied-state artifacts are a separate artifact (L-P17).** A successful
+`active state record` writes a signed head that binds the recomputed v2
+bound hash of the applied document to its receipt, evaluation tuple,
+applier identity, and prior-generation chain (`spec/applied-state.md`).
+Record verifies before signing: an E042 receipt/state/env/secret-gate
+refusal and an E044 recomputed-hash/payload/schema mismatch leave no
+head, sidecar, or archive behind and are never audited as a successful
+state record. The state head references the receipt digest; it does not
+replace the evaluation audit or the L-P59 live chain. Item 11 adds no
+new audit code.
 
 ## 3. Agent use
 

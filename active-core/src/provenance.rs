@@ -348,6 +348,29 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// L-P17: streaming SHA-256 (`sha256:<64 lowercase hex>`) over a file's
+/// exact bytes without holding the whole file in memory. Used for the
+/// state lockfile hash, which is not bounded by the state read cap.
+pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("sha256:{digest}"))
+}
+
 /// SHA-256 hex of a file's contents, or an error naming the file
 /// (never its contents — paths are safe to quote, data is not).
 pub fn hash_file(path: &str) -> Result<String, String> {

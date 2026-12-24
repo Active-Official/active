@@ -1,0 +1,41 @@
+kid = "fixture-state"
+
+[[steps]]
+op = "record"
+receipt = "receipt-v1.active"
+expect_exit = 0
+expect_stdout = "expected/record-gen1.json"
+expect_state = "expected/state-gen1.json"
+
+[[steps]]
+op = "tamper"
+target = "app.active.state"
+
+[[steps]]
+op = "show"
+trust_keys = true
+expect_exit = 1
+expect_stdout = "expected/empty.out"
+expect_codes = ["E032"]
+
+[[steps]]
+op = "restore"
+target = "app.active.state"
+
+[[steps]]
+op = "copy"
+source = "app.active.state"
+destination = "other.active.state"
+
+[[steps]]
+op = "copy"
+source = "app.active.state.sig"
+destination = "other.active.state.sig"
+
+[[steps]]
+op = "show"
+state = "other.active.state"
+trust_keys = true
+expect_exit = 1
+expect_stdout = "expected/empty.out"
+expect_codes = ["E039"]

@@ -1,0 +1,14 @@
+kid = "fixture-state"
+
+[[steps]]
+op = "record"
+receipt = "receipt-v1.active"
+expect_exit = 0
+expect_stdout = "expected/record-gen1.json"
+expect_state = "expected/state-gen1.json"
+
+[[steps]]
+op = "show"
+trust_keys = true
+expect_exit = 0
+expect_stdout = "expected/show-current.json"

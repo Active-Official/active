@@ -1,0 +1,75 @@
+kid = "fixture-state"
+
+[[steps]]
+op = "record"
+receipt = "receipt-v1.active"
+lockfile = "active.lock"
+expect_exit = 0
+expect_stdout = "expected/record-gen1.json"
+expect_state = "expected/state-gen1.json"
+
+[[steps]]
+op = "write"
+target = "app.active"
+payload = "document-v2.active"
+
+[[steps]]
+op = "show"
+trust_keys = true
+expect_exit = 0
+expect_stdout = "expected/show-doc-stale.json"
+
+[[steps]]
+op = "show"
+trust_keys = true
+require_current = true
+expect_exit = 1
+expect_stdout = "expected/show-doc-stale.json"
+
+[[steps]]
+op = "write"
+target = "app.active"
+payload = "document-v1.active"
+
+[[steps]]
+op = "write"
+target = "active.lock"
+payload = "lock-v2.lock"
+
+[[steps]]
+op = "show"
+trust_keys = true
+expect_exit = 0
+expect_stdout = "expected/show-lock-stale.json"
+
+[[steps]]
+op = "show"
+trust_keys = true
+lockfile = "moved.lock"
+expect_exit = 0
+expect_stdout = "expected/show-current-verified.json"
+
+[[steps]]
+op = "show"
+trust_keys = true
+lockfile = "missing.lock"
+expect_exit = 1
+expect_stdout = "expected/unverifiable-lockfile-unreadable.json"
+
+[[steps]]
+op = "remove"
+target = "active.lock"
+
+[[steps]]
+op = "show"
+trust_keys = true
+expect_exit = 1
+expect_stdout = "expected/unverifiable-lockfile-unreadable.json"
+
+[[steps]]
+op = "show"
+trust_keys = true
+lockfile = "dirlock"
+mkdir = true
+expect_exit = 1
+expect_stdout = "expected/unverifiable-lockfile-unreadable.json"

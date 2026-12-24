@@ -13072,3 +13072,9198 @@ fn jsonschema_false_import_is_refused_at_the_cli() {
     assert!(stderr.contains("rejects every value"), "{stderr}");
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
 }
+
+// ==================================================================
+// L-P17 applied-state conformance bundles 0156-0160 (state harness)
+// ==================================================================
+
+const STATE_BUNDLE_IDS: [&str; 5] = [
+    "0156-record-show",
+    "0157-tampered-state",
+    "0158-stale-state",
+    "0159-secret-state",
+    "0160-rollback-state",
+];
+
+const STATE_KID: &str = "fixture-state";
+
+struct StTemp {
+    path: PathBuf,
+}
+
+impl Drop for StTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn st_fresh_temp() -> StTemp {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "active-state-{}-{}-{}",
+        std::process::id(),
+        id,
+        nanos
+    ));
+    std::fs::create_dir_all(&path).expect("create state temp dir");
+    StTemp { path }
+}
+
+fn st_conformance_dir() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("conformance")
+}
+
+fn st_validate_rel(path: &str, what: &str) -> Result<(), String> {
+    if path.is_empty() || path.contains('\\') || path.contains('\0') || path.starts_with('/') {
+        return Err(format!("{what}: bad relative path spelling"));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err(format!("{what}: drive-prefixed path"));
+    }
+    for component in path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(format!("{what}: bad path component"));
+        }
+    }
+    Ok(())
+}
+
+fn st_require_regular(path: &std::path::Path, what: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("{what}: missing or unreadable: {error}"))?;
+    if !meta.is_file() {
+        return Err(format!("{what}: not a regular file"));
+    }
+    std::fs::read(path).map_err(|error| format!("{what}: unreadable: {error}"))
+}
+
+#[derive(Debug, Default)]
+struct StStep {
+    op: String,
+    receipt: Option<String>,
+    lockfile: Option<String>,
+    env_file: Option<String>,
+    envelope_trust: Option<String>,
+    state: Option<String>,
+    reason: Option<String>,
+    allow_secret_hash: bool,
+    mkdir: bool,
+    trust_keys: bool,
+    require_current: bool,
+    source: Option<String>,
+    destination: Option<String>,
+    target: Option<String>,
+    payload: Option<String>,
+    expect_exit: i64,
+    expect_stdout: Option<String>,
+    expect_state: Option<String>,
+    expect_codes: Vec<String>,
+    forbid_substrings: Vec<String>,
+}
+
+struct StCase {
+    kid: String,
+    steps: Vec<StStep>,
+}
+
+fn st_string_field(
+    table: &toml::value::Table,
+    key: &str,
+    what: &str,
+) -> Result<Option<String>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(toml::Value::String(text)) => {
+            st_validate_rel(text, &format!("{what}.{key}"))?;
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(format!("{what}.{key} must be a string")),
+    }
+}
+
+fn st_bool_field(table: &toml::value::Table, key: &str, what: &str) -> Result<bool, String> {
+    match table.get(key) {
+        None => Ok(false),
+        Some(toml::Value::Boolean(value)) => Ok(*value),
+        Some(_) => Err(format!("{what}.{key} must be a boolean")),
+    }
+}
+
+fn st_string_array_field(
+    table: &toml::value::Table,
+    key: &str,
+    what: &str,
+) -> Result<Vec<String>, String> {
+    match table.get(key) {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    toml::Value::String(text) => out.push(text.clone()),
+                    _ => return Err(format!("{what}.{key} entries must be strings")),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("{what}.{key} must be an array of strings")),
+    }
+}
+
+fn st_parse_case(path: &std::path::Path) -> Result<StCase, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("read statecase: {error}"))?;
+    let value: toml::Value =
+        toml::from_str(&text).map_err(|error| format!("statecase TOML: {error}"))?;
+    let table = value
+        .as_table()
+        .ok_or_else(|| "statecase must be a TOML table".to_string())?;
+    for key in table.keys() {
+        if key != "kid" && key != "steps" {
+            return Err(format!("unknown statecase field '{key}'"));
+        }
+    }
+    let kid = match table.get("kid") {
+        Some(toml::Value::String(kid)) if kid == STATE_KID => kid.clone(),
+        Some(toml::Value::String(_)) => {
+            return Err(format!("statecase kid must be exactly \"{STATE_KID}\""));
+        }
+        Some(_) => return Err("statecase kid must be a string".to_string()),
+        None => return Err("statecase needs `kid`".to_string()),
+    };
+    let steps_value = table
+        .get("steps")
+        .ok_or_else(|| "statecase needs `steps`".to_string())?;
+    let steps_array = steps_value
+        .as_array()
+        .ok_or_else(|| "statecase `steps` must be an array".to_string())?;
+    if steps_array.is_empty() {
+        return Err("statecase `steps` must be non-empty".to_string());
+    }
+    let mut steps = Vec::with_capacity(steps_array.len());
+    for (index, item) in steps_array.iter().enumerate() {
+        let what = format!("steps[{index}]");
+        let step_table = item
+            .as_table()
+            .ok_or_else(|| format!("{what} must be a table"))?;
+        let op = match step_table.get("op") {
+            Some(toml::Value::String(op)) => op.clone(),
+            Some(_) => return Err(format!("{what}.op must be a string")),
+            None => return Err(format!("{what} needs `op`")),
+        };
+        let expect_fields = [
+            "expect_exit",
+            "expect_stdout",
+            "expect_state",
+            "expect_codes",
+            "forbid_substrings",
+        ];
+        let allowed: Vec<&str> = match op.as_str() {
+            "record" => {
+                let mut keys = vec![
+                    "op",
+                    "receipt",
+                    "lockfile",
+                    "env_file",
+                    "envelope_trust",
+                    "state",
+                    "reason",
+                    "allow_secret_hash",
+                    "mkdir",
+                ];
+                keys.extend(expect_fields);
+                keys
+            }
+            "show" => {
+                let mut keys = vec![
+                    "op",
+                    "state",
+                    "trust_keys",
+                    "lockfile",
+                    "env_file",
+                    "require_current",
+                    "mkdir",
+                ];
+                keys.extend(expect_fields);
+                keys
+            }
+            "write" => vec!["op", "target", "payload"],
+            "tamper" | "restore" | "remove" => vec!["op", "target"],
+            "copy" => vec!["op", "source", "destination"],
+            other => return Err(format!("{what}.op '{other}' is not a statecase op")),
+        };
+        for key in step_table.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("{what}: field '{key}' is not valid for op '{op}'"));
+            }
+        }
+        let receipt = st_string_field(step_table, "receipt", &what)?;
+        let lockfile = st_string_field(step_table, "lockfile", &what)?;
+        let env_file = st_string_field(step_table, "env_file", &what)?;
+        let envelope_trust = st_string_field(step_table, "envelope_trust", &what)?;
+        let state = st_string_field(step_table, "state", &what)?;
+        let source = st_string_field(step_table, "source", &what)?;
+        let destination = st_string_field(step_table, "destination", &what)?;
+        let target = st_string_field(step_table, "target", &what)?;
+        let payload = st_string_field(step_table, "payload", &what)?;
+        let expect_stdout = st_string_field(step_table, "expect_stdout", &what)?;
+        let expect_state = st_string_field(step_table, "expect_state", &what)?;
+        let reason = match step_table.get("reason") {
+            None => None,
+            Some(toml::Value::String(reason))
+                if matches!(reason.as_str(), "genesis" | "apply" | "rollback") =>
+            {
+                Some(reason.clone())
+            }
+            Some(_) => {
+                return Err(format!("{what}.reason must be genesis, apply, or rollback"));
+            }
+        };
+        let mkdir_present = step_table.contains_key("mkdir");
+        let mkdir = st_bool_field(step_table, "mkdir", &what)?;
+        let allow_secret_hash = st_bool_field(step_table, "allow_secret_hash", &what)?;
+        let trust_keys = st_bool_field(step_table, "trust_keys", &what)?;
+        let require_current = st_bool_field(step_table, "require_current", &what)?;
+        let expect_exit = match step_table.get("expect_exit") {
+            None => 0,
+            Some(toml::Value::Integer(value)) if (0..=2).contains(value) => *value,
+            Some(_) => return Err(format!("{what}.expect_exit must be an integer in 0..=2")),
+        };
+        let expect_codes = st_string_array_field(step_table, "expect_codes", &what)?;
+        let forbid_substrings = st_string_array_field(step_table, "forbid_substrings", &what)?;
+        if matches!(op.as_str(), "record" | "show") && mkdir_present && lockfile.is_none() {
+            return Err(format!("{what}: mkdir is only valid with lockfile"));
+        }
+        match op.as_str() {
+            "record" if receipt.is_none() => {
+                return Err(format!("{what}: record needs `receipt`"));
+            }
+            "write" if target.is_none() || payload.is_none() => {
+                return Err(format!("{what}: write needs `target` and `payload`"));
+            }
+            "tamper" | "restore" | "remove" if target.is_none() => {
+                return Err(format!("{what}: {op} needs `target`"));
+            }
+            "copy" if source.is_none() || destination.is_none() => {
+                return Err(format!("{what}: copy needs `source` and `destination`"));
+            }
+            _ => {}
+        }
+        steps.push(StStep {
+            op,
+            receipt,
+            lockfile,
+            env_file,
+            envelope_trust,
+            state,
+            reason,
+            allow_secret_hash,
+            mkdir,
+            trust_keys,
+            require_current,
+            source,
+            destination,
+            target,
+            payload,
+            expect_exit,
+            expect_stdout,
+            expect_state,
+            expect_codes,
+            forbid_substrings,
+        });
+    }
+    Ok(StCase { kid, steps })
+}
+
+fn st_lower_components(path: &str) -> Vec<String> {
+    path.split('/').map(|part| part.to_lowercase()).collect()
+}
+
+fn st_contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn st_codes(stderr: &[u8]) -> std::collections::BTreeSet<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let re = regex::Regex::new(r"(?m)^(?:.*:[0-9]+:[0-9]+: )?\[Error\] ([A-Z][0-9]{3}): ")
+        .expect("anchored error pattern");
+    re.captures_iter(&text)
+        .map(|capture| capture[1].to_string())
+        .collect()
+}
+
+fn st_initial_document_payload(bundle_id: &str) -> &'static str {
+    if bundle_id == "0159-secret-state" {
+        "document-secret.active"
+    } else {
+        "document-v1.active"
+    }
+}
+
+fn st_check_payload_collisions(copied: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let generated: std::collections::BTreeSet<String> = [
+        "app.active",
+        "trust.toml",
+        "fixture.secret",
+        "fixture.public",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let entries: Vec<(&String, Vec<String>)> = copied
+        .iter()
+        .map(|path| (path, st_lower_components(path)))
+        .collect();
+    for (path, components) in &entries {
+        let lower = components.join("/");
+        if generated.contains(&lower) {
+            return Err(format!(
+                "payload '{path}' collides with a runner-generated name"
+            ));
+        }
+    }
+    // A payload path nested under a runner-generated name (for example
+    // `trust.toml/x`) needs that name to be a directory where the runner
+    // writes a file: a collision in temp before anything is copied.
+    for (path, components) in &entries {
+        for generated_name in &generated {
+            let generated_components: Vec<String> =
+                generated_name.split('/').map(str::to_string).collect();
+            let generated_prefix = generated_components.len() < components.len()
+                && components.starts_with(&generated_components);
+            let payload_prefix = components.len() < generated_components.len()
+                && generated_components.starts_with(components);
+            if generated_prefix || payload_prefix {
+                return Err(format!(
+                    "payload '{path}' conflicts with runner-generated name '{generated_name}' as file and directory"
+                ));
+            }
+        }
+    }
+    for (index, (left_path, left_components)) in entries.iter().enumerate() {
+        for (right_path, right_components) in entries.iter().skip(index + 1) {
+            if left_components == right_components {
+                return Err(format!(
+                    "payload paths collide case-insensitively: '{left_path}' and '{right_path}'"
+                ));
+            }
+            let left_prefix = left_components.len() < right_components.len()
+                && right_components.starts_with(left_components);
+            let right_prefix = right_components.len() < left_components.len()
+                && left_components.starts_with(right_components);
+            if left_prefix || right_prefix {
+                return Err(format!(
+                    "payload paths conflict as file and directory: '{left_path}' and '{right_path}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn st_ensure_parent(path: &std::path::Path, what: &str) -> Result<(), String> {
+    match path.parent() {
+        Some(parent) if parent.is_dir() => Ok(()),
+        _ => Err(format!(
+            "{what}: destination parent directory does not exist"
+        )),
+    }
+}
+
+fn st_run_bundle(bundle_id: &str, case_path: &std::path::Path) -> Result<(), String> {
+    let case = st_parse_case(case_path)?;
+    let conformance = st_conformance_dir();
+    let bundle_dir = conformance.join("state").join(bundle_id);
+    let temp = st_fresh_temp();
+    let temp_path = &temp.path;
+
+    // Payload validation and collection (all before anything is copied or run).
+    let initial_payload = st_initial_document_payload(bundle_id);
+    let initial_bytes = st_require_regular(
+        &bundle_dir.join(initial_payload),
+        &format!("initial document payload {initial_payload}"),
+    )?;
+    let mut copied_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (index, step) in case.steps.iter().enumerate() {
+        let what = format!("{bundle_id} step {index} ({})", step.op);
+        if let Some(receipt) = &step.receipt {
+            st_require_regular(&bundle_dir.join(receipt), &format!("{what} receipt"))?;
+            copied_paths.insert(receipt.clone());
+        }
+        if let Some(payload) = &step.payload {
+            st_require_regular(&bundle_dir.join(payload), &format!("{what} payload"))?;
+            copied_paths.insert(payload.clone());
+        }
+        for (label, field) in [
+            ("env_file", step.env_file.as_ref()),
+            ("envelope_trust", step.envelope_trust.as_ref()),
+        ] {
+            if let Some(rel) = field {
+                st_require_regular(&bundle_dir.join(rel), &format!("{what} {label}"))?;
+                copied_paths.insert(rel.clone());
+            }
+        }
+        if let Some(lockfile) = &step.lockfile {
+            if step.mkdir {
+                // mkdir=true creates a directory in temp instead of copying.
+            } else {
+                let source = bundle_dir.join(lockfile);
+                match std::fs::symlink_metadata(&source) {
+                    Ok(_) => {
+                        st_require_regular(&source, &format!("{what} lockfile payload"))?;
+                        copied_paths.insert(lockfile.clone());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // The intended missing-lockfile step: literal name, no copy.
+                    }
+                    Err(error) => {
+                        return Err(format!("{what} lockfile payload: unreadable: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(expect_stdout) = &step.expect_stdout {
+            st_require_regular(
+                &bundle_dir.join(expect_stdout),
+                &format!("{what} expect_stdout"),
+            )?;
+        }
+        if let Some(expect_state) = &step.expect_state {
+            st_require_regular(
+                &bundle_dir.join(expect_state),
+                &format!("{what} expect_state"),
+            )?;
+        }
+    }
+    st_check_payload_collisions(&copied_paths)?;
+
+    // Copy the initial document to app.active.
+    std::fs::write(temp_path.join("app.active"), &initial_bytes)
+        .map_err(|error| format!("{bundle_id}: write app.active: {error}"))?;
+
+    // Copy named payloads under their exact relative paths.
+    for rel in &copied_paths {
+        let bytes = st_require_regular(&bundle_dir.join(rel), &format!("payload {rel}"))?;
+        let target = temp_path.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{bundle_id}: create payload parent: {error}"))?;
+        }
+        std::fs::write(&target, &bytes)
+            .map_err(|error| format!("{bundle_id}: copy payload {rel}: {error}"))?;
+    }
+
+    // Ephemeral keypair: keygen writes fixture.secret + fixture.public in
+    // temp; the public half is read from fixture.public, never derived
+    // from the secret and never logged.
+    let keygen = Command::new(env!("CARGO_BIN_EXE_active"))
+        .args(["keygen", "--out", "fixture"])
+        .current_dir(temp_path)
+        .output()
+        .map_err(|error| format!("{bundle_id}: run keygen: {error}"))?;
+    if !keygen.status.success() {
+        return Err(format!(
+            "{bundle_id}: keygen failed with status {:?}",
+            keygen.status.code()
+        ));
+    }
+    let public_bytes = st_require_regular(&temp_path.join("fixture.public"), "fixture.public")?;
+    if public_bytes.len() != 64
+        || !public_bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return Err(format!(
+            "{bundle_id}: fixture.public is not the Gate-0 64 lowercase hex format"
+        ));
+    }
+    let public_hex =
+        std::str::from_utf8(&public_bytes).map_err(|_| format!("{bundle_id}: fixture.public"))?;
+    let trust_text = format!(
+        "[[keys]]\nid = \"{}\"\npublic = \"{}\"\n",
+        case.kid, public_hex
+    );
+    std::fs::write(temp_path.join("trust.toml"), trust_text.as_bytes())
+        .map_err(|error| format!("{bundle_id}: write trust.toml: {error}"))?;
+
+    // Execute steps in order.
+    for (index, step) in case.steps.iter().enumerate() {
+        let what = format!("{bundle_id} step {index} ({})", step.op);
+        match step.op.as_str() {
+            "record" | "show" => {
+                if step.mkdir {
+                    let lockfile = step
+                        .lockfile
+                        .as_ref()
+                        .ok_or_else(|| format!("{what}: mkdir without lockfile"))?;
+                    let dir = temp_path.join(lockfile);
+                    if std::fs::symlink_metadata(&dir).is_ok() {
+                        return Err(format!("{what}: mkdir target already exists"));
+                    }
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|error| format!("{what}: mkdir {lockfile}: {error}"))?;
+                }
+                let mut argv: Vec<String> = Vec::new();
+                if step.op == "record" {
+                    argv.push("state".into());
+                    argv.push("record".into());
+                    argv.push("app.active".into());
+                    argv.push("--receipt".into());
+                    argv.push(step.receipt.clone().expect("validated receipt"));
+                    argv.push("--key".into());
+                    argv.push("fixture.secret".into());
+                    argv.push("--kid".into());
+                    argv.push(case.kid.clone());
+                    if let Some(state) = &step.state {
+                        argv.push("--state".into());
+                        argv.push(state.clone());
+                    }
+                    if let Some(lockfile) = &step.lockfile {
+                        argv.push("--lockfile".into());
+                        argv.push(lockfile.clone());
+                    }
+                    if let Some(env_file) = &step.env_file {
+                        argv.push("--env-file".into());
+                        argv.push(env_file.clone());
+                    }
+                    if let Some(envelope_trust) = &step.envelope_trust {
+                        argv.push("--envelope-trust".into());
+                        argv.push(envelope_trust.clone());
+                    }
+                    if let Some(reason) = &step.reason {
+                        argv.push("--reason".into());
+                        argv.push(reason.clone());
+                    }
+                    if step.allow_secret_hash {
+                        argv.push("--allow-secret-hash".into());
+                    }
+                } else {
+                    argv.push("state".into());
+                    argv.push("show".into());
+                    argv.push("app.active".into());
+                    if let Some(state) = &step.state {
+                        argv.push("--state".into());
+                        argv.push(state.clone());
+                    }
+                    if step.trust_keys {
+                        argv.push("--trust-keys".into());
+                        argv.push("trust.toml".into());
+                    }
+                    if let Some(lockfile) = &step.lockfile {
+                        argv.push("--lockfile".into());
+                        argv.push(lockfile.clone());
+                    }
+                    if let Some(env_file) = &step.env_file {
+                        argv.push("--env-file".into());
+                        argv.push(env_file.clone());
+                    }
+                    if step.require_current {
+                        argv.push("--require-current".into());
+                    }
+                }
+                let output = Command::new(env!("CARGO_BIN_EXE_active"))
+                    .args(&argv)
+                    .current_dir(temp_path)
+                    .output()
+                    .map_err(|error| format!("{what}: run active: {error}"))?;
+                let code = output.status.code().unwrap_or(-1);
+                if i64::from(code) != step.expect_exit {
+                    return Err(format!(
+                        "{what}: exit {code}, expected {}; stdout_len={} stderr_len={}",
+                        step.expect_exit,
+                        output.stdout.len(),
+                        output.stderr.len()
+                    ));
+                }
+                if let Some(expect_stdout) = &step.expect_stdout {
+                    let expected = std::fs::read(bundle_dir.join(expect_stdout))
+                        .map_err(|error| format!("{what}: read expect_stdout: {error}"))?;
+                    if output.stdout != expected {
+                        return Err(format!(
+                            "{what}: stdout differs from {expect_stdout} (got {} bytes, expected {} bytes)",
+                            output.stdout.len(),
+                            expected.len()
+                        ));
+                    }
+                }
+                let got_codes = st_codes(&output.stderr);
+                let want_codes: std::collections::BTreeSet<String> =
+                    step.expect_codes.iter().cloned().collect();
+                if got_codes != want_codes {
+                    return Err(format!(
+                        "{what}: stderr code set {got_codes:?} != {want_codes:?}"
+                    ));
+                }
+                for forbidden in &step.forbid_substrings {
+                    let needle = forbidden.as_bytes();
+                    if st_contains_bytes(&output.stdout, needle)
+                        || st_contains_bytes(&output.stderr, needle)
+                    {
+                        return Err(format!("{what}: forbidden substring present in output"));
+                    }
+                }
+                if let Some(expect_state) = &step.expect_state {
+                    let expected = std::fs::read(bundle_dir.join(expect_state))
+                        .map_err(|error| format!("{what}: read expect_state: {error}"))?;
+                    let head_rel = step.state.as_deref().unwrap_or("app.active.state");
+                    let actual = std::fs::read(temp_path.join(head_rel))
+                        .map_err(|error| format!("{what}: read head {head_rel}: {error}"))?;
+                    if actual != expected {
+                        return Err(format!(
+                            "{what}: state head differs from {expect_state} (got {} bytes, expected {} bytes)",
+                            actual.len(),
+                            expected.len()
+                        ));
+                    }
+                }
+            }
+            "write" => {
+                let target_rel = step.target.as_ref().expect("validated target");
+                let payload_rel = step.payload.as_ref().expect("validated payload");
+                let bytes = std::fs::read(temp_path.join(payload_rel))
+                    .map_err(|error| format!("{what}: read payload {payload_rel}: {error}"))?;
+                let target = temp_path.join(target_rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    if meta.is_dir() {
+                        return Err(format!("{what}: write destination is a directory"));
+                    }
+                }
+                st_ensure_parent(&target, &what)?;
+                std::fs::write(&target, &bytes)
+                    .map_err(|error| format!("{what}: write {target_rel}: {error}"))?;
+            }
+            "copy" => {
+                let source_rel = step.source.as_ref().expect("validated source");
+                let destination_rel = step.destination.as_ref().expect("validated destination");
+                let source = temp_path.join(source_rel);
+                let meta = std::fs::symlink_metadata(&source)
+                    .map_err(|error| format!("{what}: copy source missing: {error}"))?;
+                if !meta.is_file() {
+                    return Err(format!("{what}: copy source is not a regular file"));
+                }
+                let bytes = std::fs::read(&source)
+                    .map_err(|error| format!("{what}: read copy source: {error}"))?;
+                let destination = temp_path.join(destination_rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+                    if meta.is_dir() {
+                        return Err(format!("{what}: copy destination is a directory"));
+                    }
+                }
+                st_ensure_parent(&destination, &what)?;
+                std::fs::write(&destination, &bytes)
+                    .map_err(|error| format!("{what}: copy to {destination_rel}: {error}"))?;
+            }
+            "tamper" => {
+                let target_rel = step.target.as_ref().expect("validated target");
+                let target = temp_path.join(target_rel);
+                let original = std::fs::read(&target)
+                    .map_err(|error| format!("{what}: read tamper target: {error}"))?;
+                let prefix = b"\"document_hash\":\"sha256:";
+                let mut matches = Vec::new();
+                let mut index = 0usize;
+                while index + prefix.len() + 65 <= original.len() {
+                    if original[index..].starts_with(prefix) {
+                        let hex_start = index + prefix.len();
+                        let hex = &original[hex_start..hex_start + 64];
+                        if hex
+                            .iter()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+                            && original[hex_start + 64] == b'"'
+                        {
+                            matches.push(hex_start);
+                        }
+                    }
+                    index += 1;
+                }
+                if matches.len() != 1 {
+                    return Err(format!(
+                        "{what}: tamper requires exactly one document_hash match, found {}",
+                        matches.len()
+                    ));
+                }
+                let hex_start = matches[0];
+                let mut bytes = original.clone();
+                bytes[hex_start] = if bytes[hex_start] == b'0' { b'1' } else { b'0' };
+                let mut orig = target.as_os_str().to_os_string();
+                orig.push(".orig");
+                std::fs::write(std::path::PathBuf::from(&orig), &original)
+                    .map_err(|error| format!("{what}: save tamper original: {error}"))?;
+                std::fs::write(&target, &bytes)
+                    .map_err(|error| format!("{what}: write tampered bytes: {error}"))?;
+            }
+            "restore" => {
+                let target_rel = step.target.as_ref().expect("validated target");
+                let target = temp_path.join(target_rel);
+                let mut orig = target.as_os_str().to_os_string();
+                orig.push(".orig");
+                let orig = std::path::PathBuf::from(orig);
+                let bytes = std::fs::read(&orig)
+                    .map_err(|error| format!("{what}: restore original missing: {error}"))?;
+                std::fs::write(&target, &bytes)
+                    .map_err(|error| format!("{what}: restore write: {error}"))?;
+                std::fs::remove_file(&orig)
+                    .map_err(|error| format!("{what}: restore remove original: {error}"))?;
+            }
+            "remove" => {
+                let target_rel = step.target.as_ref().expect("validated target");
+                let target = temp_path.join(target_rel);
+                let meta = std::fs::symlink_metadata(&target)
+                    .map_err(|error| format!("{what}: remove target missing: {error}"))?;
+                if meta.is_dir() {
+                    return Err(format!("{what}: remove target is a directory"));
+                }
+                if !meta.is_file() {
+                    return Err(format!("{what}: remove target is not a regular file"));
+                }
+                std::fs::remove_file(&target)
+                    .map_err(|error| format!("{what}: remove target: {error}"))?;
+            }
+            other => return Err(format!("{what}: unknown op '{other}'")),
+        }
+    }
+
+    // Bundle-specific post-conditions.
+    match bundle_id {
+        "0156-record-show" => {
+            let archive = temp_path.join("app.active.state.1");
+            if std::fs::symlink_metadata(&archive).is_ok() {
+                return Err("0156: genesis record must not create an archive".to_string());
+            }
+        }
+        "0159-secret-state" => {
+            for name in ["app.active.state", "app.active.state.sig"] {
+                if std::fs::symlink_metadata(temp_path.join(name)).is_ok() {
+                    return Err(format!("0159: refused record must not create {name}"));
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(temp_path) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("app.active.state.") {
+                        return Err(format!(
+                            "0159: refused record must not create archive {name}"
+                        ));
+                    }
+                }
+            }
+        }
+        "0160-rollback-state" => {
+            let gen1 = std::fs::read(bundle_dir.join("expected/state-gen1.json"))
+                .map_err(|error| format!("0160: read expected gen1: {error}"))?;
+            let gen2 = std::fs::read(bundle_dir.join("expected/state-gen2.json"))
+                .map_err(|error| format!("0160: read expected gen2: {error}"))?;
+            let archive1 = std::fs::read(temp_path.join("app.active.state.1"))
+                .map_err(|error| format!("0160: read archive .1: {error}"))?;
+            let archive2 = std::fs::read(temp_path.join("app.active.state.2"))
+                .map_err(|error| format!("0160: read archive .2: {error}"))?;
+            if archive1 != gen1 {
+                return Err("0160: archive .1 differs from the gen-1 head".to_string());
+            }
+            if archive2 != gen2 {
+                return Err("0160: archive .2 differs from the gen-2 head".to_string());
+            }
+            let gen2_hash = format!("sha256:{}", active_core::provenance::sha256_hex(&archive2));
+            let head_bytes = std::fs::read(temp_path.join("app.active.state"))
+                .map_err(|error| format!("0160: read head: {error}"))?;
+            let head: serde_json::Value = serde_json::from_slice(&head_bytes)
+                .map_err(|error| format!("0160: parse head: {error}"))?;
+            if head["previous_state"].as_str() != Some(gen2_hash.as_str()) {
+                return Err("0160: previous_state must hash the gen-2 archive bytes".to_string());
+            }
+            let expected_gen2_hash =
+                format!("sha256:{}", active_core::provenance::sha256_hex(&gen2));
+            if gen2_hash != expected_gen2_hash {
+                return Err("0160: archive hash disagrees with gen-2 expect_state".to_string());
+            }
+            if head["applied"]["reason"].as_str() != Some("rollback") {
+                return Err("0160: gen-3 head reason must be rollback".to_string());
+            }
+            let history = head["history"]
+                .as_array()
+                .ok_or_else(|| "0160: history must be an array".to_string())?;
+            let expected_history = [(2i64, "apply"), (1i64, "genesis")];
+            if history.len() != expected_history.len() {
+                return Err("0160: history length must be two".to_string());
+            }
+            for (entry, (generation, reason)) in history.iter().zip(expected_history.iter()) {
+                if entry["generation"].as_i64() != Some(*generation)
+                    || entry["reason"].as_str() != Some(*reason)
+                {
+                    return Err(
+                        "0160: history entries must be [gen2 apply, gen1 genesis]".to_string()
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[test]
+fn state_bundles_execute_all_five() {
+    let conformance = st_conformance_dir();
+    let manifest_text = std::fs::read_to_string(conformance.join("manifest.toml"))
+        .expect("read conformance manifest");
+    let manifest: toml::Value = toml::from_str(&manifest_text).expect("parse manifest TOML");
+    let bundles = manifest
+        .get("bundles")
+        .and_then(toml::Value::as_array)
+        .expect("manifest [[bundles]]");
+    let mut state_bundles: Vec<(String, String)> = Vec::new();
+    for bundle in bundles {
+        let table = bundle.as_table().expect("bundle table");
+        if table.get("surface").and_then(toml::Value::as_str) == Some("state") {
+            let id = table
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .expect("bundle id")
+                .to_string();
+            let file = table
+                .get("file")
+                .and_then(toml::Value::as_str)
+                .expect("bundle file")
+                .to_string();
+            let harness = table
+                .get("harness")
+                .and_then(toml::Value::as_str)
+                .expect("bundle harness");
+            assert_eq!(harness, "state", "bundle {id}: harness must be state");
+            state_bundles.push((id, file));
+        }
+    }
+    let ids: Vec<&str> = state_bundles.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids, STATE_BUNDLE_IDS,
+        "manifest must carry exactly five state bundles in ascending order"
+    );
+    // Payload collision validation: a payload nested under (or equalling)
+    // a runner-generated name is a bundle error before anything is copied
+    // or run, while a clean payload set passes.
+    let nested: std::collections::BTreeSet<String> =
+        ["trust.toml/x".to_string()].into_iter().collect();
+    assert!(
+        st_check_payload_collisions(&nested).is_err(),
+        "a payload nested under a runner-generated name must be a bundle error"
+    );
+    let equal: std::collections::BTreeSet<String> =
+        ["app.active".to_string()].into_iter().collect();
+    assert!(
+        st_check_payload_collisions(&equal).is_err(),
+        "a payload equalling a runner-generated name must be a bundle error"
+    );
+    let clean: std::collections::BTreeSet<String> =
+        ["document-v1.active".to_string()].into_iter().collect();
+    assert!(st_check_payload_collisions(&clean).is_ok());
+    let mut executed = 0usize;
+    for (id, file) in &state_bundles {
+        let expected_file = format!("state/{id}.statecase");
+        assert_eq!(
+            file, &expected_file,
+            "bundle {id}: unexpected manifest file"
+        );
+        let case_path = conformance.join(file);
+        st_run_bundle(id, &case_path).unwrap_or_else(|error| panic!("state bundle {id}: {error}"));
+        executed += 1;
+    }
+    assert_eq!(
+        executed, 5,
+        "exactly five state bundles (0156-0160) must execute"
+    );
+}
+
+// ------------------------------------------------------------------
+// Shared L-P17 named-test helpers
+// ------------------------------------------------------------------
+
+fn st_run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_active"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run active binary")
+}
+
+fn st_write(dir: &std::path::Path, name: &str, contents: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, contents).expect("write fixture");
+    path
+}
+
+fn st_write_str(dir: &std::path::Path, name: &str, contents: &str) -> PathBuf {
+    st_write(dir, name, contents.as_bytes())
+}
+
+fn st_sha256(bytes: &[u8]) -> String {
+    format!("sha256:{}", active_core::provenance::sha256_hex(bytes))
+}
+
+fn st_key(dir: &std::path::Path) -> String {
+    let out = st_run(dir, &["keygen", "--out", "fixture"]);
+    assert!(
+        out.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let public = std::fs::read(dir.join("fixture.public")).expect("fixture.public");
+    assert_eq!(public.len(), 64, "fixture.public must be 64 hex bytes");
+    assert!(
+        public
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)),
+        "fixture.public must be lowercase hex"
+    );
+    let hex = std::str::from_utf8(&public).expect("hex").to_string();
+    let trust = format!("[[keys]]\nid = \"{STATE_KID}\"\npublic = \"{hex}\"\n");
+    std::fs::write(dir.join("trust.toml"), trust.as_bytes()).expect("write trust");
+    hex
+}
+
+fn st_state_path(dir: &std::path::Path, state: Option<&str>) -> PathBuf {
+    dir.join(state.unwrap_or("app.active.state"))
+}
+
+fn st_head(dir: &std::path::Path, state: Option<&str>) -> serde_json::Value {
+    let bytes = std::fs::read(st_state_path(dir, state)).expect("read state head");
+    serde_json::from_slice(&bytes).expect("head JSON")
+}
+
+fn st_resign(dir: &std::path::Path, state: Option<&str>, kid: &str, extra: &[&str]) {
+    let mut args: Vec<&str> = vec!["sign", "--force", "--key", "fixture.secret", "--kid", kid];
+    args.extend_from_slice(extra);
+    let state_rel = state.unwrap_or("app.active.state");
+    args.push(state_rel);
+    let out = st_run(dir, &args);
+    assert!(
+        out.status.success(),
+        "resign failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Build a v2 JSON receipt for `doc_text` with the same construction
+/// tuple the gate uses (strict budget, no profile/schema unless given).
+struct StReceipt {
+    bytes: Vec<u8>,
+    result: String,
+}
+
+fn st_make_receipt(
+    doc_text: &str,
+    env: &[(&str, &str)],
+    profile_selector: Option<&str>,
+    label: &str,
+) -> StReceipt {
+    let options = active_core::parser::ParseOptions::default();
+    let (module, errors) = active_core::parser::parse_recovering(doc_text, "doc.active", options);
+    assert!(
+        errors.is_empty(),
+        "receipt fixture document must parse: {:?}",
+        errors
+    );
+    let mut engine = active_core::Engine::hermetic();
+    engine.resilient = false;
+    engine.envelope_gate = None;
+    engine.capabilities = active_core::CapabilitySet::all();
+    engine.budget = active_core::eval::Budget::strict();
+    engine.profile_override = profile_selector.map(str::to_string);
+    if !env.is_empty() {
+        let map: std::collections::HashMap<String, String> = env
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        engine = engine.with_env(map);
+    }
+    let (outcome, seeds) = engine.evaluate_collecting_seeds(&module);
+    let (value, _diags) = match outcome {
+        Ok(pair) => pair,
+        Err(error) => panic!("receipt fixture document must evaluate: {error}"),
+    };
+    let profile = active_core::secret::SecretProfile::for_engine(&module, &engine, &seeds);
+    assert!(
+        !profile.truncated(),
+        "receipt fixture document must not truncate the secret profile"
+    );
+    let redacted = active_core::convert::redact_value(&profile, &value).into_value();
+    let tainted = active_core::envelope::payload_tainted(&redacted);
+    let schema_version = active_core::envelope::document_schema_version(&module);
+    let result = active_core::envelope::bound_content_hash(
+        &redacted,
+        schema_version.as_deref(),
+        profile_selector,
+        &active_core::eval::Budget::strict(),
+        module.mode,
+        Some(label),
+        tainted,
+    );
+    let budget = serde_json::json!({
+        "nodes": 100000i64,
+        "depth": 256i64,
+        "array_len": 100000i64,
+        "keys": 100000i64,
+        "wall_ms": 100i64,
+        "value_size": 10000000i64,
+        "total_size": 100000000i64,
+    });
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("outcome".into(), serde_json::json!("clean"));
+    receipt.insert("result".into(), serde_json::json!(result));
+    receipt.insert(
+        "mode".into(),
+        serde_json::json!(match module.mode {
+            active_core::ir::Mode::Config => "config",
+            active_core::ir::Mode::Data => "data",
+        }),
+    );
+    receipt.insert("budget".into(), budget);
+    if let Some(profile_selector) = profile_selector {
+        receipt.insert("profile".into(), serde_json::json!(profile_selector));
+    }
+    if let Some(version) = &schema_version {
+        receipt.insert("schema_version".into(), serde_json::json!(version));
+    }
+    let envelope = serde_json::json!({
+        "version": "2.0.0",
+        "profile": label,
+        "tainted": tainted,
+        "payload": serde_json::to_value(active_core::convert::value_to_json(&redacted))
+            .expect("payload json"),
+        "receipt": serde_json::Value::Object(receipt),
+        "result": result,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&envelope).expect("receipt bytes");
+    bytes.push(b'\n');
+    StReceipt { bytes, result }
+}
+
+fn st_record_args(extra: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["state".into(), "record".into(), "app.active".into()];
+    if !extra.contains(&"--receipt") {
+        args.push("--receipt".into());
+        args.push("receipt.active".into());
+    }
+    args.extend([
+        "--key".to_string(),
+        "fixture.secret".to_string(),
+        "--kid".to_string(),
+        STATE_KID.to_string(),
+    ]);
+    args.extend(extra.iter().map(|arg| (*arg).to_string()));
+    args
+}
+
+fn st_record(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let args = st_record_args(extra);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    st_run(dir, &refs)
+}
+
+fn st_show(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let mut args: Vec<&str> = vec!["state", "show", "app.active"];
+    args.extend_from_slice(extra);
+    st_run(dir, &args)
+}
+
+fn st_stderr_codes(output: &std::process::Output) -> std::collections::BTreeSet<String> {
+    st_codes(&output.stderr)
+}
+
+fn st_stderr_lines(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ordered (severity, code) pairs for the diagnostics actually printed on
+/// stderr; ignores any bare error line's plain-IO form.
+fn st_line_codes(lines: &[String]) -> Vec<(String, String)> {
+    let re = regex::Regex::new(r"\[(Warning|Info|Hint|Error)\] ([A-Z][0-9]{3}):")
+        .expect("diagnostic pattern");
+    lines
+        .iter()
+        .filter_map(|line| {
+            re.captures(line)
+                .map(|c| (c[1].to_string(), c[2].to_string()))
+        })
+        .collect()
+}
+
+fn st_code_set(codes: &[&str]) -> std::collections::BTreeSet<String> {
+    codes.iter().map(|code| (*code).to_string()).collect()
+}
+
+// ------------------------------------------------------------------
+// Named tests: record recomputation and receipt mismatches
+// ------------------------------------------------------------------
+
+#[test]
+fn state_record_recomputes_bound_hash() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let v1 = std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt.active", &receipt_v1);
+    st_key(dir);
+
+    // Emitted bytes: stdout is canonical JSON + LF; the head is the
+    // canonical re-serialisation of its parsed value.
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"state\":\"app.active.state\"}\n".as_slice()
+    );
+    let head_bytes = std::fs::read(dir.join("app.active.state")).expect("head");
+    let parsed = active_core::state::parse_state_bytes(&head_bytes).expect("head parses");
+    assert!(!parsed.version_unknown);
+    assert!(active_core::state::is_canonical_state_bytes(&head_bytes));
+    let artifact = parsed.artifact;
+    let receipt_json: serde_json::Value =
+        serde_json::from_slice(&receipt_v1).expect("receipt json");
+    assert_eq!(
+        artifact.applied.document_hash,
+        receipt_json["result"].as_str().expect("result"),
+        "record must recompute the receipt's bound hash from the document"
+    );
+    assert_eq!(artifact.applied.evaluation.budget_profile, "strict");
+    assert_eq!(
+        artifact.applied.evaluation.mode,
+        active_core::ir::Mode::Config
+    );
+    assert!(artifact.applied.evaluation.profile.is_none());
+    assert!(artifact.applied.evaluation.schema_version.is_none());
+    assert!(!artifact.applied.evaluation.tainted);
+    assert_eq!(artifact.applied.source_name, "app.active");
+    assert_eq!(artifact.applier.kid, STATE_KID);
+    assert_eq!(artifact.applier.path, "app.active.state");
+    assert_eq!(artifact.applied.reason, active_core::state::Reason::Genesis);
+    assert_eq!(artifact.history.len(), 0);
+    assert!(!artifact.history_truncated);
+    assert!(artifact.previous_state.is_none());
+    assert!(artifact.receipt_sender.is_none());
+    assert!(!artifact.secret_hash_allowed);
+
+    // A changed document is recomputed and refused E044 before the lock:
+    // nothing is written, no archive appears.
+    st_write_str(dir, "app.active", "port = 5433\n");
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E044"]));
+    // E044 refusal line: evaluation produced a profile, so the message is
+    // the real authored text (redaction pass only).
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E044:"),
+        "expected E044 refusal, got {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("app.active.state")).expect("head"),
+        head_bytes,
+        "refused record must not touch the head"
+    );
+    assert!(
+        std::fs::symlink_metadata(dir.join("app.active.state.1")).is_err(),
+        "refused record must not write an archive"
+    );
+    // Restore and confirm the same record succeeds (the receipt still
+    // matches the original document bytes' evaluated value).
+    st_write(dir, "app.active", &v1);
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":2,\"state\":\"app.active.state\"}\n".as_slice()
+    );
+    let _gen2_head = std::fs::read(dir.join("app.active.state")).expect("head");
+    let archive = std::fs::read(dir.join("app.active.state.1")).expect("archive");
+    assert_eq!(archive, head_bytes, "archive holds the predecessor bytes");
+
+    // Receipt budget shape E042 at step (3), before evaluation: 0,
+    // negative, float, string, >i64::MAX, missing key, extra key.
+    let budget_variants: Vec<(&str, serde_json::Value)> = vec![
+        ("nodes", serde_json::json!(0i64)),
+        ("nodes", serde_json::json!(-1i64)),
+        ("nodes", serde_json::json!(1.5f64)),
+        ("nodes", serde_json::json!("100000")),
+        ("nodes", serde_json::json!(u64::MAX)),
+        ("depth", serde_json::json!(0i64)),
+        ("wall_ms", serde_json::json!(-5i64)),
+        ("value_size", serde_json::json!(2.5f64)),
+        ("total_size", serde_json::json!("x")),
+    ];
+    for (key, value) in budget_variants {
+        let mut receipt = receipt_json.clone();
+        receipt["receipt"]["budget"][key] = value;
+        let bytes = serde_json::to_vec_pretty(&receipt).expect("bytes");
+        st_write(dir, "receipt-bad.active", &bytes);
+        st_write(dir, "app.active", &v1);
+        let out = st_run(
+            dir,
+            &[
+                "state",
+                "record",
+                "app.active",
+                "--receipt",
+                "receipt-bad.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{key} variant");
+        assert!(out.stdout.is_empty(), "{key} variant");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{key} variant"
+        );
+    }
+    // Missing and extra budget keys.
+    let mut receipt = receipt_json.clone();
+    receipt["receipt"]["budget"]
+        .as_object_mut()
+        .expect("budget object")
+        .remove("depth");
+    st_write(
+        dir,
+        "receipt-bad.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-bad.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    let mut receipt = receipt_json.clone();
+    receipt["receipt"]["budget"]["bogus"] = serde_json::json!(1i64);
+    st_write(
+        dir,
+        "receipt-bad.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-bad.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+
+    // Budget-profile label E043 at step (3), last within the shape step:
+    // absent label, outside the closed set, profile/capability
+    // disagreement. The legacy capability alias alone is accepted.
+    let label_variants: Vec<(&str, serde_json::Value, &str)> = vec![
+        ("absent", serde_json::Value::Null, "E043"),
+        ("bad-label", serde_json::json!("interactive"), "E043"),
+        (
+            "disagreement",
+            serde_json::json!({"profile": "strict", "capability": "data"}),
+            "E043",
+        ),
+    ];
+    for (name, profile_value, code) in label_variants {
+        let mut receipt = receipt_json.clone();
+        match profile_value {
+            serde_json::Value::Null => {
+                let object = receipt.as_object_mut().expect("envelope object");
+                object.remove("profile");
+                object.remove("capability");
+            }
+            serde_json::Value::Object(map) => {
+                let object = receipt.as_object_mut().expect("envelope object");
+                for (key, value) in map {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            other => {
+                receipt["profile"] = other;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&receipt).expect("bytes");
+        st_write(dir, "receipt-label.active", &bytes);
+        let out = st_run(
+            dir,
+            &[
+                "state",
+                "record",
+                "app.active",
+                "--receipt",
+                "receipt-label.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(st_stderr_codes(&out), st_code_set(&[code]), "{name}");
+    }
+    // Legacy capability alias alone records, storing the label verbatim.
+    let mut receipt = receipt_json.clone();
+    let object = receipt.as_object_mut().expect("envelope object");
+    object.remove("profile");
+    object.insert("capability".into(), serde_json::json!("strict"));
+    let bytes = serde_json::to_vec_pretty(&receipt).expect("bytes");
+    st_write(dir, "receipt-alias.active", &bytes);
+    st_write(dir, "app.active", &v1);
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-alias.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    // This record extends the gen-2 state as an apply with the same
+    // evaluated value.
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("app.active.state")).expect("head"))
+            .expect("json");
+    assert_eq!(
+        head["applied"]["evaluation"]["budget_profile"]
+            .as_str()
+            .expect("label"),
+        "strict"
+    );
+
+    // Warning order: receipt parse, document parse, document evaluation,
+    // then stdout; and on a post-evaluation refusal the same diagnostics
+    // precede the error line. The receipt is Active-syntax with a root
+    // duplicate key (receipt-stage W011); the document has a duplicate
+    // key (document parse W011) and an unresolved identifier
+    // (evaluation W001).
+    let warning_doc = "port = 1\nport = 1\nghost = missing_name\n";
+    let warning_receipt = st_make_receipt(warning_doc, &[], None, "strict");
+    let active_receipt = format!(
+        "envelope = {{\n  version = \"2.0.0\",\n  profile = \"strict\",\n  tainted = false,\n  payload = {{ port = 1, ghost = null }},\n  result = \"{}\",\n  receipt = {{\n    outcome = \"clean\",\n    result = \"{}\",\n    mode = \"config\",\n    budget = {{ nodes = 100000, depth = 256, array_len = 100000, keys = 100000, wall_ms = 100, value_size = 10000000, total_size = 100000000 }}\n  }}\n}}\nextra = 1\nextra = 2\n",
+        warning_receipt.result, warning_receipt.result
+    );
+    let fresh = st_fresh_temp();
+    st_write_str(&fresh.path, "app.active", warning_doc);
+    st_write_str(&fresh.path, "receipt.active", &active_receipt);
+    st_key(&fresh.path);
+    let out = st_record(&fresh.path, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = st_stderr_lines(&out);
+    let codes: Vec<String> = st_line_codes(&lines)
+        .into_iter()
+        .map(|(_, code)| code)
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["W011", "W011", "W001"],
+        "warning production order must be receipt parse, document parse, document evaluation: {lines:?}"
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"state\":\"app.active.state\"}\n".as_slice()
+    );
+    // Post-evaluation refusal: mode mismatch carries the same diagnostics
+    // before the error line.
+    let data_receipt = st_make_receipt(warning_doc, &[], None, "strict");
+    let mut data_json: serde_json::Value =
+        serde_json::from_slice(&data_receipt.bytes).expect("json");
+    data_json["receipt"]["mode"] = serde_json::json!("data");
+    let bytes = serde_json::to_vec_pretty(&data_json).expect("bytes");
+    st_write_str(
+        &fresh.path,
+        "receipt-data.active",
+        String::from_utf8(bytes).expect("utf8").as_str(),
+    );
+    std::fs::remove_file(fresh.path.join("app.active.state")).expect("remove head");
+    std::fs::remove_file(fresh.path.join("app.active.state.sig")).expect("remove sidecar");
+    let out = st_run(
+        &fresh.path,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-data.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let lines = st_stderr_lines(&out);
+    let codes: Vec<String> = st_line_codes(&lines)
+        .into_iter()
+        .map(|(_, code)| code)
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["W011", "W001", "E044"],
+        "stored diagnostics precede the post-evaluation error line: {lines:?}"
+    );
+}
+
+// ------------------------------------------------------------------
+// Named tests: unrelated receipts, senders, interactive label
+// ------------------------------------------------------------------
+
+#[test]
+fn state_unrelated_receipt_is_e044() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt-v1.active", &receipt_v1);
+    st_key(dir);
+    let receipt_json: serde_json::Value =
+        serde_json::from_slice(&receipt_v1).expect("receipt json");
+
+    let run_bad = |dir: &std::path::Path, receipt_name: &str, code: &str, needle: &str| {
+        let out = st_run(
+            dir,
+            &[
+                "state",
+                "record",
+                "app.active",
+                "--receipt",
+                receipt_name,
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{needle}");
+        assert!(out.stdout.is_empty(), "{needle}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&[code]),
+            "{needle}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "{needle}: expected the pairwise-winner message, got {stderr}"
+        );
+    };
+
+    // An unrelated receipt (bound to different document bytes) is
+    // refused: the recomputed bound hash does not reproduce it. The v2
+    // receipt verifies against the v1 document.
+    let receipt_v2 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0160-rollback-state")
+            .join("receipt-v2.active"),
+    )
+    .expect("receipt-v2 payload");
+    st_write(dir, "receipt-v2.active", &receipt_v2);
+    run_bad(dir, "receipt-v2.active", "E044", "bound content hash");
+
+    // Pairwise winners at step (6), first failure only: every later
+    // check is made to fail as well, so each assertion proves the
+    // earlier check wins.
+    let wrong_hash = format!("sha256:{}", "0".repeat(64));
+    let doc_pair = "active_profile = \"prod\"\nprofile \"prod\" { port = 9999 }\nport = 1\n";
+    st_write_str(dir, "app.active", doc_pair);
+
+    // mode beats taint, schema_version, hash, and payload.
+    let mut receipt = receipt_json.clone();
+    receipt["receipt"]["mode"] = serde_json::json!("data");
+    receipt["tainted"] = serde_json::json!(true);
+    receipt["receipt"]["schema_version"] = serde_json::json!("1.0.0");
+    receipt["result"] = serde_json::json!(wrong_hash);
+    receipt["receipt"]["result"] = serde_json::json!(wrong_hash);
+    receipt["payload"]["port"] = serde_json::json!(9999);
+    st_write(
+        dir,
+        "receipt-mode.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-mode.active",
+        "E044",
+        "receipt mode does not match",
+    );
+
+    // The document is evaluated under the RECEIPT's mode, not its own
+    // parsed marker: a Data-mode document whose declared capabilities
+    // omit evaluate would refuse E049 under Data evaluation, but with a
+    // config-mode receipt it evaluates under config and reaches the
+    // step-(6) mode mismatch E044.
+    st_write_str(
+        dir,
+        "app.active",
+        "active_mode = \"data\"\nactive_capabilities = [\"inspect\"]\nport = 5432\n",
+    );
+    run_bad(
+        dir,
+        "receipt-v1.active",
+        "E044",
+        "receipt mode does not match the document mode",
+    );
+
+    // taint beats schema_version, hash, and payload.
+    st_write(dir, "app.active", &v1);
+    let mut receipt = receipt_json.clone();
+    receipt["tainted"] = serde_json::json!(true);
+    receipt["receipt"]["schema_version"] = serde_json::json!("1.0.0");
+    receipt["result"] = serde_json::json!(wrong_hash);
+    receipt["receipt"]["result"] = serde_json::json!(wrong_hash);
+    receipt["payload"]["port"] = serde_json::json!(9999);
+    st_write(
+        dir,
+        "receipt-taint.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-taint.active",
+        "E035",
+        "envelope.tainted does not match",
+    );
+
+    // schema_version beats hash and payload.
+    let mut receipt = receipt_json.clone();
+    receipt["receipt"]["schema_version"] = serde_json::json!("1.0.0");
+    receipt["result"] = serde_json::json!(wrong_hash);
+    receipt["receipt"]["result"] = serde_json::json!(wrong_hash);
+    receipt["payload"]["port"] = serde_json::json!(9999);
+    st_write(
+        dir,
+        "receipt-schema.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-schema.active",
+        "E044",
+        "receipt schema_version does not match",
+    );
+
+    // profile-selector beats hash and payload.
+    let selector_doc = "active_profile = \"prod\"\nprofile \"prod\" { port = 1 }\nport = 1\n";
+    let selector_receipt = st_make_receipt(selector_doc, &[], None, "strict");
+    let mut selector_json: serde_json::Value =
+        serde_json::from_slice(&selector_receipt.bytes).expect("json");
+    selector_json["result"] = serde_json::json!(wrong_hash);
+    selector_json["receipt"]["result"] = serde_json::json!(wrong_hash);
+    selector_json["payload"]["port"] = serde_json::json!(9999);
+    st_write_str(dir, "app.active", selector_doc);
+    st_write(
+        dir,
+        "receipt-selector.active",
+        &serde_json::to_vec_pretty(&selector_json).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-selector.active",
+        "E044",
+        "receipt profile is absent but the document carries an active_profile selector",
+    );
+
+    // A computed selector (`active_profile = env.P`) is still an authored
+    // document selector: a receipt minted without a `profile` member is
+    // E044 exactly like the named form (with hash and payload wrong too).
+    let computed_selector_doc =
+        "active_profile = env.P\nprofile \"prod\" { port = 9999 }\nport = 1\n";
+    let computed_receipt = st_make_receipt(computed_selector_doc, &[("P", "prod")], None, "strict");
+    let mut computed_json: serde_json::Value =
+        serde_json::from_slice(&computed_receipt.bytes).expect("json");
+    computed_json["result"] = serde_json::json!(wrong_hash);
+    computed_json["receipt"]["result"] = serde_json::json!(wrong_hash);
+    computed_json["payload"]["port"] = serde_json::json!(1);
+    st_write_str(dir, "app.active", computed_selector_doc);
+    st_write(dir, "env.txt", b"P=prod\n");
+    st_write(
+        dir,
+        "receipt-computed-selector.active",
+        &serde_json::to_vec_pretty(&computed_json).expect("bytes"),
+    );
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-computed-selector.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--env-file",
+            "env.txt",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E044"]));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(
+            "receipt profile is absent but the document carries an active_profile selector"
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The bound hash beats the payload comparison: both the result
+    // digest and the payload are wrong, and the hash check wins.
+    st_write(dir, "app.active", &v1);
+    let mut receipt = receipt_json.clone();
+    receipt["result"] = serde_json::json!(wrong_hash);
+    receipt["receipt"]["result"] = serde_json::json!(wrong_hash);
+    receipt["payload"]["port"] = serde_json::json!(9999);
+    st_write(
+        dir,
+        "receipt-hash.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-hash.active",
+        "E044",
+        "envelope.result does not match the recomputed bound content hash",
+    );
+
+    // The payload comparison: the bound hash matches and only the
+    // payload differs.
+    let mut receipt = receipt_json.clone();
+    receipt["payload"]["port"] = serde_json::json!(9999);
+    st_write(
+        dir,
+        "receipt-payload.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-payload.active",
+        "E044",
+        "envelope.payload does not match the redacted evaluated value",
+    );
+
+    // The payload comparison is canonical JSON equality against the raw
+    // envelope.payload: a non-canonical wire-key spelling or a blob
+    // wrapper with an unknown member never round-trips into a match.
+    let mut receipt = receipt_json.clone();
+    receipt["payload"] = serde_json::json!({"\\port": 5432});
+    st_write(
+        dir,
+        "receipt-payload-wirekey.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-payload-wirekey.active",
+        "E044",
+        "envelope.payload does not match the redacted evaluated value",
+    );
+    let mut receipt = receipt_json.clone();
+    receipt["payload"] = serde_json::json!({
+        "$active.blob": {
+            "hash": format!("blake3:{}", "00".repeat(32)),
+            "size": 0,
+            "tainted": false,
+            "media_type": "x",
+            "extra": 1
+        }
+    });
+    st_write(
+        dir,
+        "receipt-payload-blob-extra.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-payload-blob-extra.active",
+        "E044",
+        "envelope.payload does not match the redacted evaluated value",
+    );
+
+    // A receipt profile that names no document profile cannot bind: the
+    // evaluator reports W002 and falls back to the base tree, and record
+    // refuses profile-selector E044 rather than signing a state show
+    // would immediately refuse as document-unverifiable.
+    st_write(dir, "app.active", &v1);
+    let mut receipt = receipt_json.clone();
+    receipt["receipt"]["profile"] = serde_json::json!("ghost");
+    st_write(
+        dir,
+        "receipt-ghost-profile.active",
+        &serde_json::to_vec_pretty(&receipt).expect("bytes"),
+    );
+    run_bad(
+        dir,
+        "receipt-ghost-profile.active",
+        "E044",
+        "receipt profile does not resolve to a document profile",
+    );
+    assert!(
+        std::fs::symlink_metadata(dir.join("app.active.state")).is_err(),
+        "no refused record in this test may write a head"
+    );
+
+    // Receipt shape defects that need no secret access are judged at
+    // step (3), after the document parse: a syntactically valid receipt
+    // without an envelope table, or any non-object JSON root (array,
+    // string, number, bool, null), does not beat a document parse
+    // diagnostic and on a clean document is the step-(3) E042.
+    let parse_doc = "x =\n";
+    let doc_parse_dir = st_fresh_temp();
+    st_write_str(&doc_parse_dir.path, "app.active", parse_doc);
+    st_write_str(&doc_parse_dir.path, "receipt-active.active", "foo = 1\n");
+    st_write(&doc_parse_dir.path, "receipt-json.active", b"[]\n");
+    st_write(&doc_parse_dir.path, "receipt-json-null.active", b"null\n");
+    st_key(&doc_parse_dir.path);
+    for receipt_name in [
+        "receipt-active.active",
+        "receipt-json.active",
+        "receipt-json-null.active",
+    ] {
+        let out = st_run(
+            &doc_parse_dir.path,
+            &[
+                "state",
+                "record",
+                "app.active",
+                "--receipt",
+                receipt_name,
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{receipt_name}");
+        assert!(out.stdout.is_empty(), "{receipt_name}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E002"]),
+            "{receipt_name}: the document parse diagnostic beats the receipt shape: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // On a clean document the same three receipts are E042 at step (3).
+    st_write_str(&doc_parse_dir.path, "app.active", "port = 5432\n");
+    for receipt_name in [
+        "receipt-active.active",
+        "receipt-json.active",
+        "receipt-json-null.active",
+    ] {
+        let out = st_run(
+            &doc_parse_dir.path,
+            &[
+                "state",
+                "record",
+                "app.active",
+                "--receipt",
+                receipt_name,
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{receipt_name}");
+        assert!(out.stdout.is_empty(), "{receipt_name}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{receipt_name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "[Error] E042: ***SECRET***\n",
+            "{receipt_name}"
+        );
+        assert!(
+            std::fs::symlink_metadata(doc_parse_dir.path.join("app.active.state")).is_err(),
+            "{receipt_name}: a shape refusal writes no head"
+        );
+    }
+
+    // A record evaluation failure prints the real redacted diagnostic
+    // under the runtime-seed profile, never the bare marker, and writes
+    // nothing.
+    st_write_str(dir, "app.active", "bad = 1 + \"x\"\n");
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-v1.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["T001"]));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("type error"),
+        "the evaluation failure keeps its real message: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        std::fs::symlink_metadata(dir.join("app.active.state")).is_err(),
+        "an evaluation failure writes no head"
+    );
+
+    // An oversize receipt's E029 reports the file's actual byte length,
+    // not the bounded read's cap + 1.
+    let big_receipt = vec![b' '; 2048];
+    st_write(dir, "receipt-big.active", &big_receipt);
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-big.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--max-input-bytes",
+            "1024",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    // The parse-stage refusal line is no-profile suppressed; the code
+    // and the refusal itself are what surface (the trip message carries
+    // the actual file length internally, never the cap + 1 read).
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E029"]));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "[Error] E029: ***SECRET***\n"
+    );
+    assert!(std::fs::symlink_metadata(dir.join("app.active.state")).is_err());
+}
+
+#[test]
+fn state_sender_is_verified() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt-v1.active", &receipt_v1);
+    st_key(dir);
+    let sender_key = active_core::sign::generate_secret_key().expect("sender key");
+    let sender_public = active_core::sign::public_hex(&sender_key.verifying_key());
+    let sender_kid = "sender-key-1";
+    let sender_id = "agent://build-17";
+    let receipt_json: serde_json::Value =
+        serde_json::from_slice(&receipt_v1).expect("receipt json");
+    let result = receipt_json["result"].as_str().expect("result").to_string();
+
+    let sender_receipt = |sender: serde_json::Value| -> Vec<u8> {
+        let mut receipt = receipt_json.clone();
+        receipt["sender"] = sender;
+        serde_json::to_vec_pretty(&receipt).expect("bytes")
+    };
+    let signed_receipt = || -> Vec<u8> {
+        let receipt_table: active_core::ir::Value = {
+            let value = receipt_json["receipt"].clone();
+            active_core::convert::json_value::json_to_value(&value).expect("receipt table")
+        };
+        let signature = active_core::envelope::sign_sender(
+            &sender_key,
+            sender_id,
+            sender_kid,
+            "2.0.0",
+            &result,
+            &active_core::envelope::receipt_digest(&receipt_table),
+        )
+        .expect("sign sender");
+        sender_receipt(serde_json::json!({
+            "id": sender_id,
+            "key": sender_kid,
+            "signature": signature,
+        }))
+    };
+
+    let write_trust = |dir: &std::path::Path, body: &str| {
+        st_write_str(dir, "trust.toml", body);
+    };
+    let trust_body = format!("[[keys]]\nid = \"{sender_kid}\"\npublic = \"{sender_public}\"\n");
+
+    // A verified sender records; receipt_sender is the verified id copied
+    // verbatim; the sender key id, public half, and signature are stored
+    // nowhere in the state.
+    write_trust(dir, &trust_body);
+    st_write(dir, "receipt.active", &signed_receipt());
+    let out = st_record(dir, &["--envelope-trust", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head_text =
+        String::from_utf8_lossy(&std::fs::read(dir.join("app.active.state")).expect("head"))
+            .into_owned();
+    let head: serde_json::Value = serde_json::from_str(&head_text).expect("json");
+    assert_eq!(
+        head["applied"].get("receipt_sender"),
+        None,
+        "receipt_sender is a top-level member"
+    );
+    assert_eq!(
+        head["receipt_sender"].as_str().expect("sender id"),
+        sender_id
+    );
+    assert!(
+        !head_text.contains(&sender_public),
+        "public half never stored"
+    );
+    assert!(
+        !head_text.contains("sender-key-1"),
+        "sender key id never stored"
+    );
+
+    // Sender present without --envelope-trust is E045 at step (7).
+    let fresh = st_fresh_temp();
+    st_write(&fresh.path, "app.active", &v1);
+    st_write(&fresh.path, "receipt.active", &signed_receipt());
+    st_key(&fresh.path);
+    let out = st_record(&fresh.path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E045"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // An id-only sender is unverified by construction: E045 with and
+    // without --envelope-trust, never recorded.
+    for trust_arm in [false, true] {
+        let dir_id = st_fresh_temp();
+        st_write(&dir_id.path, "app.active", &v1);
+        st_write(
+            &dir_id.path,
+            "receipt.active",
+            &sender_receipt(serde_json::json!({ "id": sender_id })),
+        );
+        st_key(&dir_id.path);
+        if trust_arm {
+            write_trust(&dir_id.path, &trust_body);
+        }
+        let mut extra: Vec<&str> = Vec::new();
+        if trust_arm {
+            extra.push("--envelope-trust");
+            extra.push("trust.toml");
+        }
+        let out = st_record(&dir_id.path, &extra);
+        assert_eq!(out.status.code(), Some(1), "trust_arm={trust_arm}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E045"]),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            std::fs::symlink_metadata(dir_id.path.join("app.active.state")).is_err(),
+            "id-only sender must record nothing"
+        );
+        assert!(
+            std::fs::symlink_metadata(dir_id.path.join("app.active.state.sig")).is_err(),
+            "id-only sender must record nothing"
+        );
+    }
+
+    // Validity failures are E045: unknown key, revoked key, bad
+    // signature, signature bound to a different receipt digest.
+    let unknown_trust = format!("[[keys]]\nid = \"other-key\"\npublic = \"{sender_public}\"\n");
+    for (name, trust, receipt_bytes) in [
+        ("unknown-key", unknown_trust.clone(), signed_receipt()),
+        (
+            "revoked",
+            format!("revoked = [\"{sender_kid}\"]\n{trust_body}"),
+            signed_receipt(),
+        ),
+        ("bad-signature", trust_body.clone(), {
+            let mut receipt = receipt_json.clone();
+            receipt["sender"] = serde_json::json!({
+                "id": sender_id,
+                "key": sender_kid,
+                "signature": "00".repeat(64),
+            });
+            serde_json::to_vec_pretty(&receipt).expect("bytes")
+        }),
+        ("wrong-digest", trust_body.clone(), {
+            let other_table: active_core::ir::Value = {
+                let mut value = receipt_json["receipt"].clone();
+                value["extra"] = serde_json::json!(true);
+                active_core::convert::json_value::json_to_value(&value).expect("table")
+            };
+            let signature = active_core::envelope::sign_sender(
+                &sender_key,
+                sender_id,
+                sender_kid,
+                "2.0.0",
+                &result,
+                &active_core::envelope::receipt_digest(&other_table),
+            )
+            .expect("sign");
+            sender_receipt(serde_json::json!({
+                "id": sender_id,
+                "key": sender_kid,
+                "signature": signature,
+            }))
+        }),
+    ] {
+        let dir_case = st_fresh_temp();
+        st_write(&dir_case.path, "app.active", &v1);
+        st_write(&dir_case.path, "receipt.active", &receipt_bytes);
+        st_key(&dir_case.path);
+        write_trust(&dir_case.path, &trust);
+        let out = st_record(&dir_case.path, &["--envelope-trust", "trust.toml"]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E045"]),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Shape defects are E043.
+    let shape_variants: Vec<(&str, serde_json::Value)> = vec![
+        ("sender-not-table", serde_json::json!("oops")),
+        (
+            "id-missing",
+            serde_json::json!({"key": sender_kid, "signature": "00".repeat(64)}),
+        ),
+        ("id-empty", serde_json::json!({"id": ""})),
+        ("id-whitespace", serde_json::json!({"id": "   "})),
+        (
+            "key-without-signature",
+            serde_json::json!({"id": sender_id, "key": sender_kid}),
+        ),
+        (
+            "signature-without-key",
+            serde_json::json!({"id": sender_id, "signature": "00".repeat(64)}),
+        ),
+        (
+            "signature-bad-hex",
+            serde_json::json!({"id": sender_id, "key": sender_kid, "signature": "zz".repeat(64)}),
+        ),
+        (
+            "signature-short",
+            serde_json::json!({"id": sender_id, "key": sender_kid, "signature": "00".repeat(63)}),
+        ),
+    ];
+    for (name, sender) in shape_variants {
+        let dir_shape = st_fresh_temp();
+        st_write(&dir_shape.path, "app.active", &v1);
+        st_write(&dir_shape.path, "receipt.active", &sender_receipt(sender));
+        st_key(&dir_shape.path);
+        write_trust(&dir_shape.path, &trust_body);
+        let out = st_record(&dir_shape.path, &["--envelope-trust", "trust.toml"]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E043"]),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Ordinary trust mode: a malformed entry-level agents value is never
+    // type-checked and the record proceeds; a duplicate agents key is a
+    // TOML parse error and is E032 at step (2a).
+    for (name, body, expected_code) in [
+        (
+            "agents-non-array",
+            format!("[[keys]]\nid = \"{sender_kid}\"\npublic = \"{sender_public}\"\nagents = \"oops\"\n"),
+            None,
+        ),
+        (
+            "agents-mixed-array",
+            format!("[[keys]]\nid = \"{sender_kid}\"\npublic = \"{sender_public}\"\nagents = [1, \"a\"]\n"),
+            None,
+        ),
+        (
+            "agents-duplicate",
+            format!(
+                "[[keys]]\nid = \"{sender_kid}\"\npublic = \"{sender_public}\"\nagents = []\nagents = []\n"
+            ),
+            Some("E032"),
+        ),
+    ] {
+        let dir_trust = st_fresh_temp();
+        st_write(&dir_trust.path, "app.active", &v1);
+        st_write(&dir_trust.path, "receipt.active", &signed_receipt());
+        st_key(&dir_trust.path);
+        write_trust(&dir_trust.path, &body);
+        let out = st_record(&dir_trust.path, &["--envelope-trust", "trust.toml"]);
+        match expected_code {
+            None => assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Some(code) => {
+                assert_eq!(out.status.code(), Some(1), "{name}");
+                assert_eq!(
+                    st_stderr_codes(&out),
+                    st_code_set(&[code]),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    // A tainted payload cannot be authorship-bound: a valid sender
+    // signature over a tainted receipt refuses E043 at step (7) (live
+    // envelope parity), recording nothing.
+    let secret_receipt_bytes = std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0159-secret-state")
+            .join("receipt-secret.active"),
+    )
+    .expect("receipt-secret payload");
+    let secret_receipt_json: serde_json::Value =
+        serde_json::from_slice(&secret_receipt_bytes).expect("json");
+    let secret_table: active_core::ir::Value =
+        active_core::convert::json_value::json_to_value(&secret_receipt_json["receipt"])
+            .expect("receipt table");
+    let secret_signature = active_core::envelope::sign_sender(
+        &sender_key,
+        sender_id,
+        sender_kid,
+        "2.0.0",
+        secret_receipt_json["result"].as_str().expect("result"),
+        &active_core::envelope::receipt_digest(&secret_table),
+    )
+    .expect("sign sender");
+    let mut tainted_sender_receipt = secret_receipt_json.clone();
+    tainted_sender_receipt["sender"] = serde_json::json!({
+        "id": sender_id,
+        "key": sender_kid,
+        "signature": secret_signature,
+    });
+    let dir_tainted = st_fresh_temp();
+    st_write(
+        &dir_tainted.path,
+        "app.active",
+        &std::fs::read(
+            st_conformance_dir()
+                .join("state")
+                .join("0159-secret-state")
+                .join("document-secret.active"),
+        )
+        .expect("document-secret payload"),
+    );
+    st_write(
+        &dir_tainted.path,
+        "receipt.active",
+        &serde_json::to_vec_pretty(&tainted_sender_receipt).expect("bytes"),
+    );
+    st_key(&dir_tainted.path);
+    write_trust(&dir_tainted.path, &trust_body);
+    let out = st_record(
+        &dir_tainted.path,
+        &["--envelope-trust", "trust.toml", "--allow-secret-hash"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E043"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::fs::symlink_metadata(dir_tainted.path.join("app.active.state")).is_err());
+
+    // A verified sender id large enough that the canonical head would
+    // exceed the fixed 4 MiB state read cap: record refuses E042 under
+    // the lock before any archive, signing, or write (a head it could
+    // not read back must never be minted). The receipt itself is over
+    // the default parse cap, so --max-input-bytes admits it.
+    let huge_id = "i".repeat(4 * 1024 * 1024 + 64);
+    let huge_receipt = {
+        let receipt_table: active_core::ir::Value = {
+            let value = receipt_json["receipt"].clone();
+            active_core::convert::json_value::json_to_value(&value).expect("receipt table")
+        };
+        let signature = active_core::envelope::sign_sender(
+            &sender_key,
+            &huge_id,
+            sender_kid,
+            "2.0.0",
+            &result,
+            &active_core::envelope::receipt_digest(&receipt_table),
+        )
+        .expect("sign sender");
+        let mut receipt = receipt_json.clone();
+        receipt["sender"] = serde_json::json!({
+            "id": huge_id,
+            "key": sender_kid,
+            "signature": signature,
+        });
+        serde_json::to_vec_pretty(&receipt).expect("bytes")
+    };
+    let dir_huge = st_fresh_temp();
+    st_write(&dir_huge.path, "app.active", &v1);
+    st_write(&dir_huge.path, "receipt.active", &signed_receipt());
+    st_key(&dir_huge.path);
+    write_trust(&dir_huge.path, &trust_body);
+    // A normal gen-1 predecessor so the over-cap attempt would otherwise
+    // write the gen-1 archive before publishing gen 2.
+    let out = st_record(&dir_huge.path, &["--envelope-trust", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gen1_head = std::fs::read(dir_huge.path.join("app.active.state")).expect("head");
+    st_write(&dir_huge.path, "receipt.active", &huge_receipt);
+    let out = st_run(
+        &dir_huge.path,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--envelope-trust",
+            "trust.toml",
+            "--max-input-bytes",
+            "8388608",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E042"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir_huge.path.join("app.active.state")).expect("head"),
+        gen1_head,
+        "the over-cap refusal writes no head"
+    );
+    assert!(
+        std::fs::symlink_metadata(dir_huge.path.join("app.active.state.1")).is_err(),
+        "the over-cap refusal writes no archive"
+    );
+}
+
+#[test]
+fn state_budget_profile_agent_label_interactive() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    st_write_str(
+        dir,
+        "app.active",
+        "active_profile = \"prod\"\nprofile \"prod\" { port = 9999 }\nport = 5432\n",
+    );
+    // Canonicalise first (a separate invocation; the gate argv itself
+    // carries no other flag), then the gate route with the interactive
+    // budget profile and the prod selector.
+    let out = st_run(dir, &["fmt", "--write", "app.active"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = st_run(
+        dir,
+        &[
+            "gate",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--budget-profile",
+            "interactive",
+            "--profile",
+            "prod",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "gate must accept the interactive fixture: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt_bytes = std::fs::read(dir.join("receipt.active")).expect("receipt");
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes).expect("receipt json");
+    assert_eq!(
+        receipt["profile"].as_str().expect("label"),
+        "agent",
+        "an interactive run's label is agent, never interactive"
+    );
+    assert_eq!(
+        receipt["receipt"]["profile"].as_str().expect("selector"),
+        "prod"
+    );
+    st_key(dir);
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("app.active.state")).expect("head"))
+            .expect("json");
+    let evaluation = &head["applied"]["evaluation"];
+    assert_eq!(
+        evaluation["budget_profile"].as_str().expect("label"),
+        "agent",
+        "the state stores the envelope label agent verbatim"
+    );
+    assert_eq!(
+        evaluation["profile"].as_str().expect("selector"),
+        "prod",
+        "evaluation.profile is the receipt's document selector"
+    );
+    assert_eq!(
+        evaluation["budget"], receipt["receipt"]["budget"],
+        "the stored budget is the interactive resolved limits"
+    );
+    assert_ne!(
+        evaluation["budget"],
+        serde_json::json!({
+            "nodes": 100000i64,
+            "depth": 256i64,
+            "array_len": 100000i64,
+            "keys": 100000i64,
+            "wall_ms": 100i64,
+            "value_size": 10000000i64,
+            "total_size": 100000000i64,
+        }),
+        "interactive limits differ from strict"
+    );
+    // Show recomputes stale:false under the stored tuple.
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+
+    // A receipt whose label is "interactive" is refused E043 at step (3)
+    // (outside the closed set), before evaluation.
+    let mut bad = receipt.clone();
+    bad["profile"] = serde_json::json!("interactive");
+    bad["capability"] = serde_json::json!("interactive");
+    let bytes = serde_json::to_vec_pretty(&bad).expect("bytes");
+    st_write(dir, "receipt-bad.active", &bytes);
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt-bad.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E043"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A state head storing "interactive" (or the document selector
+    // "prod") in budget_profile is malformed E042 at show step (4).
+    for label in ["interactive", "prod"] {
+        let head_bytes = std::fs::read(dir.join("app.active.state")).expect("head");
+        let needle = "\"budget_profile\":\"agent\"";
+        let text = String::from_utf8(head_bytes).expect("utf8 head");
+        let replacement = format!("\"budget_profile\":\"{label}\"");
+        let forged_text = text.replacen(needle, &replacement, 1);
+        assert_ne!(forged_text, text, "{label}: forged label must differ");
+        // Write the forged bytes and re-sign so the sidecar verifies and
+        // show reaches step (4).
+        let forged_state = format!("forged-{label}.active.state");
+        std::fs::write(dir.join(&forged_state), forged_text.as_bytes()).expect("forged head");
+        let out = st_run(
+            dir,
+            &[
+                "sign",
+                "--force",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+                &forged_state,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = st_run(
+            dir,
+            &[
+                "state",
+                "show",
+                "app.active",
+                "--state",
+                &forged_state,
+                "--trust-keys",
+                "trust.toml",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(out.stdout.is_empty(), "{label}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// ------------------------------------------------------------------
+// Named tests: staleness recomputation and env files
+// ------------------------------------------------------------------
+
+#[test]
+fn state_show_recomputes_staleness() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt.active", &receipt_v1);
+    st_key(dir);
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Current: exact shape, exit 0.
+    let show = || st_show(dir, &["--trust-keys", "trust.toml"]);
+    let out = show();
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    assert!(out.stderr.is_empty());
+
+    // Document stale: recomputed vs stored; --require-current exits 1
+    // with the same stdout.
+    let v2 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0158-stale-state")
+            .join("document-v2.active"),
+    )
+    .expect("document-v2 payload");
+    st_write(dir, "app.active", &v2);
+    let out = show();
+    assert!(out.status.success());
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    assert_eq!(stale_json["lockfile"], serde_json::json!("not-recorded"));
+    assert_eq!(stale_json["generation"], serde_json::json!(1));
+    let stored = stale_json["document_hash"]["stored"]
+        .as_str()
+        .expect("stored");
+    let recomputed = stale_json["document_hash"]["recomputed"]
+        .as_str()
+        .expect("recomputed");
+    let head = st_head(dir, None);
+    assert_eq!(
+        stored,
+        head["applied"]["document_hash"].as_str().expect("hash"),
+        "the stored hash is the recorded document hash"
+    );
+    assert_ne!(stored, recomputed);
+    let require = st_show(dir, &["--trust-keys", "trust.toml", "--require-current"]);
+    assert_eq!(require.status.code(), Some(1));
+    assert_eq!(require.stdout, out.stdout);
+    assert_eq!(require.stderr, out.stderr);
+
+    // A moved/renamed document with matching hash stays current:
+    // source_name is informational only.
+    st_write(dir, "moved.active", &v1);
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "show",
+            "moved.active",
+            "--state",
+            "app.active.state",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+
+    // A post-record selector naming a missing profile is
+    // document-unverifiable, never stale or current.
+    st_write_str(
+        dir,
+        "app.active",
+        "active_profile = \"ghost\"\nport = 5432\n",
+    );
+    let out = show();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"document-unverifiable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    let lines = st_stderr_lines(&out);
+    let codes: Vec<String> = st_line_codes(&lines)
+        .into_iter()
+        .map(|(_, code)| code)
+        .collect();
+    assert_eq!(codes, vec!["W002"], "{lines:?}");
+    // Mandatory sub-cases (recorded separately in the checkpoint):
+    // pairwise (9a)-(9e) order, lockfile and schema-version staleness,
+    // stored-profile null no-override, and warning stream ordering.
+    state_show_staleness_pairs_subcases();
+    state_show_staleness_lockfile_schema_subcases();
+    state_show_staleness_selector_subcases();
+    state_show_staleness_warning_subcases();
+}
+
+fn state_show_staleness_pairs_subcases() {
+    // Pairwise (9a)-(9e) sub-order fixtures. Split into its own test to
+    // keep each host focused; the checkpoint folds these under
+    // state_show_recomputes_staleness and state_env_file_is_required_
+    // when_named as recorded separately.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt.active", &receipt_v1);
+    st_key(dir);
+
+    // (9c) beats (9d): an evaluation failure wins over a missing stored
+    // lockfile.
+    st_write_str(dir, "active.lock", "lock-v1\n");
+    let out = st_record(dir, &["--lockfile", "active.lock"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    st_write_str(dir, "app.active", "bad = 1 + \"x\"\n");
+    std::fs::remove_file(dir.join("active.lock")).expect("remove lockfile");
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"document-unverifiable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    let lines = st_stderr_lines(&out);
+    assert!(
+        st_line_codes(&lines).is_empty(),
+        "the error-severity diagnostic is not also printed as an error line: {lines:?}"
+    );
+
+    // (9d) beats (9e): a missing stored lockfile is lockfile-unreadable
+    // even while the document is also stale.
+    st_write(dir, "app.active", &v2_doc());
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"lockfile-unreadable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+
+    // (9a) beats (9b): an unreadable env-file wins over a name-set
+    // mismatch (needs a state whose env_names are non-empty).
+    let env_temp = st_fresh_temp();
+    let env_doc = "port = env.PORT\n";
+    let env_receipt = st_make_receipt(env_doc, &[("PORT", "5432")], None, "strict");
+    st_write_str(&env_temp.path, "app.active", env_doc);
+    st_write(&env_temp.path, "receipt.active", &env_receipt.bytes);
+    st_write_str(&env_temp.path, "env1", "PORT=5432\nEXTRA=unread\n");
+    st_key(&env_temp.path);
+    let out = st_record(&env_temp.path, &["--env-file", "env1"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&env_temp.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["PORT"]),
+        "only read names are recorded, unread extras excluded"
+    );
+    // (9a): malformed env-file beats the (9b) mismatch. The file also
+    // carries an unread extra name, so an implementation that skipped
+    // the malformed line would collect {PORT, EXTRA} != stored {PORT}
+    // and report (9b); the (9a) reason must win.
+    st_write_str(
+        &env_temp.path,
+        "envbad",
+        "PORT=5432\nEXTRA=unread\nBROKEN LINE\n",
+    );
+    let out = st_show(
+        &env_temp.path,
+        &["--trust-keys", "trust.toml", "--env-file", "envbad"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"env-file-unreadable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Error: malformed env-file at line 3"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // (9b): no --env-file with non-empty env_names is env-set-mismatch.
+    let out = st_show(&env_temp.path, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"env-set-mismatch\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    // (9b): a supplied set missing a name is env-set-mismatch.
+    st_write_str(&env_temp.path, "env2", "OTHER=x\n");
+    let out = st_show(
+        &env_temp.path,
+        &["--trust-keys", "trust.toml", "--env-file", "env2"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"env-set-mismatch\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    // Matching set, changed value: staleness through the recomputed
+    // hash under the stored tuple.
+    st_write_str(&env_temp.path, "env3", "PORT=9999\n");
+    let out = st_show(
+        &env_temp.path,
+        &["--trust-keys", "trust.toml", "--env-file", "env3"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    assert_eq!(stale_json["lockfile"], serde_json::json!("not-recorded"));
+    // Matching set (no extra) and value: current.
+    st_write_str(&env_temp.path, "envport", "PORT=5432\n");
+    let out = st_show(
+        &env_temp.path,
+        &["--trust-keys", "trust.toml", "--env-file", "envport"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+
+    // An explicit --lockfile when no lockfile was recorded is not read
+    // and claims nothing.
+    let bare = st_fresh_temp();
+    st_write(&bare.path, "app.active", &v1);
+    st_write(&bare.path, "receipt.active", &receipt_v1);
+    st_key(&bare.path);
+    let out = st_record(&bare.path, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = st_show(
+        &bare.path,
+        &["--trust-keys", "trust.toml", "--lockfile", "missing.lock"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+}
+
+fn v2_doc() -> Vec<u8> {
+    std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0158-stale-state")
+            .join("document-v2.active"),
+    )
+    .expect("document-v2 payload")
+}
+
+fn state_show_staleness_lockfile_schema_subcases() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    st_write(dir, "app.active", &v1);
+    let receipt = st_make_receipt(
+        "schema {\n  version = \"1.0.0\"\n}\nport = 5432\n",
+        &[],
+        None,
+        "strict",
+    );
+    st_write(dir, "receipt.active", &receipt.bytes);
+    st_key(dir);
+    // Record the schema-versioned document.
+    st_write_str(dir, "active.lock", "lock-v1\n");
+    st_write_str(
+        dir,
+        "app.active",
+        "schema {\n  version = \"1.0.0\"\n}\nport = 5432\n",
+    );
+    let out = st_record(dir, &["--lockfile", "active.lock"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(dir, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["schema_version"]
+            .as_str()
+            .expect("schema"),
+        "1.0.0"
+    );
+    let lockfile_hash = head["applied"]["lockfile_hash"]
+        .as_str()
+        .expect("lockfile hash")
+        .to_string();
+    assert_eq!(lockfile_hash, st_sha256(b"lock-v1\n"));
+
+    // A changed schema_version is stale even when the value is
+    // unchanged; the document_hash object shows stored vs recomputed.
+    st_write_str(
+        dir,
+        "app.active",
+        "schema {\n  version = \"1.1.0\"\n}\nport = 5432\n",
+    );
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    assert_eq!(stale_json["lockfile"], serde_json::json!("verified"));
+    assert_ne!(
+        stale_json["document_hash"]["recomputed"],
+        stale_json["document_hash"]["stored"]
+    );
+
+    // Restore the document; edit the lockfile: lockfile-stale only.
+    st_write_str(
+        dir,
+        "app.active",
+        "schema {\n  version = \"1.0.0\"\n}\nport = 5432\n",
+    );
+    st_write_str(dir, "active.lock", "lock-v2\n");
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    assert!(
+        stale_json.get("document_hash").is_none(),
+        "lockfile-stale only carries no document_hash object: {stale_json}"
+    );
+    assert_eq!(
+        stale_json["lockfile"]["recomputed"]
+            .as_str()
+            .expect("recomputed"),
+        st_sha256(b"lock-v2\n")
+    );
+    assert_eq!(
+        stale_json["lockfile"]["stored"].as_str().expect("stored"),
+        lockfile_hash
+    );
+
+    // Both stale: both objects.
+    st_write(dir, "app.active", &v2_doc());
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert!(stale_json.get("document_hash").is_some());
+    assert!(stale_json["lockfile"].get("recomputed").is_some());
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    let require = st_show(dir, &["--trust-keys", "trust.toml", "--require-current"]);
+    assert_eq!(require.status.code(), Some(1));
+    assert_eq!(require.stdout, out.stdout);
+
+    // Explicit --lockfile hash-match wins over the stale stored
+    // lockfile: stale:false.
+    st_write_str(dir, "moved.lock", "lock-v1\n");
+    st_write_str(
+        dir,
+        "app.active",
+        "schema {\n  version = \"1.0.0\"\n}\nport = 5432\n",
+    );
+    let out = st_show(
+        dir,
+        &["--trust-keys", "trust.toml", "--lockfile", "moved.lock"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"verified\",\"stale\":false}\n".as_slice()
+    );
+
+    // A lockfile outside the document directory stores the canonical
+    // absolute path and show resolves it as-is.
+    let dir_doc = st_fresh_temp();
+    let dir_lock = st_fresh_temp();
+    let v1_doc = std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    st_write(&dir_doc.path, "app.active", &v1_doc);
+    let receipt = st_make_receipt("port = 5432\n", &[], None, "strict");
+    st_write(&dir_doc.path, "receipt.active", &receipt.bytes);
+    st_key(&dir_doc.path);
+    let outside_lock = dir_lock.path.join("outside.lock");
+    std::fs::write(&outside_lock, b"lock-v1\n").expect("outside lock");
+    let outside_lock_str = outside_lock.to_str().expect("utf8").to_string();
+    let out = st_record(&dir_doc.path, &["--lockfile", &outside_lock_str]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_doc.path, None);
+    assert_eq!(
+        head["applied"]["lockfile_path"]
+            .as_str()
+            .expect("stored path"),
+        std::fs::canonicalize(&outside_lock)
+            .expect("canonical lock")
+            .to_str()
+            .expect("utf8 canonical")
+    );
+    let out = st_show(&dir_doc.path, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"verified\",\"stale\":false}\n".as_slice()
+    );
+    std::fs::write(&outside_lock, b"lock-v2\n").expect("edit outside lock");
+    let out = st_show(&dir_doc.path, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    assert!(stale_json["lockfile"].get("recomputed").is_some());
+
+    // Absolute-under-document lockfile spelling stores the canonical
+    // relative remainder with '/' separators.
+    let dir_under = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_under.path);
+    std::fs::create_dir_all(dir_under.path.join("sub")).expect("sub dir");
+    std::fs::write(dir_under.path.join("sub/active.lock"), b"lock-v1\n").expect("sub lock");
+    let sub_lock_abs =
+        std::fs::canonicalize(dir_under.path.join("sub/active.lock")).expect("canonical sub lock");
+    let out = st_record(
+        &dir_under.path,
+        &["--lockfile", sub_lock_abs.to_str().expect("utf8")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_under.path, None);
+    assert_eq!(
+        head["applied"]["lockfile_path"].as_str().expect("path"),
+        "sub/active.lock"
+    );
+
+    // A `..` escape from the document directory stores the canonical
+    // absolute path, never a `../` spelling.
+    let parent_guard = st_fresh_temp();
+    let child = parent_guard.path.join("child");
+    std::fs::create_dir_all(&child).expect("child dir");
+    let v1_doc = std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        st_conformance_dir()
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(&child, "app.active", &v1_doc);
+    st_write(&child, "receipt.active", &receipt_v1);
+    st_key(&child);
+    std::fs::write(parent_guard.path.join("outside.lock"), b"lock-v1\n").expect("outside lock");
+    let out = st_run(
+        &child,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--lockfile",
+            "../outside.lock",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&child, None);
+    let stored_path = head["applied"]["lockfile_path"]
+        .as_str()
+        .expect("stored path")
+        .to_string();
+    assert!(
+        std::path::Path::new(&stored_path).is_absolute(),
+        "{stored_path}"
+    );
+    assert!(!stored_path.contains(".."), "{stored_path}");
+    assert_eq!(
+        stored_path,
+        std::fs::canonicalize(parent_guard.path.join("outside.lock"))
+            .expect("canonical outside")
+            .to_str()
+            .expect("utf8")
+    );
+
+    // A stored relative lockfile resolves against the DOCUMENT directory
+    // (not cwd, not the state directory), including from another cwd.
+    let docdir_guard = st_fresh_temp();
+    let docdir = &docdir_guard.path;
+    std::fs::create_dir_all(docdir.join("sub")).expect("sub");
+    st_write(&docdir.join("sub"), "app.active", &v1_doc);
+    std::fs::write(docdir.join("sub/active.lock"), b"lock-v1\n").expect("sub lock");
+    st_write(&docdir.join("sub"), "receipt.active", &receipt_v1);
+    st_key(docdir);
+    let out = st_run(
+        docdir,
+        &[
+            "state",
+            "record",
+            "sub/app.active",
+            "--receipt",
+            "sub/receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--lockfile",
+            "sub/active.lock",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(docdir, Some("sub/app.active.state"));
+    assert_eq!(
+        head["applied"]["lockfile_path"].as_str().expect("path"),
+        "active.lock",
+        "the stored lockfile path is relative to the document directory"
+    );
+    let out = st_run(
+        docdir,
+        &[
+            "state",
+            "show",
+            "sub/app.active",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"verified\",\"stale\":false}\n".as_slice()
+    );
+    std::fs::write(docdir.join("sub/active.lock"), b"lock-v2\n").expect("edit sub lock");
+    let out = st_run(
+        docdir,
+        &[
+            "state",
+            "show",
+            "sub/app.active",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    assert!(stale_json["lockfile"].get("recomputed").is_some());
+
+    // Show evaluates under the STORED mode, never the document's current
+    // mode marker: a post-record Data-mode declaration whose capabilities
+    // would refuse under Data mode still recomputes under stored config.
+    let dir_mode = st_fresh_temp();
+    let mode_env_doc = "port = env.PORT\n";
+    let mode_receipt = st_make_receipt(mode_env_doc, &[("PORT", "5432")], None, "strict");
+    st_write_str(&dir_mode.path, "app.active", mode_env_doc);
+    st_write(&dir_mode.path, "receipt.active", &mode_receipt.bytes);
+    st_write_str(&dir_mode.path, "env", "PORT=5432\n");
+    st_key(&dir_mode.path);
+    let out = st_record(&dir_mode.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    st_write_str(
+        &dir_mode.path,
+        "app.active",
+        "active_mode = \"data\"\nactive_capabilities = [\"evaluate\"]\nport = env.PORT\n",
+    );
+    let out = st_show(
+        &dir_mode.path,
+        &["--trust-keys", "trust.toml", "--env-file", "env"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(
+        stale_json["stale"],
+        serde_json::json!(true),
+        "the stored config mode governs evaluation: {stale_json}"
+    );
+    assert!(stale_json.get("document_hash").is_some());
+
+    // A non-regular lockfile (a FIFO) is refused without blocking the
+    // open: record gives the plain lockfile IO line and show reports
+    // lockfile-unreadable.
+    #[cfg(unix)]
+    {
+        let fifo_guard = st_fresh_temp();
+        let fifo_dir = &fifo_guard.path;
+        let _ = st_fixture_pair(fifo_dir);
+        let fifo = fifo_dir.join("active.lock");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if made {
+            let out = st_record(fifo_dir, &["--lockfile", "active.lock"]);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "Error: cannot read lockfile\n"
+            );
+            // A regular lockfile record, then swap in the FIFO: show is
+            // lockfile-unreadable without blocking.
+            std::fs::remove_file(&fifo).expect("remove fifo");
+            std::fs::write(&fifo, b"lock-v1\n").expect("regular lock");
+            let out = st_record(fifo_dir, &["--lockfile", "active.lock"]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::fs::remove_file(&fifo).expect("remove regular lock");
+            let remade = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if remade {
+                let out = st_show(fifo_dir, &["--trust-keys", "trust.toml"]);
+                assert_eq!(out.status.code(), Some(1));
+                assert_eq!(
+                    out.stdout,
+                    b"{\"reason\":\"lockfile-unreadable\",\"state\":\"unverifiable\"}\n".as_slice()
+                );
+            } else {
+                eprintln!("n/a: mkfifo is not available on this platform");
+            }
+        } else {
+            eprintln!("n/a: mkfifo is not available on this platform");
+        }
+    }
+}
+
+fn state_show_staleness_selector_subcases() {
+    // Stored profile null is NO-OVERRIDE: a post-record selector applies
+    // and the hash profile argument stays null.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    st_write_str(dir, "app.active", "port = 1\n");
+    let receipt = st_make_receipt("port = 1\n", &[], None, "strict");
+    st_write(dir, "receipt.active", &receipt.bytes);
+    st_key(dir);
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(dir, None);
+    assert!(
+        head["applied"]["evaluation"]["profile"].is_null(),
+        "a selector-free record stores profile null"
+    );
+    // Add a declared selector changing a value.
+    let changed = "active_profile = \"prod\"\nprofile \"prod\" { port = 9999 }\nport = 1\n";
+    st_write_str(dir, "app.active", changed);
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stale_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stale_json["stale"], serde_json::json!(true));
+    // The recomputed hash is the bound hash of the changed document under
+    // the stored tuple (strict budget, config mode, label strict, null
+    // selector) - i.e. prod applied, never suppressed.
+    let expected = st_make_receipt(changed, &[], None, "strict");
+    assert_eq!(
+        stale_json["document_hash"]["recomputed"]
+            .as_str()
+            .expect("hash"),
+        expected.result
+    );
+    assert_ne!(
+        stale_json["document_hash"]["recomputed"],
+        stale_json["document_hash"]["stored"]
+    );
+
+    // A failing profile (body errors) is document-unverifiable.
+    st_write_str(
+        dir,
+        "app.active",
+        "active_profile = \"prod\"\nprofile \"prod\" { port = 1 + \"x\" }\nport = 1\n",
+    );
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"document-unverifiable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("[Error]"),
+        "no error line accompanies the unverifiable JSON: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A stored non-null profile selector that the document no longer
+    // defines (the engine's W002 unknown-profile diagnostic under the
+    // stored override) is document-unverifiable too, even when the base
+    // tree would hash-match: never current/stale.
+    let dir_missing = st_fresh_temp();
+    let prod_doc = "active_profile = \"prod\"\nprofile \"prod\" { port = 1 }\nport = 1\n";
+    let prod_receipt = st_make_receipt(prod_doc, &[], Some("prod"), "strict");
+    st_write_str(&dir_missing.path, "app.active", prod_doc);
+    st_write(&dir_missing.path, "receipt.active", &prod_receipt.bytes);
+    st_key(&dir_missing.path);
+    let out = st_record(&dir_missing.path, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_missing.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["profile"],
+        serde_json::json!("prod"),
+        "the record stores the receipt's profile selector"
+    );
+    // Remove the prod profile while keeping the selector: the stored
+    // override "prod" no longer resolves, and the base value is
+    // unchanged, so a stale/current comparison would wrongly say current.
+    st_write_str(
+        &dir_missing.path,
+        "app.active",
+        "active_profile = \"prod\"\nport = 1\n",
+    );
+    let out = st_show(&dir_missing.path, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"document-unverifiable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+}
+
+fn state_show_staleness_warning_subcases() {
+    // A warning-emitting document shows current/stale with the warning on
+    // stderr before stdout JSON, stdout bytes unchanged; the same warning
+    // plus an evaluation failure shows document-unverifiable with the
+    // warning preceding it and no error line.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let warning_doc = "port = 1\nport = 1\n";
+    let receipt = st_make_receipt(warning_doc, &[], None, "strict");
+    st_write_str(dir, "app.active", warning_doc);
+    st_write(dir, "receipt.active", &receipt.bytes);
+    st_key(dir);
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record_lines = st_stderr_lines(&out);
+    assert_eq!(
+        st_line_codes(&record_lines)
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>(),
+        vec!["W011"],
+        "record success stderr carries the stored warnings: {record_lines:?}"
+    );
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = st_stderr_lines(&out);
+    assert_eq!(
+        st_line_codes(&lines)
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>(),
+        vec!["W011"],
+        "{lines:?}"
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    // Same warning plus an evaluation failure: document-unverifiable with
+    // the warning preceding it and no error line.
+    st_write_str(dir, "app.active", "port = 1\nport = 1\nbad = 1 + \"x\"\n");
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"document-unverifiable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    let lines = st_stderr_lines(&out);
+    let codes: Vec<String> = st_line_codes(&lines)
+        .into_iter()
+        .map(|(_, code)| code)
+        .collect();
+    assert_eq!(codes, vec!["W011"], "{lines:?}");
+    // The runtime seeds are available on a failing walk, so the warning
+    // is emitted in full (file/span and message), never suppressed to
+    // the bare marker.
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("duplicate key 'port'")),
+        "the warning keeps its real message: {lines:?}"
+    );
+}
+
+#[test]
+fn state_env_file_is_required_when_named() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let env_doc = "port = env.PORT\n";
+    let env_receipt = st_make_receipt(env_doc, &[("PORT", "5432")], None, "strict");
+    st_write_str(dir, "app.active", env_doc);
+    st_write(dir, "receipt.active", &env_receipt.bytes);
+    st_key(dir);
+
+    // Node::Env without --env-file is E042 (step 4).
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E042"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A matching env-file with an extra unread name records only the
+    // read name (read-vs-supplied).
+    st_write_str(dir, "env1", "PORT=5432\nEXTRA=unread\n");
+    let out = st_record(dir, &["--env-file", "env1"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(dir, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["PORT"])
+    );
+    // Show requires the supplied set to equal env_names exactly: the
+    // extra unread name is env-set-mismatch.
+    let out = st_show(dir, &["--trust-keys", "trust.toml", "--env-file", "env1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"env-set-mismatch\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    st_write_str(dir, "envport", "PORT=5432\n");
+    let out = st_show(
+        dir,
+        &["--trust-keys", "trust.toml", "--env-file", "envport"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+
+    // Folding: a lowercase env-file name folds to canonical uppercase.
+    let fresh = st_fresh_temp();
+    st_write_str(&fresh.path, "app.active", env_doc);
+    st_write(&fresh.path, "receipt.active", &env_receipt.bytes);
+    st_write_str(&fresh.path, "envfold", "port=5432\n");
+    st_key(&fresh.path);
+    let out = st_record(&fresh.path, &["--env-file", "envfold"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&fresh.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["PORT"]),
+        "the name folds by canonical_env_name"
+    );
+
+    // Missed lookup with a default: the missed name is in the read-set.
+    let missed_doc = "port = env.MISSING_PORT ?: 8080\n";
+    let missed_receipt = st_make_receipt(missed_doc, &[("OTHER", "unused")], None, "strict");
+    let dir_missed = st_fresh_temp();
+    st_write_str(&dir_missed.path, "app.active", missed_doc);
+    st_write(&dir_missed.path, "receipt.active", &missed_receipt.bytes);
+    st_write_str(&dir_missed.path, "env", "OTHER=unused\n");
+    st_key(&dir_missed.path);
+    let out = st_record(&dir_missed.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_missed.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["MISSING_PORT"]),
+        "a missed lookup that fell back to a default is recorded"
+    );
+
+    // Check-predicate env lookups: a lookup validation actually performs
+    // is recorded; a name present only in an unreached check predicate is
+    // not. A contract check runs only when its table instance exists.
+    let check_schema = "schema = { server = OneOf(Table { host = String, contract = Table { tls = Bool, check { on = env.CHK == \"yes\" } } }, Null) }";
+    let reached_doc =
+        format!("{check_schema}\nserver = {{ host = \"h\", tls = true }}\nport = env.PORT\n");
+    let reached_receipt = st_make_receipt(
+        &reached_doc,
+        &[("PORT", "5432"), ("CHK", "yes")],
+        None,
+        "strict",
+    );
+    let dir_reached = st_fresh_temp();
+    st_write_str(&dir_reached.path, "app.active", &reached_doc);
+    st_write(&dir_reached.path, "receipt.active", &reached_receipt.bytes);
+    st_write_str(&dir_reached.path, "env", "PORT=5432\nCHK=yes\n");
+    st_key(&dir_reached.path);
+    let out = st_record(&dir_reached.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_reached.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["CHK", "PORT"]),
+        "a check-predicate env lookup actually performed is recorded"
+    );
+
+    let undemanded_doc = format!("{check_schema}\nserver = null\nport = env.PORT\n");
+    let undemanded_receipt = st_make_receipt(
+        &undemanded_doc,
+        &[("PORT", "5432"), ("CHK", "yes")],
+        None,
+        "strict",
+    );
+    let dir_un = st_fresh_temp();
+    st_write_str(&dir_un.path, "app.active", &undemanded_doc);
+    st_write(&dir_un.path, "receipt.active", &undemanded_receipt.bytes);
+    st_write_str(&dir_un.path, "env", "PORT=5432\nCHK=yes\n");
+    st_key(&dir_un.path);
+    let out = st_record(&dir_un.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_un.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["PORT"]),
+        "an unreached check-predicate env node is excluded"
+    );
+
+    // Env-file grammar, valid spellings: comments, blank lines, CRLF,
+    // empty value, VALUE verbatim (=, #, spaces, no trailing trim, no
+    // quote processing).
+    let grammar_doc = "a = env.PORT\nb = env.EMPTY\nc = env.EQ\n";
+    let grammar_receipt = st_make_receipt(
+        grammar_doc,
+        &[("PORT", "5432"), ("EMPTY", ""), ("EQ", "a=b # c ")],
+        None,
+        "strict",
+    );
+    let dir_g = st_fresh_temp();
+    st_write_str(&dir_g.path, "app.active", grammar_doc);
+    st_write(&dir_g.path, "receipt.active", &grammar_receipt.bytes);
+    st_write(
+        &dir_g.path,
+        "env",
+        b"# comment\r\n\r\nPORT=5432\r\nEMPTY=\r\nEQ=a=b # c \r\n",
+    );
+    st_key(&dir_g.path);
+    let out = st_record(&dir_g.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_g.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["EMPTY", "EQ", "PORT"]),
+        "canonical uppercase sorted unique"
+    );
+
+    // Malformed env-file variants, each with the exact line-scoped error
+    // and the sentinel nowhere.
+    const SENTINEL: &str = "SECRETSENTINEL";
+    let malformed: Vec<(&str, Vec<u8>, usize)> = vec![
+        ("no-equals", format!("{SENTINEL} LINE\n").into_bytes(), 1),
+        ("bad-name", b"1BAD=x\n".to_vec(), 1),
+        ("dash-name", b"B-A-D=x\n".to_vec(), 1),
+        ("space-around-equals", b"PORT =5432\n".to_vec(), 1),
+        (
+            "nul-value",
+            format!("PORT=5432\nX=a\0{SENTINEL}\n").into_bytes(),
+            2,
+        ),
+        (
+            "nul-comment",
+            format!("#\0{SENTINEL}\nPORT=5432\n").into_bytes(),
+            1,
+        ),
+        (
+            "duplicate-folded",
+            format!("TOKEN=a\ntoken={SENTINEL}\n").into_bytes(),
+            2,
+        ),
+        (
+            "invalid-utf8",
+            {
+                let mut bytes = b"TOKEN=a\n".to_vec();
+                bytes.extend_from_slice(&[0xff, 0xfe]);
+                bytes.extend_from_slice(SENTINEL.as_bytes());
+                bytes.push(b'\n');
+                bytes
+            },
+            2,
+        ),
+    ];
+    for (name, bytes, line) in malformed {
+        let dir_m = st_fresh_temp();
+        st_write_str(&dir_m.path, "app.active", env_doc);
+        st_write(&dir_m.path, "receipt.active", &env_receipt.bytes);
+        st_write(&dir_m.path, "env", &bytes);
+        st_key(&dir_m.path);
+        // Record refuses before evaluation with the exact line.
+        let out = st_record(&dir_m.path, &["--env-file", "env"]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("Error: malformed env-file at line {line}\n"),
+            "{name}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains(SENTINEL),
+            "{name}: the sentinel must never be echoed"
+        );
+        assert!(
+            std::fs::symlink_metadata(dir_m.path.join("app.active.state")).is_err(),
+            "{name}: refused record must not write a head"
+        );
+        // Show is env-file-unreadable before env-set comparison, with the
+        // same detail line.
+        std::fs::copy(
+            dir.join("app.active.state"),
+            dir_m.path.join("app.active.state"),
+        )
+        .expect("copy head");
+        std::fs::copy(
+            dir.join("app.active.state.sig"),
+            dir_m.path.join("app.active.state.sig"),
+        )
+        .expect("copy sidecar");
+        std::fs::copy(dir.join("trust.toml"), dir_m.path.join("trust.toml")).expect("copy trust");
+        let out = st_show(
+            &dir_m.path,
+            &["--trust-keys", "trust.toml", "--env-file", "env"],
+        );
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert_eq!(
+            out.stdout,
+            b"{\"reason\":\"env-file-unreadable\",\"state\":\"unverifiable\"}\n".as_slice(),
+            "{name}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("Error: malformed env-file at line {line}\n")),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains(SENTINEL),
+            "{name}: the sentinel must never be echoed"
+        );
+    }
+
+    // BOM is line 1.
+    let dir_bom = st_fresh_temp();
+    st_write_str(&dir_bom.path, "app.active", env_doc);
+    st_write(&dir_bom.path, "receipt.active", &env_receipt.bytes);
+    st_write(&dir_bom.path, "env", b"\xEF\xBB\xBFPORT=5432\n");
+    st_key(&dir_bom.path);
+    let out = st_record(&dir_bom.path, &["--env-file", "env"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: malformed env-file at line 1\n"
+    );
+
+    // Oversize env-file (over the fixed side-input cap): malformed with
+    // no line suffix on record; env-file-unreadable with the same detail
+    // on show.
+    let dir_big = st_fresh_temp();
+    st_write_str(&dir_big.path, "app.active", env_doc);
+    st_write(&dir_big.path, "receipt.active", &env_receipt.bytes);
+    st_write_str(&dir_big.path, "env", "PORT=5432\n");
+    st_key(&dir_big.path);
+    let out = st_record(&dir_big.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut big_env = b"PORT=5432\n".to_vec();
+    big_env.resize(4 * 1024 * 1024 + 1, b'#');
+    st_write(&dir_big.path, "env", &big_env);
+    let out = st_record(&dir_big.path, &["--env-file", "env"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: malformed env-file\n"
+    );
+    let out = st_show(
+        &dir_big.path,
+        &["--trust-keys", "trust.toml", "--env-file", "env"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"env-file-unreadable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: malformed env-file\n"
+    );
+
+    // Unreadable env-file on record is the plain role line.
+    let dir_io = st_fresh_temp();
+    st_write_str(&dir_io.path, "app.active", env_doc);
+    st_write(&dir_io.path, "receipt.active", &env_receipt.bytes);
+    st_key(&dir_io.path);
+    let out = st_record(&dir_io.path, &["--env-file", "missing.env"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: cannot read env-file\n"
+    );
+
+    // Schema-default env lookups go through the walk's Node::Env arm and
+    // are recorded (the default expression is evaluated even when the
+    // field value is present).
+    let default_doc = "schema { name = String(default = env.DEF) }\nname = \"x\"\n";
+    let default_receipt = st_make_receipt(default_doc, &[("DEF", "hello")], None, "strict");
+    let dir_default = st_fresh_temp();
+    st_write_str(&dir_default.path, "app.active", default_doc);
+    st_write(&dir_default.path, "receipt.active", &default_receipt.bytes);
+    st_write_str(&dir_default.path, "env", "DEF=hello\n");
+    st_key(&dir_default.path);
+    let out = st_record(&dir_default.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_default.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!(["DEF"]),
+        "a schema-default env lookup is recorded"
+    );
+}
+
+// ------------------------------------------------------------------
+// Named tests: secret material, flag/authority precedence
+// ------------------------------------------------------------------
+
+#[test]
+fn state_never_emits_secret_material() {
+    // Relative source_name collapse: ./deploy/../deploy/app.active stores
+    // deploy/app.active; the state spelling stays as supplied.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    std::fs::create_dir_all(dir.join("deploy")).expect("deploy dir");
+    let receipt = st_make_receipt("s = secret(\"ab\")\n", &[], None, "strict");
+    st_write_str(&dir.join("deploy"), "app.active", "s = secret(\"ab\")\n");
+    st_write(dir, "receipt.active", &receipt.bytes);
+    st_key(dir);
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "./deploy/../deploy/app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"state\":\"./deploy/../deploy/app.active.state\"}\n".as_slice()
+    );
+    let head = st_head(dir, Some("deploy/app.active.state"));
+    assert_eq!(head["applied"]["source_name"], "deploy/app.active");
+    assert_eq!(
+        head["applier"]["path"],
+        "./deploy/../deploy/app.active.state"
+    );
+    assert!(dir.join("deploy/app.active.state.sig").is_file());
+
+    // a/ and b/ stay distinct.
+    for prefix in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(prefix)).expect("dir");
+        st_write_str(&dir.join(prefix), "app.active", "s = secret(\"ab\")\n");
+        let out = st_run(
+            dir,
+            &[
+                "state",
+                "record",
+                &format!("{prefix}/app.active"),
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+                "--allow-secret-hash",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let head = st_head(dir, Some(&format!("{prefix}/app.active.state")));
+        assert_eq!(
+            head["applied"]["source_name"],
+            format!("{prefix}/app.active")
+        );
+    }
+
+    // Absolute-under-cwd stores the remainder.
+    std::fs::create_dir_all(dir.join("sub")).expect("sub dir");
+    st_write_str(&dir.join("sub"), "app.active", "s = secret(\"ab\")\n");
+    let canonical_dir = std::fs::canonicalize(dir).expect("canonical dir");
+    let under = canonical_dir.join("sub").join("app.active");
+    let under_str = under.to_str().expect("utf8 path").to_string();
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            &under_str,
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let under_head = format!("{under_str}.state");
+    let head = st_head(dir, Some(&under_head));
+    assert_eq!(head["applied"]["source_name"], "sub/app.active");
+
+    // Absolute-outside-cwd stores the basename only.
+    let outside = st_fresh_temp();
+    std::fs::create_dir_all(outside.path.join("deep")).expect("outside dir");
+    st_write_str(
+        &outside.path.join("deep"),
+        "app.active",
+        "s = secret(\"ab\")\n",
+    );
+    let outside_doc =
+        std::fs::canonicalize(outside.path.join("deep/app.active")).expect("canonical outside");
+    let outside_str = outside_doc.to_str().expect("utf8").to_string();
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            &outside_str,
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outside_head = format!("{outside_str}.state");
+    let head = st_head(dir, Some(&outside_head));
+    assert_eq!(
+        head["applied"]["source_name"], "app.active",
+        "an absolute path outside cwd never stores its directory chain"
+    );
+
+    // A component equal to a material secret value is replaced whole.
+    let dir_eq = st_fresh_temp();
+    std::fs::create_dir_all(dir_eq.path.join("deploy")).expect("deploy");
+    let receipt_eq = st_make_receipt("s = secret(\"deploy\")\n", &[], None, "strict");
+    st_write_str(
+        &dir_eq.path.join("deploy"),
+        "app.active",
+        "s = secret(\"deploy\")\n",
+    );
+    st_write(&dir_eq.path, "receipt.active", &receipt_eq.bytes);
+    st_key(&dir_eq.path);
+    let out = st_run(
+        &dir_eq.path,
+        &[
+            "state",
+            "record",
+            "deploy/app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_eq.path, Some("deploy/app.active.state"));
+    assert_eq!(head["applied"]["source_name"], "***SECRET***/app.active");
+
+    // Embedded short arm: secret ab material, document xabx.active stores
+    // source_name exactly ***SECRET***; the whole component is replaced
+    // and the .active suffix is retained nowhere.
+    let dir_short = st_fresh_temp();
+    st_write_str(&dir_short.path, "xabx.active", "s = secret(\"ab\")\n");
+    st_write(&dir_short.path, "receipt.active", &receipt.bytes);
+    st_key(&dir_short.path);
+    let out = st_run(
+        &dir_short.path,
+        &[
+            "state",
+            "record",
+            "xabx.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+            "--state",
+            "s.state",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let short_text =
+        String::from_utf8_lossy(&std::fs::read(dir_short.path.join("s.state")).expect("head"))
+            .into_owned();
+    let short_head: serde_json::Value = serde_json::from_str(&short_text).expect("json");
+    assert_eq!(short_head["applied"]["source_name"], "***SECRET***");
+    assert_eq!(short_head["applier"]["path"], "s.state");
+    assert!(
+        !short_text.contains("xabx"),
+        "the secret-bearing document component is retained nowhere: {short_text}"
+    );
+    assert!(
+        !short_text.contains(".active"),
+        "the .active suffix is retained nowhere: {short_text}"
+    );
+
+    // Whole-string material hit (contains '/') wins over per-component
+    // redaction.
+    let dir_whole = st_fresh_temp();
+    std::fs::create_dir_all(dir_whole.path.join("a")).expect("a dir");
+    let receipt_whole = st_make_receipt("s = secret(\"a/b\")\n", &[], None, "strict");
+    st_write_str(
+        &dir_whole.path.join("a"),
+        "b.active",
+        "s = secret(\"a/b\")\n",
+    );
+    st_write(&dir_whole.path, "receipt.active", &receipt_whole.bytes);
+    st_key(&dir_whole.path);
+    let out = st_run(
+        &dir_whole.path,
+        &[
+            "state",
+            "record",
+            "a/b.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_whole.path, Some("a/b.active.state"));
+    assert_eq!(head["applied"]["source_name"], "***SECRET***");
+
+    // The secret value itself is never emitted to stdout, stderr, the
+    // head, the sidecar, the lock file, or show's streams.
+    const SENTINEL: &str = "SECRET-SENTINEL-9f3a";
+    let dir_emit = st_fresh_temp();
+    let emit_doc = format!("token = secret(\"{SENTINEL}\")\n");
+    let receipt_emit = st_make_receipt(&emit_doc, &[], None, "strict");
+    st_write_str(&dir_emit.path, "app.active", &emit_doc);
+    st_write(&dir_emit.path, "receipt.active", &receipt_emit.bytes);
+    st_key(&dir_emit.path);
+    let out = st_record(&dir_emit.path, &["--allow-secret-hash"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!st_contains_bytes(&out.stdout, SENTINEL.as_bytes()));
+    assert!(!st_contains_bytes(&out.stderr, SENTINEL.as_bytes()));
+    let head_bytes = std::fs::read(dir_emit.path.join("app.active.state")).expect("head");
+    assert!(!st_contains_bytes(&head_bytes, SENTINEL.as_bytes()));
+    let sidecar_bytes = std::fs::read(dir_emit.path.join("app.active.state.sig")).expect("sidecar");
+    assert!(!st_contains_bytes(&sidecar_bytes, SENTINEL.as_bytes()));
+    let head: serde_json::Value = serde_json::from_slice(&head_bytes).expect("json");
+    assert_eq!(head["secret_hash_allowed"], serde_json::json!(true));
+    let out = st_show(&dir_emit.path, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    assert!(!st_contains_bytes(&out.stdout, SENTINEL.as_bytes()));
+    assert!(!st_contains_bytes(&out.stderr, SENTINEL.as_bytes()));
+
+    // Windows root-relative and drive-relative spellings under cwd store
+    // the remainder only, never the drive-relative chain.
+    #[cfg(windows)]
+    {
+        let dir_win = st_fresh_temp();
+        std::fs::create_dir_all(dir_win.path.join("sub")).expect("sub");
+        st_write_str(
+            &dir_win.path.join("sub"),
+            "app.active",
+            "s = secret(\"ab\")\n",
+        );
+        st_write_str(&dir_win.path, "app.active", "s = secret(\"ab\")\n");
+        st_write(&dir_win.path, "receipt.active", &receipt.bytes);
+        st_key(&dir_win.path);
+        let canonical = std::fs::canonicalize(&dir_win.path).expect("canonical");
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        let rest = canonical_text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canonical_text);
+        // Derive the drive prefix from this host's temp directory: the
+        // temp tree is not guaranteed to sit on C:.
+        let drive = rest
+            .get(..2)
+            .filter(|prefix| prefix.ends_with(':'))
+            .expect("drive prefix");
+        let rest = &rest[2..];
+        // `rest` starts with the root separator: a root-relative spelling
+        // is `\...` (no drive); a drive-absolute spelling keeps the drive.
+        let root_relative = format!("{rest}\\sub\\app.active");
+        let drive_absolute = format!("{drive}{rest}\\sub\\app.active");
+        let drive_relative = format!("{drive}sub\\app.active");
+        let bare_relative = format!("{drive}app.active");
+        for (name, spelling, expected) in [
+            ("root-relative", root_relative.as_str(), "sub/app.active"),
+            ("drive-absolute", drive_absolute.as_str(), "sub/app.active"),
+            ("drive-relative", drive_relative.as_str(), "sub/app.active"),
+            ("bare-relative", bare_relative.as_str(), "app.active"),
+        ] {
+            let out = st_run(
+                &dir_win.path,
+                &[
+                    "state",
+                    "record",
+                    spelling,
+                    "--receipt",
+                    "receipt.active",
+                    "--key",
+                    "fixture.secret",
+                    "--kid",
+                    STATE_KID,
+                    "--allow-secret-hash",
+                    "--state",
+                    &format!("win-{name}.state"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let head = st_head(&dir_win.path, Some(&format!("win-{name}.state")));
+            assert_eq!(
+                head["applied"]["source_name"], expected,
+                "{name}: {spelling}"
+            );
+        }
+        // Outside-cwd arms: every absolute-class spelling resolving to a
+        // document outside the record cwd stores the basename only.
+        let dir_out = st_fresh_temp();
+        st_write_str(&dir_out.path, "app.active", "s = secret(\"ab\")\n");
+        let out_canonical = std::fs::canonicalize(&dir_out.path).expect("canonical out");
+        let out_text = out_canonical.to_string_lossy().into_owned();
+        let out_rest = out_text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&out_text)
+            .to_string();
+        let out_drive = out_rest
+            .get(..2)
+            .filter(|prefix| prefix.ends_with(':'))
+            .expect("drive prefix");
+        let out_no_drive = &out_rest[2..];
+        let out_leaf = dir_out
+            .path
+            .file_name()
+            .expect("out leaf")
+            .to_string_lossy()
+            .into_owned();
+        let outside_root_relative = format!("{out_no_drive}\\app.active");
+        let outside_drive_absolute = format!("{out_rest}\\app.active");
+        let outside_drive_relative = format!("{out_drive}..\\{out_leaf}\\app.active");
+        for (name, spelling) in [
+            ("outside-root-relative", outside_root_relative.as_str()),
+            ("outside-drive-absolute", outside_drive_absolute.as_str()),
+            ("outside-drive-relative", outside_drive_relative.as_str()),
+        ] {
+            let out = st_run(
+                &dir_win.path,
+                &[
+                    "state",
+                    "record",
+                    spelling,
+                    "--receipt",
+                    "receipt.active",
+                    "--key",
+                    "fixture.secret",
+                    "--kid",
+                    STATE_KID,
+                    "--allow-secret-hash",
+                    "--state",
+                    &format!("win-{name}.state"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let head = st_head(&dir_win.path, Some(&format!("win-{name}.state")));
+            assert_eq!(
+                head["applied"]["source_name"], "app.active",
+                "{name}: {spelling}"
+            );
+        }
+        // NTFS ordinal ignore-case: `straße` and `STRASSE` are distinct
+        // directories (the 1:1 upcase table never expands ß to SS), so a
+        // document under STRASSE is outside a cwd under straße and stores
+        // the basename only, never the leaked `bob` chain.
+        let case_root = st_fresh_temp();
+        let cwd_dir = case_root.path.join("stra\u{00df}e");
+        let outside_dir = case_root.path.join("STRASSE").join("bob");
+        if std::fs::create_dir_all(&cwd_dir).is_ok()
+            && std::fs::create_dir_all(&outside_dir).is_ok()
+        {
+            st_write_str(&outside_dir, "app.active", "s = secret(\"ab\")\n");
+            st_write(&cwd_dir, "receipt.active", &receipt.bytes);
+            st_key(&cwd_dir);
+            let spelling = format!("{}\\app.active", outside_dir.to_string_lossy());
+            let out = st_run(
+                &cwd_dir,
+                &[
+                    "state",
+                    "record",
+                    &spelling,
+                    "--receipt",
+                    "receipt.active",
+                    "--key",
+                    "fixture.secret",
+                    "--kid",
+                    STATE_KID,
+                    "--allow-secret-hash",
+                    "--state",
+                    "win-ordinal.state",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "ordinal collision arm: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let head = st_head(&cwd_dir, Some("win-ordinal.state"));
+            assert_eq!(
+                head["applied"]["source_name"], "app.active",
+                "a distinct STRASSE directory outside cwd stores the basename only"
+            );
+        } else {
+            eprintln!(
+                "n/a: filesystem equates straße and STRASSE; cannot stage the ordinal case arm"
+            );
+        }
+
+        // A UNC document spelling needs a reachable share hosting the
+        // fixture, and a bare `X:` drive-relative names the per-drive
+        // cwd itself (inherently under cwd); both classes are covered by
+        // the pure source_name_from_canonical unit assertions instead.
+        eprintln!(
+            "n/a: UNC outside-cwd record arm needs a reachable share hosting the fixture; \
+             bare drive-relative outside-cwd names the per-drive cwd itself (pure unit assertions cover both)"
+        );
+    }
+
+    // Planted-secret malformed env-file sub-cases: the sentinel never
+    // reaches stdout, stderr, the state, or the sidecar.
+    let env_doc = "port = env.PORT\n";
+    let env_receipt = st_make_receipt(env_doc, &[("PORT", "5432")], None, "strict");
+    let planted: Vec<(&str, Vec<u8>, usize)> = vec![
+        (
+            "malformed-line",
+            format!("{SENTINEL} LINE\n").into_bytes(),
+            1,
+        ),
+        (
+            "duplicate-name",
+            format!("TOKEN=a\ntoken={SENTINEL}\n").into_bytes(),
+            2,
+        ),
+        (
+            "invalid-utf8",
+            {
+                let mut bytes = b"TOKEN=a\n".to_vec();
+                bytes.extend_from_slice(&[0xff, 0xfe]);
+                bytes.extend_from_slice(SENTINEL.as_bytes());
+                bytes.push(b'\n');
+                bytes
+            },
+            2,
+        ),
+    ];
+    for (name, bytes, line) in planted {
+        let dir_p = st_fresh_temp();
+        st_write_str(&dir_p.path, "app.active", env_doc);
+        st_write(&dir_p.path, "receipt.active", &env_receipt.bytes);
+        st_write(&dir_p.path, "env", &bytes);
+        st_key(&dir_p.path);
+        let out = st_record(&dir_p.path, &["--env-file", "env"]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(!st_contains_bytes(&out.stdout, SENTINEL.as_bytes()));
+        assert!(!st_contains_bytes(&out.stderr, SENTINEL.as_bytes()));
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("Error: malformed env-file at line {line}\n")),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            std::fs::symlink_metadata(dir_p.path.join("app.active.state")).is_err(),
+            "{name}"
+        );
+        assert!(
+            std::fs::symlink_metadata(dir_p.path.join("app.active.state.sig")).is_err(),
+            "{name}"
+        );
+    }
+
+    // Default state spelling follows the state-path ruling (stdout and
+    // applier.path keep the supplied document-derived spelling) while
+    // source_name is the redacted marker.
+    let dir_default_spelling = st_fresh_temp();
+    st_write_str(
+        &dir_default_spelling.path,
+        "xabx.active",
+        "s = secret(\"ab\")\n",
+    );
+    st_write(&dir_default_spelling.path, "receipt.active", &receipt.bytes);
+    st_key(&dir_default_spelling.path);
+    let out = st_run(
+        &dir_default_spelling.path,
+        &[
+            "state",
+            "record",
+            "xabx.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--allow-secret-hash",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"state\":\"xabx.active.state\"}\n".as_slice()
+    );
+    let head = st_head(&dir_default_spelling.path, Some("xabx.active.state"));
+    assert_eq!(head["applied"]["source_name"], "***SECRET***");
+    assert_eq!(head["applier"]["path"], "xabx.active.state");
+
+    // An Active-syntax receipt for a tainted document records: the
+    // receipt parse does not apply the receiver's envelope taint
+    // post-check (record verifies the claim against the document).
+    let active_secret_doc = format!("token = secret(\"{SENTINEL}\")\n");
+    let active_secret_receipt = st_make_receipt(&active_secret_doc, &[], None, "strict");
+    let active_receipt_text = format!(
+        "envelope = {{\n  version = \"2.0.0\",\n  profile = \"strict\",\n  tainted = true,\n  payload = {{ token = \"***SECRET***\" }},\n  result = \"{}\",\n  receipt = {{\n    outcome = \"clean\",\n    result = \"{}\",\n    mode = \"config\",\n    budget = {{ nodes = 100000, depth = 256, array_len = 100000, keys = 100000, wall_ms = 100, value_size = 10000000, total_size = 100000000 }}\n  }}\n}}\n",
+        active_secret_receipt.result, active_secret_receipt.result
+    );
+    let dir_active_receipt = st_fresh_temp();
+    st_write_str(&dir_active_receipt.path, "app.active", &active_secret_doc);
+    st_write_str(
+        &dir_active_receipt.path,
+        "receipt.active",
+        &active_receipt_text,
+    );
+    st_key(&dir_active_receipt.path);
+    let out = st_record(&dir_active_receipt.path, &["--allow-secret-hash"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_active_receipt.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["tainted"],
+        serde_json::json!(true)
+    );
+    assert!(!st_contains_bytes(&out.stdout, SENTINEL.as_bytes()));
+    assert!(!st_contains_bytes(&out.stderr, SENTINEL.as_bytes()));
+}
+
+#[test]
+fn state_secret_allowed_records_flag() {
+    let conformance = st_conformance_dir();
+    let secret_doc = std::fs::read(
+        conformance
+            .join("state")
+            .join("0159-secret-state")
+            .join("document-secret.active"),
+    )
+    .expect("document-secret payload");
+    let secret_receipt = std::fs::read(
+        conformance
+            .join("state")
+            .join("0159-secret-state")
+            .join("receipt-secret.active"),
+    )
+    .expect("receipt-secret payload");
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+
+    let record_caps = |dir: &std::path::Path, caps: &[&str], extra: &[&str]| {
+        let mut args: Vec<&str> = vec![
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ];
+        for cap in caps {
+            args.push("--capability");
+            args.push(cap);
+        }
+        args.extend_from_slice(extra);
+        st_run(dir, &args)
+    };
+
+    // Literal-secret document + matching receipt, no --env-file:
+    // without read-secrets AND without --allow-secret-hash the gate is
+    // E049 naming read-secrets, creating nothing.
+    let dir = st_fresh_temp();
+    st_write(&dir.path, "app.active", &secret_doc);
+    st_write(&dir.path, "receipt.active", &secret_receipt);
+    st_key(&dir.path);
+    let out = record_caps(&dir.path, &["evaluate", "apply", "sign"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("read-secrets"),
+        "missing read-secrets must refuse E049 naming read-secrets, got {stderr}"
+    );
+    assert!(
+        !stderr.contains("E042"),
+        "the gate beats the secret-bearing E042: {stderr}"
+    );
+    for name in [
+        "app.active.state",
+        "app.active.state.sig",
+        "app.active.state.1",
+    ] {
+        assert!(
+            std::fs::symlink_metadata(dir.path.join(name)).is_err(),
+            "refused record created {name}"
+        );
+    }
+
+    // With read-secrets but without the flag: E042 as 0159 pins.
+    let out = st_record(&dir.path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    assert!(std::fs::symlink_metadata(dir.path.join("app.active.state")).is_err());
+
+    // With read-secrets plus the flag: secret_hash_allowed:true.
+    let out = st_record(&dir.path, &["--allow-secret-hash"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir.path, None);
+    assert_eq!(head["secret_hash_allowed"], serde_json::json!(true));
+    assert_eq!(
+        head["applied"]["evaluation"]["tainted"],
+        serde_json::json!(true)
+    );
+    let out = st_show(&dir.path, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    // Show without read-secrets refuses E049 at step (8) after trust
+    // passes.
+    let out = st_run(
+        &dir.path,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--trust-keys",
+            "trust.toml",
+            "--capability",
+            "inspect",
+            "--capability",
+            "evaluate",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("read-secrets"),
+        "{stderr}"
+    );
+
+    // --allow-secret-hash on a non-secret document records false.
+    let dir_plain = st_fresh_temp();
+    st_write(&dir_plain.path, "app.active", &v1);
+    st_write(&dir_plain.path, "receipt.active", &receipt_v1);
+    st_key(&dir_plain.path);
+    let out = st_record(&dir_plain.path, &["--allow-secret-hash"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_plain.path, None);
+    assert_eq!(head["secret_hash_allowed"], serde_json::json!(false));
+
+    // Secret-bearing record with unreadable --env-file and unreadable
+    // --key: without read-secrets the E049 gate proves neither file was
+    // read; with read-secrets the (3b) --key IO error comes first.
+    let dir_io = st_fresh_temp();
+    st_write(&dir_io.path, "app.active", &secret_doc);
+    st_write(&dir_io.path, "receipt.active", &secret_receipt);
+    st_key(&dir_io.path);
+    std::fs::remove_file(dir_io.path.join("fixture.secret")).expect("remove key");
+    let out = record_caps(
+        &dir_io.path,
+        &["evaluate", "apply", "sign"],
+        &["--env-file", "missing.env"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("read-secrets"),
+        "{stderr}"
+    );
+    let out = record_caps(
+        &dir_io.path,
+        &["evaluate", "apply", "sign", "read-secrets"],
+        &["--env-file", "missing.env"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: cannot read key\n",
+        "with read-secrets the (3b) key read comes first"
+    );
+    // A readable --key holding invalid UTF-8 is a malformed key, not an
+    // IO refusal.
+    std::fs::write(dir_io.path.join("fixture.secret"), [0xff, 0xfe]).expect("non-utf8 key");
+    let out = record_caps(
+        &dir_io.path,
+        &["evaluate", "apply", "sign", "read-secrets"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: malformed key\n",
+        "a non-UTF-8 key file is malformed, not unreadable"
+    );
+    // A readable --key over the fixed side-input cap is malformed too,
+    // never an IO refusal.
+    std::fs::write(
+        dir_io.path.join("fixture.secret"),
+        vec![b'a'; 4 * 1024 * 1024 + 1],
+    )
+    .expect("oversize key");
+    let out = record_caps(
+        &dir_io.path,
+        &["evaluate", "apply", "sign", "read-secrets"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: malformed key\n",
+        "an oversized key file is malformed, not unreadable"
+    );
+
+    // An env-bearing (non-secret) document without read-secrets refuses
+    // E049 at the gate before any env-file read.
+    let dir_env = st_fresh_temp();
+    let env_doc = "port = env.PORT\n";
+    let env_receipt = st_make_receipt(env_doc, &[("PORT", "5432")], None, "strict");
+    st_write_str(&dir_env.path, "app.active", env_doc);
+    st_write(&dir_env.path, "receipt.active", &env_receipt.bytes);
+    st_key(&dir_env.path);
+    let out = record_caps(
+        &dir_env.path,
+        &["evaluate", "apply", "sign"],
+        &["--env-file", "missing.env"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("read-secrets"),
+        "{stderr}"
+    );
+
+    // A tainted envelope claim on a non-secret document gates too:
+    // without read-secrets E049, with read-secrets E035 mismatch.
+    let dir_taint = st_fresh_temp();
+    st_write(&dir_taint.path, "app.active", &v1);
+    let mut tainted_receipt: serde_json::Value = serde_json::from_slice(&receipt_v1).expect("json");
+    tainted_receipt["tainted"] = serde_json::json!(true);
+    st_write(
+        &dir_taint.path,
+        "receipt.active",
+        &serde_json::to_vec_pretty(&tainted_receipt).expect("bytes"),
+    );
+    st_key(&dir_taint.path);
+    let out = record_caps(&dir_taint.path, &["evaluate", "apply", "sign"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E049"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = st_record(&dir_taint.path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E035"]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn state_show_authority_split_and_read_secrets_precedence() {
+    let conformance = st_conformance_dir();
+    let secret_doc = std::fs::read(
+        conformance
+            .join("state")
+            .join("0159-secret-state")
+            .join("document-secret.active"),
+    )
+    .expect("document-secret payload");
+    let secret_receipt = std::fs::read(
+        conformance
+            .join("state")
+            .join("0159-secret-state")
+            .join("receipt-secret.active"),
+    )
+    .expect("receipt-secret payload");
+
+    // Record authorities: missing evaluate, then apply, then sign - each
+    // E049 before any file read (document and receipt are absent here).
+    let dir = st_fresh_temp();
+    for (caps, missing) in [
+        (vec!["apply", "sign"], "evaluate"),
+        (vec!["evaluate", "sign"], "apply"),
+        (vec!["evaluate", "apply"], "sign"),
+    ] {
+        let mut args: Vec<&str> = vec![
+            "state",
+            "record",
+            "missing.active",
+            "--receipt",
+            "missing.receipt",
+            "--key",
+            "missing.key",
+            "--kid",
+            STATE_KID,
+        ];
+        for cap in &caps {
+            args.push("--capability");
+            args.push(cap);
+        }
+        let out = st_run(&dir.path, &args);
+        assert_eq!(out.status.code(), Some(1), "missing {missing}");
+        assert!(out.stdout.is_empty(), "missing {missing}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[Error] E049:") && stderr.contains(missing),
+            "missing {missing}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("cannot read"),
+            "authority must precede any file read: {stderr}"
+        );
+    }
+
+    // Show authorities: inspect then evaluate, both before any file read.
+    for (caps, missing) in [
+        (vec!["inspect"], "evaluate"),
+        (vec!["evaluate"], "inspect"),
+        (vec!["apply"], "inspect"),
+    ] {
+        let mut args: Vec<&str> = vec!["state", "show", "missing.active"];
+        for cap in &caps {
+            args.push("--capability");
+            args.push(cap);
+        }
+        let out = st_run(&dir.path, &args);
+        assert_eq!(out.status.code(), Some(1), "show missing {missing}");
+        assert!(out.stdout.is_empty(), "show missing {missing}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[Error] E049:") && stderr.contains(missing),
+            "show missing {missing}: {stderr}"
+        );
+    }
+    // Both authorities held and no --trust-keys: no-trust-keys JSON.
+    let out = st_run(
+        &dir.path,
+        &[
+            "state",
+            "show",
+            "missing.active",
+            "--capability",
+            "inspect",
+            "--capability",
+            "evaluate",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"no-trust-keys\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+
+    // Tainted state (secret document): trust failures beat read-secrets.
+    let dir_s = st_fresh_temp();
+    st_write(&dir_s.path, "app.active", &secret_doc);
+    st_write(&dir_s.path, "receipt.active", &secret_receipt);
+    st_key(&dir_s.path);
+    let out = st_record(&dir_s.path, &["--allow-secret-hash"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let show_no_rs = |extra: &[&str]| {
+        let mut args: Vec<&str> = vec![
+            "state",
+            "show",
+            "app.active",
+            "--capability",
+            "inspect",
+            "--capability",
+            "evaluate",
+        ];
+        args.extend_from_slice(extra);
+        st_run(&dir_s.path, &args)
+    };
+    // (1) no trust keys beats read-secrets.
+    let out = show_no_rs(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"no-trust-keys\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    // (2) malformed trust file E032 beats read-secrets.
+    st_write_str(&dir_s.path, "bad-trust.toml", "not toml [[[");
+    let out = show_no_rs(&["--trust-keys", "bad-trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    // (3) missing sidecar E032 beats read-secrets.
+    std::fs::rename(
+        dir_s.path.join("app.active.state.sig"),
+        dir_s.path.join("held.sig"),
+    )
+    .expect("hide sidecar");
+    let out = show_no_rs(&["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    std::fs::rename(
+        dir_s.path.join("held.sig"),
+        dir_s.path.join("app.active.state.sig"),
+    )
+    .expect("restore sidecar");
+    // (3) revoked kid E038 beats read-secrets.
+    let public = std::fs::read_to_string(dir_s.path.join("fixture.public")).expect("public");
+    st_write_str(
+        &dir_s.path,
+        "revoked.toml",
+        &format!(
+            "revoked = [\"{STATE_KID}\"]\n[[keys]]\nid = \"{STATE_KID}\"\npublic = \"{public}\"\n"
+        ),
+    );
+    let out = show_no_rs(&["--trust-keys", "revoked.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E038"]));
+    // (3) unknown kid E032 beats read-secrets.
+    st_write_str(
+        &dir_s.path,
+        "other.toml",
+        &format!("[[keys]]\nid = \"other-kid\"\npublic = \"{public}\"\n"),
+    );
+    let out = show_no_rs(&["--trust-keys", "other.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    // (3) role-carrying sidecar E039 beats read-secrets.
+    let sidecar_text =
+        std::fs::read_to_string(dir_s.path.join("app.active.state.sig")).expect("sidecar");
+    st_write_str(
+        &dir_s.path,
+        "app.active.state.sig",
+        &format!("role = \"overlay\"\n{sidecar_text}"),
+    );
+    let out = show_no_rs(&["--trust-keys", "trust.toml"]);
+    assert_eq_code(&out, "E039");
+    st_write_str(&dir_s.path, "app.active.state.sig", &sidecar_text);
+    // (5) bound path mismatch E039 beats read-secrets: copied state under
+    // another name with its sidecar.
+    std::fs::copy(
+        dir_s.path.join("app.active.state"),
+        dir_s.path.join("copy.state"),
+    )
+    .expect("copy head");
+    std::fs::copy(
+        dir_s.path.join("app.active.state.sig"),
+        dir_s.path.join("copy.state.sig"),
+    )
+    .expect("copy sidecar");
+    let out = show_no_rs(&["--state", "copy.state", "--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+    // (7) state-version-unknown beats read-secrets (tainted head). The
+    // forged head keeps applier.path == app.active.state and is re-signed
+    // so steps (3)-(5) pass and show reaches step (7).
+    let original_head = std::fs::read(dir_s.path.join("app.active.state")).expect("head");
+    let original_sidecar = std::fs::read(dir_s.path.join("app.active.state.sig")).expect("sidecar");
+    let head_text = String::from_utf8(original_head.clone()).expect("utf8 head");
+    let forged = head_text.replacen("\"state_version\":2", "\"state_version\":3", 1);
+    assert_ne!(forged, head_text);
+    st_write_str(&dir_s.path, "app.active.state", &forged);
+    st_resign(&dir_s.path, None, STATE_KID, &[]);
+    let out = show_no_rs(&["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"state-version-unknown\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    std::fs::write(dir_s.path.join("app.active.state"), &original_head).expect("restore head");
+    std::fs::write(dir_s.path.join("app.active.state.sig"), &original_sidecar)
+        .expect("restore sidecar");
+    // Trust passes then read-secrets E049, even with the document missing.
+    let out = show_no_rs(&["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("read-secrets"),
+        "{stderr}"
+    );
+    // With read-secrets held: current.
+    let out = st_show(&dir_s.path, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    // Missing document after trust passes and read-secrets held:
+    // document-unverifiable (9c).
+    std::fs::rename(
+        dir_s.path.join("app.active"),
+        dir_s.path.join("held.active"),
+    )
+    .expect("hide document");
+    let out = st_show(&dir_s.path, &["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"document-unverifiable\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+    // Missing document and no read-secrets: still E049 before evaluation.
+    let out = show_no_rs(&["--trust-keys", "trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E049"]));
+
+    // (6) chain-missing beats read-secrets: a tainted gen-2 head whose
+    // predecessor archive is missing reports chain-missing without
+    // requiring read-secrets.
+    let dir_c = st_fresh_temp();
+    st_write(&dir_c.path, "app.active", &secret_doc);
+    st_write(&dir_c.path, "receipt.active", &secret_receipt);
+    st_key(&dir_c.path);
+    for _ in 0..2 {
+        let out = st_record(&dir_c.path, &["--allow-secret-hash"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_file(dir_c.path.join("app.active.state.1")).expect("remove archive");
+    let out = st_run(
+        &dir_c.path,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--trust-keys",
+            "trust.toml",
+            "--capability",
+            "inspect",
+            "--capability",
+            "evaluate",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        out.stdout,
+        b"{\"reason\":\"chain-missing\",\"state\":\"unverifiable\"}\n".as_slice()
+    );
+
+    // The evaluation engine runs with all ordinary capabilities: a head
+    // whose env_names is empty and tainted is false needs no
+    // read-secrets at step (8), so show with inspect+evaluate only
+    // recomputes and reports current even when the document carries an
+    // unreached Node::Env (the unselected contract check branch).
+    let dir_unreached = st_fresh_temp();
+    let unreached_doc = "schema = { server = OneOf(Table { host = String, contract = Table { tls = Bool, check { on = env.CHK == \"yes\" } } }, Null) }\nserver = null\nport = 1\n";
+    let unreached_receipt = st_make_receipt(unreached_doc, &[("CHK", "yes")], None, "strict");
+    st_write_str(&dir_unreached.path, "app.active", unreached_doc);
+    st_write(
+        &dir_unreached.path,
+        "receipt.active",
+        &unreached_receipt.bytes,
+    );
+    st_write_str(&dir_unreached.path, "env", "CHK=yes\n");
+    st_key(&dir_unreached.path);
+    let out = st_record(&dir_unreached.path, &["--env-file", "env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = st_head(&dir_unreached.path, None);
+    assert_eq!(
+        head["applied"]["evaluation"]["env_names"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        head["applied"]["evaluation"]["tainted"],
+        serde_json::json!(false)
+    );
+    let out = st_run(
+        &dir_unreached.path,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--trust-keys",
+            "trust.toml",
+            "--capability",
+            "inspect",
+            "--capability",
+            "evaluate",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+
+    // Record evaluation also runs with all ordinary capabilities: a
+    // Data-mode envelope document declaring the authority capabilities
+    // evaluate+inspect records under the narrowed record authorities
+    // evaluate/apply/sign (the declared set is a subset of the engine's
+    // ordinary set, though not of held).
+    let dir_data = st_fresh_temp();
+    let inner_payload = active_core::ir::Value::Table(
+        [("port".to_string(), active_core::ir::Value::Int(1))]
+            .into_iter()
+            .collect(),
+    );
+    let inner_result = active_core::envelope::bound_content_hash(
+        &inner_payload,
+        None,
+        None,
+        &active_core::eval::Budget::strict(),
+        active_core::ir::Mode::Data,
+        Some("strict"),
+        false,
+    );
+    let data_doc = format!(
+        "active_mode = \"data\"\nenvelope = {{\n  version = \"2.0.0\",\n  profile = \"strict\",\n  capabilities = [\"evaluate\", \"inspect\"],\n  tainted = false,\n  payload = {{ port = 1 }},\n  result = \"{}\",\n  receipt = {{\n    outcome = \"clean\",\n    attenuation = {{ from = [\"evaluate\", \"inspect\"], to = [\"evaluate\", \"inspect\"], by = \"local\" }},\n    result = \"{}\",\n    mode = \"data\",\n    budget = {{ nodes = 100000, depth = 256, array_len = 100000, keys = 100000, wall_ms = 100, value_size = 10000000, total_size = 100000000 }}\n  }}\n}}\nport = 1\n",
+        inner_result, inner_result
+    );
+    let data_receipt = st_make_receipt(&data_doc, &[], None, "strict");
+    st_write_str(&dir_data.path, "app.active", &data_doc);
+    st_write(&dir_data.path, "receipt.active", &data_receipt.bytes);
+    st_key(&dir_data.path);
+    let out = st_run(
+        &dir_data.path,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--capability",
+            "evaluate",
+            "--capability",
+            "apply",
+            "--capability",
+            "sign",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_stdout_generation(&out), 1);
+}
+
+fn assert_eq_code(output: &std::process::Output, code: &str) {
+    assert_eq!(
+        st_stderr_codes(output),
+        st_code_set(&[code]),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn state_rejects_unknown_flag() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt.active", &receipt_v1);
+    st_key(dir);
+
+    // Clap usage errors are exit 2.
+    for args in [
+        vec!["state", "record", "app.active", "--bogus"],
+        vec![
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+        ],
+        vec![
+            "state",
+            "record",
+            "app.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+        vec![
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--kid",
+            STATE_KID,
+        ],
+        vec![
+            "state",
+            "record",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+        vec![
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--reason",
+            "bogus",
+        ],
+        vec!["state", "show", "app.active", "--bogus"],
+        vec!["state", "show", "app.active", "extra-positional"],
+        vec!["state", "bogus"],
+        vec![
+            "state",
+            "record",
+            "app.active",
+            "--bogus",
+            "--capability",
+            "nonsense",
+        ],
+    ] {
+        let out = st_run(dir, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+
+    // Invalid --capability (exit 1) beats missing authority; a complete
+    // clap-valid invocation is required so clap does not exit 2 first.
+    for args in [
+        vec![
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--capability",
+            "nonsense",
+        ],
+        vec!["state", "show", "app.active", "--capability", "nonsense"],
+    ] {
+        let out = st_run(dir, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("invalid --capability"), "{stderr}");
+        assert!(!stderr.contains("E049"), "{stderr}");
+    }
+
+    // Missing authority (E049) beats --sandbox-closure (clap-valid
+    // invocation so the authority slot is reached).
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--capability",
+            "apply",
+            "--sandbox-closure",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("evaluate"),
+        "{stderr}"
+    );
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--capability",
+            "apply",
+            "--sandbox-closure",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[Error] E049:") && stderr.contains("inspect"),
+        "{stderr}"
+    );
+
+    // Authorities held + --sandbox-closure + aliased record output:
+    // the sandbox refusal wins, nothing is written.
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--state",
+            "app.active",
+            "--sandbox-closure",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--sandbox-closure"), "{stderr}");
+    assert!(!stderr.contains("aliases"), "{stderr}");
+    assert!(!dir.join("app.active.state").exists());
+
+    // Show: authorities held + --sandbox-closure + no --trust-keys: the
+    // sandbox refusal wins over the no-trust-keys unverifiable JSON.
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--sandbox-closure",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--sandbox-closure"));
+
+    // --sandbox-closure flag-drop scan first within its slot: the first
+    // scanned flag in argv order is named.
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--lockfile",
+            "missing.lock",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--sandbox-closure",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--sandbox-closure does not silently drop `--lockfile`"),
+        "{stderr}"
+    );
+    // Every state flag is scanned, named in argv order.
+    for (lead, flag) in [
+        (vec!["--env-file", "env"], "--env-file"),
+        (vec!["--state", "s.state"], "--state"),
+        (vec!["--require-current"], "--require-current"),
+    ] {
+        let mut args: Vec<&str> = vec!["state", "show", "app.active"];
+        args.extend_from_slice(&lead);
+        args.extend_from_slice(&["--sandbox-closure", "missing.toml"]);
+        let out = st_run(dir, &args);
+        assert_eq!(out.status.code(), Some(1), "{flag}: {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "--sandbox-closure does not silently drop `{flag}`"
+            )),
+            "{flag}: {stderr}"
+        );
+    }
+    for (lead, flag) in [
+        (
+            vec![
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+            "--receipt",
+        ),
+        (
+            vec![
+                "--key",
+                "fixture.secret",
+                "--receipt",
+                "receipt.active",
+                "--kid",
+                STATE_KID,
+            ],
+            "--key",
+        ),
+        (
+            vec![
+                "--kid",
+                STATE_KID,
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+            ],
+            "--kid",
+        ),
+        (
+            vec![
+                "--expires",
+                "2030-01-01",
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+            "--expires",
+        ),
+        (
+            vec![
+                "--reason",
+                "apply",
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+            "--reason",
+        ),
+        (
+            vec![
+                "--allow-secret-hash",
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+            "--allow-secret-hash",
+        ),
+        (
+            vec![
+                "--state",
+                "s.state",
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+            "--state",
+        ),
+        (
+            vec![
+                "--env-file",
+                "env",
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+            ],
+            "--env-file",
+        ),
+    ] {
+        let mut args: Vec<&str> = vec!["state", "record", "app.active"];
+        args.extend_from_slice(&lead);
+        args.extend_from_slice(&["--sandbox-closure", "missing.toml"]);
+        let out = st_run(dir, &args);
+        assert_eq!(out.status.code(), Some(1), "{flag}: {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "--sandbox-closure does not silently drop `{flag}`"
+            )),
+            "{flag}: {stderr}"
+        );
+    }
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--sandbox-closure",
+            "missing.toml",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--sandbox-closure does not silently drop `--trust-keys`"),
+        "{stderr}"
+    );
+    // The sandbox slot precedes the identity refusal too.
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--state",
+            "bad\"name.state",
+            "--sandbox-closure",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--sandbox-closure"), "{stderr}");
+    assert!(!stderr.contains("refusable"), "{stderr}");
+
+    // The lexical identity refusal runs before any file read.
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "missing.active",
+            "--receipt",
+            "missing.receipt",
+            "--key",
+            "missing.key",
+            "--kid",
+            STATE_KID,
+            "--state",
+            "bad\"name.state",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: refusing a refusable state identity\n"
+    );
+
+    // The record aliasing check runs before any file read too: a state
+    // path aliasing the document refuses without reading the receipt.
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "missing.receipt",
+            "--key",
+            "missing.key",
+            "--kid",
+            STATE_KID,
+            "--state",
+            "app.active",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: refusing aliased state output path: state head aliases document\n"
+    );
+
+    // Step (2a): a malformed --expires date is usage exit 2, after the
+    // lockfile/envelope-trust slot and before either parse.
+    let out = st_record(dir, &["--expires", "2026-13-99"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: refusing to sign with a malformed expiry (want YYYY-MM-DD)\n"
+    );
+    // Step (2a): an unreadable --envelope-trust file is the plain role
+    // line and beats the document/receipt parses.
+    let out = st_record(dir, &["--envelope-trust", "missing-trust.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: cannot read envelope-trust file\n"
+    );
+}
+
+// ------------------------------------------------------------------
+// Named tests: history attribution and lock mechanics
+// ------------------------------------------------------------------
+
+fn st_fixture_pair(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt.active", &receipt_v1);
+    st_key(dir);
+    (v1, receipt_v1)
+}
+
+fn st_lock_path_for(dir: &std::path::Path, state_rel: &str) -> PathBuf {
+    let state_path = dir.join(state_rel);
+    let identity = match std::fs::canonicalize(&state_path) {
+        Ok(canonical) => canonical,
+        Err(_) => {
+            let parent = match state_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => dir,
+            };
+            let canonical_parent = std::fs::canonicalize(parent).expect("canonical parent");
+            canonical_parent.join(state_path.file_name().expect("state file name"))
+        }
+    };
+    let mut os = identity.into_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn st_hold_lock(path: &std::path::Path) -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .expect("open lock for holding");
+    file.lock().expect("hold lock");
+    file
+}
+
+#[test]
+fn state_history_reason_is_entry_only() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let conformance = st_conformance_dir();
+    let v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("document-v1.active"),
+    )
+    .expect("document-v1 payload");
+    let v2 = v2_doc();
+    let receipt_v1 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0156-record-show")
+            .join("receipt-v1.active"),
+    )
+    .expect("receipt-v1 payload");
+    let receipt_v2 = std::fs::read(
+        conformance
+            .join("state")
+            .join("0160-rollback-state")
+            .join("receipt-v2.active"),
+    )
+    .expect("receipt-v2 payload");
+    st_write(dir, "app.active", &v1);
+    st_write(dir, "receipt.active", &receipt_v1);
+    st_write(dir, "receipt-v1.active", &receipt_v1);
+    st_write(dir, "receipt-v2.active", &receipt_v2);
+    st_key(dir);
+
+    // gen1 genesis.
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gen1 = st_head(dir, None);
+    assert_eq!(gen1["applied"]["reason"], "genesis");
+    assert_eq!(gen1["history"], serde_json::json!([]));
+    assert!(gen1["previous_state"].is_null());
+    assert_eq!(gen1["history_truncated"], serde_json::json!(false));
+    let gen1_bytes = std::fs::read(dir.join("app.active.state")).expect("gen1 head");
+
+    // gen2 apply (default) records the predecessor's genesis entry.
+    st_write(dir, "app.active", &v2);
+    let out = st_record(dir, &["--receipt", "receipt-v2.active"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gen2 = st_head(dir, None);
+    assert_eq!(gen2["applied"]["reason"], "apply");
+    assert_eq!(
+        gen2["history"],
+        serde_json::json!([{
+            "document_hash": gen1["applied"]["document_hash"],
+            "generation": 1,
+            "reason": "genesis",
+        }])
+    );
+    assert_eq!(
+        gen2["previous_state"].as_str().expect("previous"),
+        st_sha256(&gen1_bytes)
+    );
+    let gen2_bytes = std::fs::read(dir.join("app.active.state")).expect("gen2 head");
+
+    // gen3 rollback: the head reason is rollback; the predecessor entry
+    // keeps its own apply label, never the new rollback label.
+    st_write(dir, "app.active", &v1);
+    let out = st_record(
+        dir,
+        &["--receipt", "receipt-v1.active", "--reason", "rollback"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gen3 = st_head(dir, None);
+    assert_eq!(gen3["applied"]["reason"], "rollback");
+    assert_eq!(
+        gen3["history"],
+        serde_json::json!([
+            {
+                "document_hash": gen2["applied"]["document_hash"],
+                "generation": 2,
+                "reason": "apply",
+            },
+            {
+                "document_hash": gen1["applied"]["document_hash"],
+                "generation": 1,
+                "reason": "genesis",
+            }
+        ])
+    );
+    assert_eq!(
+        gen3["previous_state"].as_str().expect("previous"),
+        st_sha256(&gen2_bytes)
+    );
+    let gen3_bytes = std::fs::read(dir.join("app.active.state")).expect("gen3 head");
+
+    // gen4 apply: gen3's rollback label is copied into gen3's own history
+    // entry when it becomes the predecessor.
+    st_write(dir, "app.active", &v2);
+    let out = st_record(dir, &["--receipt", "receipt-v2.active"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gen4 = st_head(dir, None);
+    assert_eq!(gen4["applied"]["reason"], "apply");
+    assert_eq!(
+        gen4["history"],
+        serde_json::json!([
+            {
+                "document_hash": gen3["applied"]["document_hash"],
+                "generation": 3,
+                "reason": "rollback",
+            },
+            {
+                "document_hash": gen2["applied"]["document_hash"],
+                "generation": 2,
+                "reason": "apply",
+            },
+            {
+                "document_hash": gen1["applied"]["document_hash"],
+                "generation": 1,
+                "reason": "genesis",
+            }
+        ])
+    );
+    assert_eq!(
+        gen4["previous_state"].as_str().expect("previous"),
+        st_sha256(&gen3_bytes)
+    );
+
+    // Invalid reason combinations: exit 2 with the pinned invalid-reason
+    // lines, no generation allocated.
+    let dir_bad = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_bad.path);
+    let out = st_record(&dir_bad.path, &["--reason", "apply"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "Error: invalid-reason: apply and rollback require a predecessor\n"
+    );
+    assert!(std::fs::symlink_metadata(dir_bad.path.join("app.active.state")).is_err());
+    let out = st_record(&dir_bad.path, &["--reason", "rollback"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "Error: invalid-reason: apply and rollback require a predecessor\n"
+    );
+    let out = st_record(&dir_bad.path, &["--reason", "genesis"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_head(&dir_bad.path, None)["applied"]["reason"], "genesis");
+    let out = st_record(&dir_bad.path, &["--reason", "genesis"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "Error: invalid-reason: genesis requires no predecessor\n"
+    );
+    // The refusal above wrote nothing: the head is still gen1.
+    let head = st_head(&dir_bad.path, None);
+    assert_eq!(head["applied"]["generation"], 1);
+
+    // History length and truncation: false at generations 1-9, true from
+    // generation 10; min(8, generation-1) contiguous descending entries.
+    let dir_hist = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_hist.path);
+    for generation in 1i64..=10 {
+        let out = st_record(&dir_hist.path, &[]);
+        assert!(
+            out.status.success(),
+            "gen {generation}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let head = st_head(&dir_hist.path, None);
+        assert_eq!(head["applied"]["generation"], generation);
+        let history = head["history"].as_array().expect("history");
+        let expected_len = std::cmp::min(8i64, generation - 1) as usize;
+        assert_eq!(history.len(), expected_len, "gen {generation}");
+        for (index, entry) in history.iter().enumerate() {
+            assert_eq!(
+                entry["generation"],
+                generation - 1 - index as i64,
+                "gen {generation} entry {index}"
+            );
+            let reason = entry["reason"].as_str().expect("reason");
+            if entry["generation"] == 1 {
+                assert_eq!(reason, "genesis");
+            } else {
+                assert!(matches!(reason, "apply" | "rollback"));
+            }
+        }
+        assert_eq!(
+            head["history_truncated"],
+            serde_json::json!(generation - 1 > 8),
+            "gen {generation}"
+        );
+    }
+    // At gen 10 the gen-1 archive was pruned; the chain to gen 9 still
+    // verifies.
+    assert!(
+        std::fs::symlink_metadata(dir_hist.path.join("app.active.state.1")).is_err(),
+        "gen-10 record prunes the gen-1 archive"
+    );
+    assert!(dir_hist.path.join("app.active.state.2").is_file());
+    assert!(dir_hist.path.join("app.active.state.9").is_file());
+    let out = st_show(&dir_hist.path, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":10,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+}
+
+fn st_spawn_record(dir: &std::path::Path, extra: &[&str]) -> std::process::Child {
+    use std::process::Stdio;
+    let args = st_record_args(extra);
+    Command::new(env!("CARGO_BIN_EXE_active"))
+        .args(&args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn active")
+}
+
+fn st_stdout_generation(output: &std::process::Output) -> i64 {
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("record stdout");
+    json["generation"].as_i64().expect("generation")
+}
+
+#[test]
+fn state_lock_contention_wait_then_proceed() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let _ = st_fixture_pair(dir);
+    let lock_path = st_lock_path_for(dir, "app.active.state");
+    let hold = st_hold_lock(&lock_path);
+    let mut first = st_spawn_record(dir, &[]);
+    let mut second = st_spawn_record(dir, &[]);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        first.try_wait().expect("poll first").is_none(),
+        "the first record must wait on the held lock"
+    );
+    assert!(
+        second.try_wait().expect("poll second").is_none(),
+        "the second record must wait on the held lock"
+    );
+    drop(hold);
+    let out_first = first.wait_with_output().expect("wait first");
+    let out_second = second.wait_with_output().expect("wait second");
+    for (name, out) in [("first", &out_first), ("second", &out_second)] {
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mut generations = [
+        st_stdout_generation(&out_first),
+        st_stdout_generation(&out_second),
+    ];
+    generations.sort_unstable();
+    assert_eq!(
+        generations,
+        [1, 2],
+        "the loser waited, then read the winner's predecessor: distinct contiguous generations"
+    );
+    let head = st_head(dir, None);
+    assert_eq!(head["applied"]["generation"], 2);
+    assert_eq!(
+        head["history"],
+        serde_json::json!([{
+            "document_hash": head["applied"]["document_hash"],
+            "generation": 1,
+            "reason": "genesis",
+        }])
+    );
+    assert!(dir.join("app.active.state.1").is_file());
+    assert!(
+        lock_path.is_file(),
+        "the lock file is never deleted after release"
+    );
+}
+
+#[test]
+fn state_lock_contention_timeout_refuses() {
+    // Timeout arm: held past 5 s = exit 1 with the exact timeout line,
+    // stored diagnostics preceding it, no state change.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let warning_doc = "port = 1\nport = 1\n";
+    let receipt = st_make_receipt(warning_doc, &[], None, "strict");
+    st_write_str(dir, "app.active", warning_doc);
+    st_write(dir, "receipt.active", &receipt.bytes);
+    st_key(dir);
+    let lock_path = st_lock_path_for(dir, "app.active.state");
+    std::fs::write(&lock_path, b"").expect("seed lock file");
+    let lock_before = std::fs::read(&lock_path).expect("lock bytes");
+    let hold = st_hold_lock(&lock_path);
+    let started = std::time::Instant::now();
+    let out = st_record(dir, &[]);
+    let elapsed = started.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "app.active:2:1: [Warning] W011: duplicate key 'port'; last wins\nError: cannot acquire state lock: held by another record after 5 s\n"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(5),
+        "timeout must wait the full 5 s window: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(12),
+        "timeout must not wait unboundedly: {elapsed:?}"
+    );
+    assert!(std::fs::symlink_metadata(dir.join("app.active.state")).is_err());
+    assert!(std::fs::symlink_metadata(dir.join("app.active.state.sig")).is_err());
+    assert!(std::fs::symlink_metadata(dir.join("app.active.state.1")).is_err());
+    drop(hold);
+    assert_eq!(
+        std::fs::read(&lock_path).expect("lock bytes"),
+        lock_before,
+        "the lock file content is never state and never written"
+    );
+
+    // Absent-parent arm: step (9) refuses with the exact line, stored
+    // diagnostics preceding it, and creates nothing.
+    let dir_absent = st_fresh_temp();
+    st_write_str(&dir_absent.path, "app.active", warning_doc);
+    st_write(&dir_absent.path, "receipt.active", &receipt.bytes);
+    st_key(&dir_absent.path);
+    let out = st_record(
+        &dir_absent.path,
+        &["--state", "missingdir/app.active.state"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "app.active:2:1: [Warning] W011: duplicate key 'port'; last wins\nError: cannot acquire state lock: state head parent directory does not exist\n"
+    );
+    assert!(
+        !dir_absent.path.join("missingdir").exists(),
+        "no directory, lock, archive, head, or sidecar is created"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&dir_absent.path)
+        .expect("read dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "app.active",
+            "fixture.public",
+            "fixture.secret",
+            "receipt.active",
+            "trust.toml"
+        ]
+    );
+
+    // Open-failure arm: a pre-existing read-only regular lock file whose
+    // read+write open the platform refuses yields the exact open line;
+    // recorded n/a where the platform allows the open.
+    let dir_open = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_open.path);
+    let lock_open_path = st_lock_path_for(&dir_open.path, "app.active.state");
+    std::fs::write(&lock_open_path, b"lockbytes").expect("write lock");
+    let mut permissions = std::fs::metadata(&lock_open_path)
+        .expect("lock metadata")
+        .permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&lock_open_path, permissions).expect("set readonly");
+    let out = st_record(&dir_open.path, &[]);
+    if out.status.code() == Some(1) {
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: cannot acquire state lock: state lock file could not be opened\n"
+        );
+        assert!(std::fs::symlink_metadata(dir_open.path.join("app.active.state")).is_err());
+        assert!(std::fs::symlink_metadata(dir_open.path.join("app.active.state.sig")).is_err());
+        assert_eq!(
+            std::fs::read(&lock_open_path).expect("lock bytes"),
+            b"lockbytes"
+        );
+        st_set_writable(&lock_open_path);
+        let out = st_record(&dir_open.path, &[]);
+        assert!(
+            out.status.success(),
+            "following clean record must proceed once writable: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 1);
+    } else {
+        eprintln!("n/a: platform allows read+write open of a read-only lock file");
+        st_set_writable(&lock_open_path);
+        assert!(out.status.success());
+    }
+}
+
+#[cfg(unix)]
+fn st_set_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)
+        .expect("lock metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(path, permissions).expect("restore writable");
+}
+
+#[cfg(windows)]
+fn st_set_writable(path: &std::path::Path) {
+    // `Permissions::set_readonly(false)` widens write access for every user
+    // on Windows (clippy::permissions_set_readonly_false); `attrib -R`
+    // clears the readonly attribute on exactly this file.
+    let status = std::process::Command::new("attrib")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .expect("attrib -R");
+    assert!(
+        status.success(),
+        "attrib -R must clear the readonly attribute on {}",
+        path.display()
+    );
+}
+
+#[cfg(not(any(unix, windows)))]
+fn st_set_writable(path: &std::path::Path) {
+    let mut permissions = std::fs::metadata(path)
+        .expect("lock metadata")
+        .permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).expect("restore writable");
+}
+
+/// Create a hard link for a mandatory hardlink sub-case. Returns false
+/// when the platform/filesystem cannot create hardlinks (the caller
+/// records the n/a reason and skips that arm); any other error is a
+/// test bug and panics.
+fn st_try_hardlink(src: &std::path::Path, dst: &std::path::Path, what: &str) -> bool {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => true,
+        Err(error) if st_hardlink_unsupported(&error) => false,
+        Err(error) => panic!("hardlink {what}: {error}"),
+    }
+}
+
+fn st_hardlink_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    match error.raw_os_error() {
+        // Unix: EPERM (vfat/FAT), EXDEV, EMLINK, EOPNOTSUPP/ENOTSUP.
+        #[cfg(unix)]
+        Some(code) if matches!(code, 1 | 18 | 31 | 95) => true,
+        // Windows: ERROR_INVALID_FUNCTION, ERROR_ACCESS_DENIED,
+        // ERROR_NOT_SUPPORTED (filesystems without hardlinks).
+        #[cfg(windows)]
+        Some(code) if matches!(code, 1 | 5 | 50) => true,
+        _ => false,
+    }
+}
+
+fn st_hardlink_n_a(what: &str) {
+    eprintln!("n/a: platform/filesystem cannot create hardlinks ({what})");
+}
+
+/// Platform-visible permission identity of a file: Unix mode bits, or
+/// the Windows readonly flag plus file attributes.
+fn st_permission_identity(path: &std::path::Path) -> String {
+    let meta = std::fs::metadata(path).expect("permission metadata");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        format!("mode:{:o}", meta.permissions().mode())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        format!(
+            "readonly:{} attrs:{:x}",
+            meta.permissions().readonly(),
+            meta.file_attributes()
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        format!("readonly:{}", meta.permissions().readonly())
+    }
+}
+
+fn st_try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+#[test]
+fn state_lock_leftover_file_does_not_block() {
+    // A leftover regular lock file with no holder does not block; it is
+    // reused as the same lock file and its bytes are never written.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let _ = st_fixture_pair(dir);
+    let lock_path = st_lock_path_for(dir, "app.active.state");
+    std::fs::write(&lock_path, b"leftover-bytes").expect("write leftover lock");
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_stdout_generation(&out), 1);
+    assert_eq!(
+        std::fs::read(&lock_path).expect("lock bytes"),
+        b"leftover-bytes",
+        "a leftover lock file is reused, never truncated or written"
+    );
+
+    // Directory lock refused with the exact non-regular line.
+    let dir_dir = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_dir.path);
+    let lock_dir = st_lock_path_for(&dir_dir.path, "app.active.state");
+    std::fs::create_dir(&lock_dir).expect("lock directory");
+    let out = st_record(&dir_dir.path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        ST_LOCK_NONREGULAR_LINE
+    );
+    assert!(lock_dir.is_dir());
+    assert!(std::fs::symlink_metadata(dir_dir.path.join("app.active.state")).is_err());
+    assert!(std::fs::symlink_metadata(dir_dir.path.join("app.active.state.sig")).is_err());
+
+    // Symlink lock refused unfollowed; target byte-identical.
+    let dir_link = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_link.path);
+    let lock_link = st_lock_path_for(&dir_link.path, "app.active.state");
+    let target = dir_link.path.join("target.bin");
+    std::fs::write(&target, b"target-bytes").expect("write target");
+    if st_try_symlink_file(&target, &lock_link) {
+        let out = st_record(&dir_link.path, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            ST_LOCK_NONREGULAR_LINE
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("target bytes"),
+            b"target-bytes"
+        );
+        assert!(std::fs::symlink_metadata(&lock_link)
+            .expect("lock link metadata")
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(dir_link.path.join("app.active.state")).is_err());
+    } else {
+        eprintln!("n/a: symlink creation is not permitted on this platform");
+    }
+
+    // Dangling symlink lock refused unfollowed; target never created.
+    let dir_dangling = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_dangling.path);
+    let lock_dangling = st_lock_path_for(&dir_dangling.path, "app.active.state");
+    let missing_target = dir_dangling.path.join("no-such-target");
+    if st_try_symlink_file(&missing_target, &lock_dangling) {
+        let out = st_record(&dir_dangling.path, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            ST_LOCK_NONREGULAR_LINE
+        );
+        assert!(
+            std::fs::symlink_metadata(&missing_target).is_err(),
+            "the tool never creates the link target"
+        );
+        assert!(std::fs::symlink_metadata(&lock_dangling)
+            .expect("dangling link metadata")
+            .file_type()
+            .is_symlink());
+    } else {
+        eprintln!("n/a: dangling symlink creation is not permitted on this platform");
+    }
+}
+
+#[test]
+fn state_lock_released_on_refusal() {
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A refusal after step (9): invalid-reason under the lock (genesis with
+    // a predecessor) releases the lock, so the next record proceeds
+    // without waiting.
+    let out = st_record(dir, &["--reason", "genesis"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "Error: invalid-reason: genesis requires no predecessor\n"
+    );
+    let started = std::time::Instant::now();
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_stdout_generation(&out), 2);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "the refused record must release its lock immediately"
+    );
+
+    // An alias refusal under the lock (step 11 archive-to-write) also
+    // releases: the archive-to-write <state>.2 is hardlinked to the
+    // document, gen-3 record refuses, the link is removed, and the next
+    // record proceeds as gen 3 without waiting.
+    let archive_to_write = dir.join("app.active.state.2");
+    if !st_try_hardlink(
+        &dir.join("app.active"),
+        &archive_to_write,
+        "archive-to-write to document",
+    ) {
+        st_hardlink_n_a("archive-to-write to document");
+        return;
+    }
+    let head_before = std::fs::read(dir.join("app.active.state")).expect("head");
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        "Error: refusing aliased state output path: state archive aliases document\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("app.active.state")).expect("head"),
+        head_before,
+        "the refusal writes nothing"
+    );
+    std::fs::remove_file(&archive_to_write).expect("remove offending link");
+    let started = std::time::Instant::now();
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_stdout_generation(&out), 3);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "the alias refusal must release its lock immediately"
+    );
+}
+
+// ------------------------------------------------------------------
+// Named test: lock alias spellings, hardlink matrix, archive/prune
+// ------------------------------------------------------------------
+
+const ST_HEAD_HARDLINK_LINE: &str =
+    "Error: refusing aliased state output path: state head has multiple hard links\n";
+#[cfg(windows)]
+const ST_COMPONENT_LINE: &str =
+    "Error: refusing aliased state output path: state head has a Windows alternate-data-stream or reserved-device component\n";
+const ST_LOCK_NONREGULAR_LINE: &str =
+    "Error: refusing aliased state output path: state lock is a symlink, reparse point, or non-regular file\n";
+const ST_PRUNE_WARNING_LINE: &str =
+    "Warning: could not prune old state archive(s); committed state head is valid\n";
+
+fn st_seed_auxiliary_inputs(dir: &std::path::Path) {
+    st_write_str(dir, "env", "UNUSED_ENV=1\n");
+    st_write_str(dir, "active.lock", "lock-v1\n");
+}
+
+/// Build and sign a canonical predecessor state head at `generation`
+/// whose applier is fixture-state/app.active.state (or `applier_path`).
+fn st_write_predecessor(
+    dir: &std::path::Path,
+    state_rel: &str,
+    applier_path: &str,
+    generation: i64,
+    document_hash: &str,
+) -> Vec<u8> {
+    let history_len = std::cmp::min(8i64, generation - 1);
+    let mut history = Vec::new();
+    for index in 0..history_len {
+        let entry_generation = generation - 1 - index;
+        history.push(serde_json::json!({
+            "document_hash": document_hash,
+            "generation": entry_generation,
+            "reason": if entry_generation == 1 { "genesis" } else { "apply" },
+        }));
+    }
+    let previous_state = if generation == 1 {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(st_sha256(b"predecessor"))
+    };
+    let value = serde_json::json!({
+        "applied": {
+            "document_hash": document_hash,
+            "evaluation": {
+                "budget": {
+                    "array_len": 100000i64,
+                    "depth": 256i64,
+                    "keys": 100000i64,
+                    "nodes": 100000i64,
+                    "total_size": 100000000i64,
+                    "value_size": 10000000i64,
+                    "wall_ms": 100i64,
+                },
+                "budget_profile": "strict",
+                "env_names": [],
+                "mode": "config",
+                "profile": null,
+                "schema_version": null,
+                "tainted": false,
+            },
+            "generation": generation,
+            "reason": if generation == 1 { "genesis" } else { "apply" },
+            "receipt": st_sha256(b"predecessor-receipt"),
+            "source_name": "app.active",
+        },
+        "applier": { "kid": STATE_KID, "path": applier_path },
+        "history": history,
+        "history_truncated": generation - 1 > 8,
+        "previous_state": previous_state,
+        "receipt_sender": null,
+        "secret_hash_allowed": false,
+        "state_version": 2,
+    });
+    let bytes = active_core::state::canonical_state_value_bytes(&value);
+    std::fs::write(dir.join(state_rel), &bytes).expect("write predecessor head");
+    let out = st_run(
+        dir,
+        &[
+            "sign",
+            "--force",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            state_rel,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "predecessor sign failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    bytes
+}
+
+fn st_record_with_inputs(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let mut args: Vec<&str> = vec![
+        "state",
+        "record",
+        "app.active",
+        "--receipt",
+        "receipt.active",
+        "--key",
+        "fixture.secret",
+        "--kid",
+        STATE_KID,
+        "--env-file",
+        "env",
+        "--lockfile",
+        "active.lock",
+        "--envelope-trust",
+        "trust.toml",
+    ];
+    args.extend_from_slice(extra);
+    st_run(dir, &args)
+}
+
+fn st_alias_matrix_case(output_role: &str, protected_role: &str) -> bool {
+    let protected_name = match protected_role {
+        "document" => "app.active",
+        "receipt" => "receipt.active",
+        "key" => "fixture.secret",
+        "env-file" => "env",
+        "lockfile" => "active.lock",
+        "envelope-trust file" => "trust.toml",
+        other => panic!("unknown protected role {other}"),
+    };
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    st_seed_auxiliary_inputs(dir);
+    let output_path = match output_role {
+        "state head" => dir.join("app.active.state"),
+        "state sidecar" => dir.join("app.active.state.sig"),
+        "state lock" => st_lock_path_for(dir, "app.active.state"),
+        other => panic!("unknown output role {other}"),
+    };
+    let what = format!("{protected_role} -> {output_role}");
+    if !st_try_hardlink(&dir.join(protected_name), &output_path, &what) {
+        st_hardlink_n_a(&what);
+        return false;
+    }
+    let expected_line = match output_role {
+        "state head" => ST_HEAD_HARDLINK_LINE.to_string(),
+        "state sidecar" => format!(
+            "Error: refusing aliased state output path: state sidecar aliases {protected_role}\n"
+        ),
+        "state lock" => format!(
+            "Error: refusing aliased state output path: state lock aliases {protected_role}\n"
+        ),
+        other => panic!("unknown output role {other}"),
+    };
+    let snapshot: Vec<(&str, PathBuf)> = [
+        "app.active",
+        "receipt.active",
+        "fixture.secret",
+        "env",
+        "active.lock",
+        "trust.toml",
+    ]
+    .iter()
+    .map(|name| (*name, dir.join(name)))
+    .chain(std::iter::once(("__output", output_path.clone())))
+    .collect();
+    let before: Vec<Vec<u8>> = snapshot
+        .iter()
+        .map(|(_, path)| std::fs::read(path).expect("snapshot bytes"))
+        .collect();
+    let out = st_record_with_inputs(dir, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{output_role} aliases {protected_role}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        expected_line.as_str(),
+        "{output_role} aliases {protected_role}"
+    );
+    for ((name, path), bytes) in snapshot.iter().zip(before.iter()) {
+        assert_eq!(
+            &std::fs::read(path).expect("read back"),
+            bytes,
+            "{output_role}/{protected_role}: {name} must stay byte-identical"
+        );
+    }
+    // No generation was allocated and no other output appeared.
+    if output_role != "state head" {
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state")).is_err());
+    }
+    if output_role != "state sidecar" {
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state.sig")).is_err());
+    }
+    assert!(std::fs::symlink_metadata(dir.join("app.active.state.1")).is_err());
+    // The lock is released and a following clean record proceeds.
+    std::fs::remove_file(&output_path).expect("remove offending link");
+    let out = st_record_with_inputs(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{output_role}/{protected_role} following clean record: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_stdout_generation(&out), 1);
+    true
+}
+
+fn st_lock_alias_contention_subcase() {
+    // Relative vs absolute state spelling contend on one lock.
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    let _ = st_fixture_pair(dir);
+    let lock_path = st_lock_path_for(dir, "app.active.state");
+    let hold = st_hold_lock(&lock_path);
+    let absolute_state = dir.join("app.active.state");
+    let absolute_state_str = absolute_state.to_str().expect("utf8").to_string();
+    let mut relative = st_spawn_record(dir, &["--state", "app.active.state"]);
+    let mut absolute = st_spawn_record(dir, &["--state", absolute_state_str.as_str()]);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        relative.try_wait().expect("poll relative").is_none(),
+        "the relative spelling must contend on the held lock"
+    );
+    assert!(
+        absolute.try_wait().expect("poll absolute").is_none(),
+        "the absolute spelling must contend on the same lock"
+    );
+    drop(hold);
+    let out_relative = relative.wait_with_output().expect("wait relative");
+    let out_absolute = absolute.wait_with_output().expect("wait absolute");
+    // Both spellings contend on the one OS lock: exactly one wins and
+    // allocates generation 1; the loser waited, then read the winner's
+    // predecessor and refuses E039 because the sidecar binds the winner's
+    // supplied spelling (no fork, no second generation).
+    let (winner, loser, loser_name) = if out_relative.status.success() {
+        (&out_relative, &out_absolute, "absolute")
+    } else {
+        (&out_absolute, &out_relative, "relative")
+    };
+    assert!(
+        winner.status.success(),
+        "relative: {} / absolute: {}",
+        String::from_utf8_lossy(&out_relative.stderr),
+        String::from_utf8_lossy(&out_absolute.stderr)
+    );
+    assert_eq!(st_stdout_generation(winner), 1);
+    assert_eq!(loser.status.code(), Some(1), "{loser_name}");
+    assert!(loser.stdout.is_empty(), "{loser_name}");
+    assert_eq!(
+        st_stderr_codes(loser),
+        st_code_set(&["E039"]),
+        "{loser_name}: {}",
+        String::from_utf8_lossy(&loser.stderr)
+    );
+    let head = st_head(dir, None);
+    assert_eq!(head["applied"]["generation"], 1);
+    let winner_spelling = {
+        let json: serde_json::Value = serde_json::from_slice(&winner.stdout).expect("stdout");
+        json["state"].as_str().expect("state spelling").to_string()
+    };
+    // A follow-up record using the winner's spelling extends contiguously.
+    let out = st_record(dir, &["--state", winner_spelling.as_str()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(st_stdout_generation(&out), 2);
+
+    // ./app.active spelling: applier.path and stdout keep the supplied
+    // spelling; sidecar is derived; source_name is relativised.
+    let dir_dot = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_dot.path);
+    let out = st_run(
+        &dir_dot.path,
+        &[
+            "state",
+            "record",
+            "./app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"state\":\"./app.active.state\"}\n".as_slice()
+    );
+    let head = st_head(&dir_dot.path, None);
+    assert_eq!(head["applier"]["path"], "./app.active.state");
+    assert_eq!(head["applied"]["source_name"], "app.active");
+    assert!(dir_dot.path.join("app.active.state.sig").is_file());
+    let out = st_run(
+        &dir_dot.path,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--state",
+            "app.active.state",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Explicit --state wins for stdout, applier.path, identity, and show
+    // derivation alike.
+    let dir_state = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_state.path);
+    let out = st_record(&dir_state.path, &["--state", "other.state"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"state\":\"other.state\"}\n".as_slice()
+    );
+    let head = st_head(&dir_state.path, Some("other.state"));
+    assert_eq!(head["applier"]["path"], "other.state");
+    assert!(dir_state.path.join("other.state.sig").is_file());
+    assert!(std::fs::symlink_metadata(dir_state.path.join("app.active.state")).is_err());
+    let out = st_show(
+        &dir_state.path,
+        &["--state", "other.state", "--trust-keys", "trust.toml"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+}
+
+fn st_hardlink_matrix_subcases() {
+    let protected_roles = [
+        "document",
+        "receipt",
+        "key",
+        "env-file",
+        "lockfile",
+        "envelope-trust file",
+    ];
+    'matrix: for output_role in ["state head", "state sidecar", "state lock"] {
+        for protected_role in protected_roles {
+            if !st_alias_matrix_case(output_role, protected_role) {
+                break 'matrix;
+            }
+        }
+    }
+
+    // head hardlinked to sidecar / head hardlinked to lock: the head
+    // link-count refusal wins.
+    for other in ["app.active.state.sig", "app.active.state.lock"] {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        st_seed_auxiliary_inputs(dir);
+        let head_path = dir.join("app.active.state");
+        std::fs::write(&head_path, b"dummy-head").expect("dummy head");
+        let other_path = if other == "app.active.state.lock" {
+            st_lock_path_for(dir, "app.active.state")
+        } else {
+            dir.join(other)
+        };
+        if !st_try_hardlink(&head_path, &other_path, "head pair") {
+            st_hardlink_n_a("head pair");
+            continue;
+        }
+        let out = st_record_with_inputs(dir, &[]);
+        assert_eq!(out.status.code(), Some(1), "head <-> {other}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            ST_HEAD_HARDLINK_LINE,
+            "head <-> {other}"
+        );
+        assert_eq!(
+            std::fs::read(&head_path).expect("head bytes"),
+            b"dummy-head"
+        );
+        std::fs::remove_file(&other_path).expect("remove other link");
+        std::fs::remove_file(&head_path).expect("remove head link");
+        let out = st_record_with_inputs(dir, &[]);
+        assert!(
+            out.status.success(),
+            "head <-> {other} clean follow-up: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 1);
+    }
+
+    // sidecar hardlinked to lock (neither is the head).
+    'sidecar_lock: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        st_seed_auxiliary_inputs(dir);
+        let sidecar = dir.join("app.active.state.sig");
+        let lock = st_lock_path_for(dir, "app.active.state");
+        std::fs::write(&sidecar, b"dummy-side").expect("dummy sidecar");
+        if !st_try_hardlink(&sidecar, &lock, "sidecar-lock") {
+            st_hardlink_n_a("sidecar-lock");
+            break 'sidecar_lock;
+        }
+        let out = st_record_with_inputs(dir, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: refusing aliased state output path: state sidecar aliases state lock\n"
+        );
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state")).is_err());
+        std::fs::remove_file(&lock).expect("remove lock link");
+        std::fs::remove_file(&sidecar).expect("remove sidecar link");
+        let out = st_record_with_inputs(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 1);
+    }
+
+    // archive-to-write hardlinked to the document: refusal at the start
+    // of step (11), nothing written or pruned.
+    'archive_doc: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let out = st_record(dir, &[]);
+        assert!(out.status.success());
+        let gen1_head = std::fs::read(dir.join("app.active.state")).expect("head");
+        let document_bytes = std::fs::read(dir.join("app.active")).expect("doc");
+        let archive_to_write = dir.join("app.active.state.1");
+        if !st_try_hardlink(&dir.join("app.active"), &archive_to_write, "archive") {
+            st_hardlink_n_a("archive");
+            break 'archive_doc;
+        }
+        let out = st_record(dir, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: refusing aliased state output path: state archive aliases document\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state")).expect("head"),
+            gen1_head
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active")).expect("doc"),
+            document_bytes
+        );
+        assert_eq!(
+            std::fs::read(&archive_to_write).expect("archive link"),
+            document_bytes
+        );
+        std::fs::remove_file(&archive_to_write).expect("remove archive link");
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 2);
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state.1")).expect("archive"),
+            gen1_head
+        );
+    }
+
+    // archive-to-write hardlinked to the head: the head hardlink refusal
+    // wins at step (1).
+    'archive_head: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let out = st_record(dir, &[]);
+        assert!(out.status.success());
+        let gen1_head = std::fs::read(dir.join("app.active.state")).expect("head");
+        let archive_to_write = dir.join("app.active.state.1");
+        if !st_try_hardlink(
+            &dir.join("app.active.state"),
+            &archive_to_write,
+            "archive to head",
+        ) {
+            st_hardlink_n_a("archive to head");
+            break 'archive_head;
+        }
+        let out = st_record(dir, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            ST_HEAD_HARDLINK_LINE
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state")).expect("head"),
+            gen1_head
+        );
+        std::fs::remove_file(&archive_to_write).expect("remove archive link");
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 2);
+    }
+
+    // Prune target hardlinked to the document: refusal at the start of
+    // step (11), nothing written or pruned.
+    'prune_doc: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        for _ in 0..10 {
+            let out = st_record(dir, &[]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let gen10_head = std::fs::read(dir.join("app.active.state")).expect("head");
+        let document_bytes = std::fs::read(dir.join("app.active")).expect("doc");
+        let prune_target = dir.join("app.active.state.1");
+        if !st_try_hardlink(&dir.join("app.active"), &prune_target, "prune target") {
+            st_hardlink_n_a("prune target");
+            break 'prune_doc;
+        }
+        let out = st_record(dir, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: refusing aliased state output path: state archive aliases document\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state")).expect("head"),
+            gen10_head
+        );
+        assert_eq!(
+            std::fs::read(&prune_target).expect("prune link"),
+            document_bytes
+        );
+        std::fs::remove_file(&prune_target).expect("remove prune link");
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 11);
+    }
+
+    // Positive controls: a sidecar and an archive hardlinked only to an
+    // unprotected sentinel record successfully; the write replaces the
+    // name and the sentinel keeps the old bytes.
+    'positive: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let sentinel = dir.join("sentinel.bin");
+        std::fs::write(&sentinel, b"old-sentinel").expect("sentinel");
+        let sidecar = dir.join("app.active.state.sig");
+        if !st_try_hardlink(&sentinel, &sidecar, "sentinel sidecar") {
+            st_hardlink_n_a("sentinel sidecar");
+            break 'positive;
+        }
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&sentinel).expect("sentinel"), b"old-sentinel");
+        let sidecar_bytes = std::fs::read(&sidecar).expect("sidecar");
+        assert_ne!(sidecar_bytes.as_slice(), b"old-sentinel");
+        assert!(String::from_utf8_lossy(&sidecar_bytes).contains("kid = \"fixture-state\""));
+        let gen1_head = std::fs::read(dir.join("app.active.state")).expect("head");
+        let sentinel2 = dir.join("sentinel2.bin");
+        std::fs::write(&sentinel2, b"old-sentinel2").expect("sentinel2");
+        let archive = dir.join("app.active.state.1");
+        if !st_try_hardlink(&sentinel2, &archive, "sentinel archive") {
+            st_hardlink_n_a("sentinel archive");
+            break 'positive;
+        }
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&sentinel2).expect("sentinel2"),
+            b"old-sentinel2"
+        );
+        assert_eq!(std::fs::read(&archive).expect("archive"), gen1_head);
+    }
+}
+
+fn st_archive_prune_timing_subcases() {
+    // genesis + valid predecessor whose archive-to-write is hardlinked to
+    // the document = invalid-reason exit 2, never the alias refusal.
+    'timing_genesis: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let out = st_record(dir, &[]);
+        assert!(out.status.success());
+        let gen1_head = std::fs::read(dir.join("app.active.state")).expect("head");
+        let document_bytes = std::fs::read(dir.join("app.active")).expect("doc");
+        let archive = dir.join("app.active.state.1");
+        if !st_try_hardlink(&dir.join("app.active"), &archive, "archive") {
+            st_hardlink_n_a("archive");
+            break 'timing_genesis;
+        }
+        let out = st_record(dir, &["--reason", "genesis"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: invalid-reason: genesis requires no predecessor\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state")).expect("head"),
+            gen1_head
+        );
+        assert_eq!(std::fs::read(&archive).expect("archive"), document_bytes);
+    }
+
+    // Valid predecessor with a missing/malformed sidecar beside a prune
+    // target hardlinked to the document = E032, never the alias refusal.
+    for missing in [true, false] {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        for _ in 0..10 {
+            let out = st_record(dir, &[]);
+            assert!(out.status.success());
+        }
+        let gen10_head = std::fs::read(dir.join("app.active.state")).expect("head");
+        let document_bytes = std::fs::read(dir.join("app.active")).expect("doc");
+        let prune_target = dir.join("app.active.state.1");
+        if !st_try_hardlink(&dir.join("app.active"), &prune_target, "prune") {
+            st_hardlink_n_a("prune");
+            break;
+        }
+        let sidecar = dir.join("app.active.state.sig");
+        if missing {
+            std::fs::remove_file(&sidecar).expect("remove sidecar");
+        } else {
+            std::fs::write(&sidecar, b"not toml [[[").expect("malformed sidecar");
+        }
+        let out = st_record(dir, &[]);
+        assert_eq!(out.status.code(), Some(1), "missing={missing}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E032"]),
+            "missing={missing}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("aliases"),
+            "the sidecar failure beats the archive alias refusal"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state")).expect("head"),
+            gen10_head
+        );
+        assert_eq!(std::fs::read(&prune_target).expect("prune"), document_bytes);
+    }
+
+    // apply with an absent predecessor beside an orphan canonical archive
+    // hardlinked to the document = invalid-reason exit 2, orphan untouched.
+    'orphan: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let document_bytes = std::fs::read(dir.join("app.active")).expect("doc");
+        let orphan = dir.join("app.active.state.1");
+        if !st_try_hardlink(&dir.join("app.active"), &orphan, "orphan") {
+            st_hardlink_n_a("orphan");
+            break 'orphan;
+        }
+        let out = st_record(dir, &["--reason", "apply"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: invalid-reason: apply and rollback require a predecessor\n"
+        );
+        assert_eq!(std::fs::read(&orphan).expect("orphan"), document_bytes);
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state")).is_err());
+    }
+}
+
+fn st_prune_enumeration_subcases() {
+    // Non-canonical .001 and .0 hardlinked to the document stay untouched
+    // while the record succeeds and prunes the canonical .1; an absent
+    // canonical path inside 1..=H-9 raises no refusal.
+    'noncanonical: {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        for _ in 0..10 {
+            let out = st_record(dir, &[]);
+            assert!(out.status.success());
+        }
+        let document_bytes = std::fs::read(dir.join("app.active")).expect("doc");
+        let canonical_target = dir.join("app.active.state.1");
+        std::fs::write(&canonical_target, b"old-archive-1").expect("canonical target");
+        let noncanonical_001 = dir.join("app.active.state.001");
+        let noncanonical_0 = dir.join("app.active.state.0");
+        if !st_try_hardlink(&dir.join("app.active"), &noncanonical_001, ".001") {
+            st_hardlink_n_a(".001");
+            break 'noncanonical;
+        }
+        if !st_try_hardlink(&dir.join("app.active"), &noncanonical_0, ".0") {
+            st_hardlink_n_a(".0");
+            break 'noncanonical;
+        }
+        // .2 is removed so the absent canonical path inside 1..=H-9
+        // (H=11, limit 2) raises no refusal.
+        std::fs::remove_file(dir.join("app.active.state.2")).expect("remove .2");
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state.2")).is_err());
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 11);
+        assert!(
+            std::fs::symlink_metadata(&canonical_target).is_err(),
+            "the canonical prune target is deleted"
+        );
+        assert_eq!(
+            std::fs::read(&noncanonical_001).expect(".001"),
+            document_bytes,
+            "non-canonical .001 is left byte-identical and undeleted"
+        );
+        assert_eq!(
+            std::fs::read(&noncanonical_0).expect(".0"),
+            document_bytes,
+            "non-canonical .0 is left byte-identical and undeleted"
+        );
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state.2")).is_err());
+    }
+
+    // Signed predecessor at generation 1000000 (eight history entries,
+    // contiguous descending) with an existing canonical .1: records
+    // successfully, prunes exactly that target, refuses nothing for the
+    // absent canonical paths between.
+    {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let receipt_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("receipt.active")).expect("receipt"))
+                .expect("json");
+        let document_hash = receipt_json["result"].as_str().expect("result");
+        let predecessor = st_write_predecessor(
+            dir,
+            "app.active.state",
+            "app.active.state",
+            1_000_000,
+            document_hash,
+        );
+        std::fs::write(dir.join("app.active.state.1"), b"prune-me").expect("prune target");
+        let out = st_record(dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 1_000_001);
+        assert!(std::fs::symlink_metadata(dir.join("app.active.state.1")).is_err());
+        assert_eq!(
+            std::fs::read(dir.join("app.active.state.1000000")).expect("archive"),
+            predecessor
+        );
+        let head = st_head(dir, None);
+        assert_eq!(head["applied"]["generation"], 1_000_001);
+        let history = head["history"].as_array().expect("history");
+        assert_eq!(history.len(), 8);
+        for (index, entry) in history.iter().enumerate() {
+            assert_eq!(entry["generation"], 1_000_000 - index as i64);
+        }
+        assert_eq!(head["history_truncated"], serde_json::json!(true));
+        assert_eq!(
+            head["previous_state"].as_str().expect("previous"),
+            st_sha256(&predecessor)
+        );
+    }
+}
+
+#[cfg(windows)]
+fn st_windows_component_subcases() {
+    for spelling in [
+        "CON",
+        "CON\\app.state",
+        "stream:ads\\app.state",
+        "CONIN$.state",
+        "COM\u{00B9}\\app.state",
+    ] {
+        let dir_guard = st_fresh_temp();
+        let dir = &dir_guard.path;
+        let _ = st_fixture_pair(dir);
+        let document_before = std::fs::read(dir.join("app.active")).expect("doc");
+        let out = st_record(dir, &["--state", spelling]);
+        assert_eq!(out.status.code(), Some(1), "{spelling}");
+        assert!(out.stdout.is_empty(), "{spelling}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            ST_COMPONENT_LINE,
+            "{spelling}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("app.active")).expect("doc"),
+            document_before
+        );
+    }
+    // The component check beats a simultaneously aliased input.
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "CON",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "--state",
+            "CON",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        ST_COMPONENT_LINE
+    );
+}
+
+#[cfg(unix)]
+fn st_unreadable_parent_subcase() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).expect("sub dir");
+    std::fs::copy(dir.join("app.active"), sub.join("app.active")).expect("copy doc");
+    let receipt_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("receipt.active")).expect("receipt"))
+            .expect("json");
+    let document_hash = receipt_json["result"].as_str().expect("result");
+    let _ = st_write_predecessor(
+        dir,
+        "sub/app.active.state",
+        "sub/app.active.state",
+        10,
+        document_hash,
+    );
+    std::fs::write(sub.join("app.active.state.1"), b"keep-me").expect("prune target");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o311)).expect("chmod");
+    let readable = std::fs::read_dir(&sub).is_ok();
+    if readable {
+        // Running with privileges that bypass directory read bits: n/a.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        eprintln!("n/a: directory read bits are bypassed on this platform/user");
+        return;
+    }
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "sub/app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+        ],
+    );
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        ST_PRUNE_WARNING_LINE,
+        "with no stored diagnostics stderr is byte-exactly the prune warning"
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":11,\"state\":\"sub/app.active.state\"}\n".as_slice()
+    );
+    assert!(
+        sub.join("app.active.state.1").is_file(),
+        "the unreadable-parent scan leaves the canonical prune target in place"
+    );
+}
+
+#[test]
+fn state_lock_alias_spelling_contends() {
+    st_lock_alias_contention_subcase();
+    st_hardlink_matrix_subcases();
+    st_archive_prune_timing_subcases();
+    st_prune_enumeration_subcases();
+    #[cfg(windows)]
+    st_windows_component_subcases();
+    #[cfg(unix)]
+    st_unreadable_parent_subcase();
+}
+
+// ------------------------------------------------------------------
+// Named test: state artifact forgery, show order, predecessor trust
+// ------------------------------------------------------------------
+
+fn st_show_signed(
+    dir: &std::path::Path,
+    head_bytes: &[u8],
+    extra: &[&str],
+) -> std::process::Output {
+    std::fs::write(dir.join("app.active.state"), head_bytes).expect("write head");
+    st_resign(dir, None, STATE_KID, &[]);
+    let mut args: Vec<&str> = vec!["state", "show", "app.active", "--trust-keys", "trust.toml"];
+    args.extend_from_slice(extra);
+    st_run(dir, &args)
+}
+
+fn st_expect_e042(dir: &std::path::Path, head_bytes: &[u8], label: &str) {
+    let out = st_show_signed(dir, head_bytes, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{label}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "{label}");
+    assert_eq!(
+        st_stderr_codes(&out),
+        st_code_set(&["E042"]),
+        "{label}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn st_expect_unverifiable(dir: &std::path::Path, head_bytes: &[u8], reason: &str, label: &str) {
+    let out = st_show_signed(dir, head_bytes, &[]);
+    assert_eq!(out.status.code(), Some(1), "{label}");
+    assert_eq!(
+        out.stdout,
+        format!("{{\"reason\":\"{reason}\",\"state\":\"unverifiable\"}}\n").as_bytes(),
+        "{label}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+type StMutation = Box<dyn Fn(&mut serde_json::Value)>;
+
+fn st_forge_show(
+    dir: &std::path::Path,
+    base: &serde_json::Value,
+    mutate: impl FnOnce(&mut serde_json::Value),
+) -> std::process::Output {
+    let mut value = base.clone();
+    mutate(&mut value);
+    let bytes = active_core::state::canonical_state_value_bytes(&value);
+    st_show_signed(dir, &bytes, &[])
+}
+
+fn st_forgery_wrong_type_and_boundary_subcases() {
+    // Base: gen-1 state; base2: gen-2 state with one history entry.
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_record(dir, &[]);
+    assert!(out.status.success());
+    let base: serde_json::Value = st_head(dir, None);
+    let gen1_head = std::fs::read(dir.join("app.active.state")).expect("head");
+
+    let dir2_guard = st_fresh_temp();
+    let dir2 = &dir2_guard.path;
+    let _ = st_fixture_pair(dir2);
+    for _ in 0..2 {
+        let out = st_record(dir2, &[]);
+        assert!(out.status.success());
+    }
+    let base2: serde_json::Value = st_head(dir2, None);
+    assert_eq!(base2["history"].as_array().expect("history").len(), 1);
+
+    // One wrong-type mutation per table row: top, applied, evaluation,
+    // budget, applier, history entry.
+    let top_mutations: Vec<(&str, StMutation)> = vec![
+        (
+            "top-applied-array",
+            Box::new(|v| v["applied"] = serde_json::json!([])),
+        ),
+        (
+            "top-applier-string",
+            Box::new(|v| v["applier"] = serde_json::json!("x")),
+        ),
+        (
+            "top-history-object",
+            Box::new(|v| v["history"] = serde_json::json!({})),
+        ),
+        (
+            "top-history-truncated-string",
+            Box::new(|v| v["history_truncated"] = serde_json::json!("false")),
+        ),
+        (
+            "top-previous-state-number",
+            Box::new(|v| v["previous_state"] = serde_json::json!(5)),
+        ),
+        (
+            "top-receipt-sender-object",
+            Box::new(|v| v["receipt_sender"] = serde_json::json!({})),
+        ),
+        (
+            "top-secret-hash-allowed-string",
+            Box::new(|v| v["secret_hash_allowed"] = serde_json::json!("false")),
+        ),
+        (
+            "top-unknown-member",
+            Box::new(|v| v["extra"] = serde_json::json!(1)),
+        ),
+        (
+            "top-missing-applier",
+            Box::new(|v| {
+                v.as_object_mut().expect("object").remove("applier");
+            }),
+        ),
+        (
+            "top-previous-state-nonnull-gen1",
+            Box::new(|v| v["previous_state"] = serde_json::json!(st_sha256(b"x"))),
+        ),
+    ];
+    for (label, mutate) in top_mutations {
+        let out = st_forge_show(dir, &base, mutate);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(out.stdout.is_empty(), "{label}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let applied_mutations: Vec<(&str, StMutation)> = vec![
+        (
+            "applied-document-hash-bad",
+            Box::new(|v| v["applied"]["document_hash"] = serde_json::json!("sha256:xyz")),
+        ),
+        (
+            "applied-document-hash-uppercase",
+            Box::new(|v| {
+                v["applied"]["document_hash"] =
+                    serde_json::json!(format!("sha256:{}", "AA".repeat(32)));
+            }),
+        ),
+        (
+            "applied-generation-zero",
+            Box::new(|v| v["applied"]["generation"] = serde_json::json!(0)),
+        ),
+        (
+            "applied-generation-negative",
+            Box::new(|v| v["applied"]["generation"] = serde_json::json!(-1)),
+        ),
+        (
+            "applied-generation-float",
+            Box::new(|v| v["applied"]["generation"] = serde_json::json!(1.5)),
+        ),
+        (
+            "applied-generation-string",
+            Box::new(|v| v["applied"]["generation"] = serde_json::json!("1")),
+        ),
+        (
+            "applied-generation-overflow",
+            Box::new(|v| v["applied"]["generation"] = serde_json::json!(u64::MAX)),
+        ),
+        (
+            "applied-reason-bogus",
+            Box::new(|v| v["applied"]["reason"] = serde_json::json!("bogus")),
+        ),
+        (
+            "applied-reason-apply-at-gen1",
+            Box::new(|v| v["applied"]["reason"] = serde_json::json!("apply")),
+        ),
+        (
+            "applied-receipt-bad",
+            Box::new(|v| v["applied"]["receipt"] = serde_json::json!("sha256:zz")),
+        ),
+        (
+            "applied-source-name-empty",
+            Box::new(|v| v["applied"]["source_name"] = serde_json::json!("")),
+        ),
+        (
+            "applied-source-name-number",
+            Box::new(|v| v["applied"]["source_name"] = serde_json::json!(5)),
+        ),
+        (
+            "applied-lockfile-hash-only",
+            Box::new(|v| {
+                v["applied"]["lockfile_hash"] = serde_json::json!(st_sha256(b"x"));
+            }),
+        ),
+        (
+            "applied-lockfile-path-only",
+            Box::new(|v| v["applied"]["lockfile_path"] = serde_json::json!("a.lock")),
+        ),
+        (
+            "applied-lockfile-hash-bad",
+            Box::new(|v| {
+                v["applied"]["lockfile_hash"] = serde_json::json!("sha256:bad");
+                v["applied"]["lockfile_path"] = serde_json::json!("a.lock");
+            }),
+        ),
+        (
+            "applied-lockfile-path-empty",
+            Box::new(|v| {
+                v["applied"]["lockfile_hash"] = serde_json::json!(st_sha256(b"x"));
+                v["applied"]["lockfile_path"] = serde_json::json!("");
+            }),
+        ),
+        (
+            "applied-unknown-member",
+            Box::new(|v| v["applied"]["extra"] = serde_json::json!(1)),
+        ),
+        (
+            "applied-missing-source-name",
+            Box::new(|v| {
+                v["applied"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("source_name");
+            }),
+        ),
+    ];
+    for (label, mutate) in applied_mutations {
+        let out = st_forge_show(dir, &base, mutate);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(out.stdout.is_empty(), "{label}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let evaluation_mutations: Vec<(&str, StMutation)> = vec![
+        (
+            "evaluation-budget-string",
+            Box::new(|v| v["applied"]["evaluation"]["budget"] = serde_json::json!("x")),
+        ),
+        (
+            "evaluation-budget-profile-interactive",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["budget_profile"] = serde_json::json!("interactive");
+            }),
+        ),
+        (
+            "evaluation-budget-profile-number",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["budget_profile"] = serde_json::json!(1);
+            }),
+        ),
+        (
+            "evaluation-env-names-not-array",
+            Box::new(|v| v["applied"]["evaluation"]["env_names"] = serde_json::json!("A")),
+        ),
+        (
+            "evaluation-env-names-lowercase",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["env_names"] = serde_json::json!(["port"]);
+            }),
+        ),
+        (
+            "evaluation-env-names-unsorted",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["env_names"] = serde_json::json!(["B", "A"]);
+            }),
+        ),
+        (
+            "evaluation-env-names-duplicate",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["env_names"] = serde_json::json!(["A", "A"]);
+            }),
+        ),
+        (
+            "evaluation-env-names-wrong-entry",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["env_names"] = serde_json::json!(["A", 1]);
+            }),
+        ),
+        (
+            "evaluation-mode-bogus",
+            Box::new(|v| v["applied"]["evaluation"]["mode"] = serde_json::json!("bogus")),
+        ),
+        (
+            "evaluation-mode-number",
+            Box::new(|v| v["applied"]["evaluation"]["mode"] = serde_json::json!(1)),
+        ),
+        (
+            "evaluation-profile-empty",
+            Box::new(|v| v["applied"]["evaluation"]["profile"] = serde_json::json!("")),
+        ),
+        (
+            "evaluation-profile-number",
+            Box::new(|v| v["applied"]["evaluation"]["profile"] = serde_json::json!(5)),
+        ),
+        (
+            "evaluation-schema-version-empty",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["schema_version"] = serde_json::json!("");
+            }),
+        ),
+        (
+            "evaluation-schema-version-number",
+            Box::new(|v| {
+                v["applied"]["evaluation"]["schema_version"] = serde_json::json!(5);
+            }),
+        ),
+        (
+            "evaluation-tainted-string",
+            Box::new(|v| v["applied"]["evaluation"]["tainted"] = serde_json::json!("false")),
+        ),
+        (
+            "evaluation-unknown-member",
+            Box::new(|v| v["applied"]["evaluation"]["extra"] = serde_json::json!(1)),
+        ),
+        (
+            "evaluation-missing-tainted",
+            Box::new(|v| {
+                v["applied"]["evaluation"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("tainted");
+            }),
+        ),
+    ];
+    for (label, mutate) in evaluation_mutations {
+        let out = st_forge_show(dir, &base, mutate);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(out.stdout.is_empty(), "{label}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Budget: each of the seven limits rejects 0, negative, float, and
+    // string; missing and extra keys reject too.
+    for key in [
+        "nodes",
+        "depth",
+        "array_len",
+        "keys",
+        "wall_ms",
+        "value_size",
+        "total_size",
+    ] {
+        for (kind, value) in [
+            ("zero", serde_json::json!(0)),
+            ("negative", serde_json::json!(-1)),
+            ("float", serde_json::json!(1.5)),
+            ("string", serde_json::json!("1")),
+        ] {
+            let label = format!("budget-{key}-{kind}");
+            let out = st_forge_show(dir, &base, |v| {
+                v["applied"]["evaluation"]["budget"][key] = value.clone();
+            });
+            assert_eq!(out.status.code(), Some(1), "{label}");
+            assert!(out.stdout.is_empty(), "{label}");
+            assert_eq!(
+                st_stderr_codes(&out),
+                st_code_set(&["E042"]),
+                "{label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let out = st_forge_show(dir, &base, |v| {
+        v["applied"]["evaluation"]["budget"]
+            .as_object_mut()
+            .expect("object")
+            .remove("depth");
+    });
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    let out = st_forge_show(dir, &base, |v| {
+        v["applied"]["evaluation"]["budget"]["extra"] = serde_json::json!(1);
+    });
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+
+    let applier_mutations: Vec<(&str, StMutation)> = vec![
+        (
+            "applier-kid-empty",
+            Box::new(|v| v["applier"]["kid"] = serde_json::json!("")),
+        ),
+        (
+            "applier-kid-number",
+            Box::new(|v| v["applier"]["kid"] = serde_json::json!(5)),
+        ),
+        (
+            "applier-path-empty",
+            Box::new(|v| v["applier"]["path"] = serde_json::json!("")),
+        ),
+        (
+            "applier-path-number",
+            Box::new(|v| v["applier"]["path"] = serde_json::json!(5)),
+        ),
+        (
+            "applier-unknown-member",
+            Box::new(|v| v["applier"]["extra"] = serde_json::json!(1)),
+        ),
+        (
+            "applier-missing-path",
+            Box::new(|v| {
+                v["applier"].as_object_mut().expect("object").remove("path");
+            }),
+        ),
+    ];
+    for (label, mutate) in applier_mutations {
+        let out = st_forge_show(dir, &base, mutate);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(out.stdout.is_empty(), "{label}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // History entry rows (gen-2 head with one gen-1 genesis entry).
+    let history_mutations: Vec<(&str, StMutation)> = vec![
+        (
+            "history-document-hash-bad",
+            Box::new(|v| v["history"][0]["document_hash"] = serde_json::json!("sha256:x")),
+        ),
+        (
+            "history-generation-zero",
+            Box::new(|v| v["history"][0]["generation"] = serde_json::json!(0)),
+        ),
+        (
+            "history-generation-wrong-sequence",
+            Box::new(|v| v["history"][0]["generation"] = serde_json::json!(2)),
+        ),
+        (
+            "history-generation-string",
+            Box::new(|v| v["history"][0]["generation"] = serde_json::json!("1")),
+        ),
+        (
+            "history-reason-bogus",
+            Box::new(|v| v["history"][0]["reason"] = serde_json::json!("bogus")),
+        ),
+        (
+            "history-reason-not-genesis-at-gen1",
+            Box::new(|v| v["history"][0]["reason"] = serde_json::json!("apply")),
+        ),
+        (
+            "history-entry-unknown-member",
+            Box::new(|v| v["history"][0]["extra"] = serde_json::json!(1)),
+        ),
+        (
+            "history-entry-not-object",
+            Box::new(|v| v["history"] = serde_json::json!([5])),
+        ),
+        (
+            "history-length-mismatch",
+            Box::new(|v| v["history"] = serde_json::json!([])),
+        ),
+        (
+            "history-truncated-disagrees",
+            Box::new(|v| v["history_truncated"] = serde_json::json!(true)),
+        ),
+        (
+            "history-entry-missing-reason",
+            Box::new(|v| {
+                v["history"][0]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("reason");
+            }),
+        ),
+        (
+            "applied-reason-genesis-at-gen2",
+            Box::new(|v| v["applied"]["reason"] = serde_json::json!("genesis")),
+        ),
+        (
+            "previous-state-null-at-gen2",
+            Box::new(|v| v["previous_state"] = serde_json::Value::Null),
+        ),
+        (
+            "previous-state-bad-sha-at-gen2",
+            Box::new(|v| v["previous_state"] = serde_json::json!("sha256:bad")),
+        ),
+    ];
+    for (label, mutate) in history_mutations {
+        let out = st_forge_show(dir2, &base2, mutate);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(out.stdout.is_empty(), "{label}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E042"]),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Canonicality: alternate escape spellings of the same value are
+    // non-canonical E042 at show step (4).
+    let canonical_text = String::from_utf8(gen1_head.clone()).expect("utf8");
+    let alternate_escape =
+        canonical_text.replacen("\"reason\":\"genesis\"", "\"reason\":\"\\u0067enesis\"", 1);
+    assert_ne!(alternate_escape, canonical_text);
+    st_expect_e042(dir, alternate_escape.as_bytes(), "alternate-escape");
+    let spaced = canonical_text.replacen("\"generation\":1", "\"generation\": 1", 1);
+    assert_ne!(spaced, canonical_text);
+    st_expect_e042(dir, spaced.as_bytes(), "non-canonical-space");
+    let escaped_dot = canonical_text.replacen(
+        "\"source_name\":\"app.active\"",
+        "\"source_name\":\"app\\u002eactive\"",
+        1,
+    );
+    assert_ne!(escaped_dot, canonical_text);
+    st_expect_e042(dir, escaped_dot.as_bytes(), "alternate-escape-dot");
+
+    // Retained boundary arms alone: unverifiable state-version-unknown.
+    let boundary_mutations: Vec<(&str, StMutation)> = vec![
+        (
+            "boundary-state-version-missing",
+            Box::new(|v| {
+                v.as_object_mut().expect("object").remove("state_version");
+            }),
+        ),
+        (
+            "boundary-state-version-string",
+            Box::new(|v| v["state_version"] = serde_json::json!("2")),
+        ),
+        (
+            "boundary-state-version-float",
+            Box::new(|v| v["state_version"] = serde_json::json!(2.0)),
+        ),
+        (
+            "boundary-state-version-3",
+            Box::new(|v| v["state_version"] = serde_json::json!(3)),
+        ),
+        (
+            "boundary-state-version-0",
+            Box::new(|v| v["state_version"] = serde_json::json!(0)),
+        ),
+        (
+            "boundary-evaluation-missing",
+            Box::new(|v| {
+                v["applied"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("evaluation");
+            }),
+        ),
+        (
+            "boundary-evaluation-string",
+            Box::new(|v| v["applied"]["evaluation"] = serde_json::json!("x")),
+        ),
+    ];
+    for (label, mutate) in boundary_mutations {
+        let mut value = base.clone();
+        mutate(&mut value);
+        let bytes = active_core::state::canonical_state_value_bytes(&value);
+        st_expect_unverifiable(dir, &bytes, "state-version-unknown", label);
+    }
+
+    // Boundary plus an independent E042 defect: E042 wins at step (4).
+    let boundary_defects: Vec<(&str, StMutation)> = vec![
+        (
+            "boundary-version3-plus-top-unknown",
+            Box::new(|v| {
+                v["state_version"] = serde_json::json!(3);
+                v["extra"] = serde_json::json!(1);
+            }),
+        ),
+        (
+            "boundary-eval-missing-plus-top-unknown",
+            Box::new(|v| {
+                v["applied"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("evaluation");
+                v["extra"] = serde_json::json!(1);
+            }),
+        ),
+        (
+            "boundary-version3-plus-eval-unknown",
+            Box::new(|v| {
+                v["state_version"] = serde_json::json!(3);
+                v["applied"]["evaluation"]["extra"] = serde_json::json!(1);
+            }),
+        ),
+        (
+            "boundary-version3-plus-eval-wrong-type",
+            Box::new(|v| {
+                v["state_version"] = serde_json::json!(3);
+                v["applied"]["evaluation"]["tainted"] = serde_json::json!("false");
+            }),
+        ),
+    ];
+    for (label, mutate) in boundary_defects {
+        let mut value = base.clone();
+        mutate(&mut value);
+        let bytes = active_core::state::canonical_state_value_bytes(&value);
+        st_expect_e042(dir, &bytes, label);
+    }
+    let _ = &gen1_head;
+}
+
+fn st_forgery_bound_chain_version_subcases() {
+    // bound mismatch plus unknown version = E039 at (5).
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_record(dir, &[]);
+    assert!(out.status.success());
+    let mut base: serde_json::Value = st_head(dir, None);
+    base["state_version"] = serde_json::json!(3);
+    let bytes = active_core::state::canonical_state_value_bytes(&base);
+    std::fs::write(dir.join("other.state"), &bytes).expect("write other");
+    let out = st_run(
+        dir,
+        &[
+            "sign",
+            "--force",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            STATE_KID,
+            "other.state",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "show",
+            "app.active",
+            "--state",
+            "other.state",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+
+    // chain-missing and chain-mismatch plus unknown version: the chain
+    // outcome at (6) wins over the version boundary at (7).
+    for (label, expected, corrupt) in [
+        ("chain-missing", "chain-missing", None),
+        ("chain-mismatch", "chain-mismatch", Some(b"junk".as_slice())),
+    ] {
+        let dir2_guard = st_fresh_temp();
+        let dir2 = &dir2_guard.path;
+        let _ = st_fixture_pair(dir2);
+        for _ in 0..2 {
+            let out = st_record(dir2, &[]);
+            assert!(out.status.success());
+        }
+        let mut head: serde_json::Value = st_head(dir2, None);
+        head["state_version"] = serde_json::json!(3);
+        let bytes = active_core::state::canonical_state_value_bytes(&head);
+        std::fs::write(dir2.join("app.active.state"), &bytes).expect("write forged");
+        st_resign(dir2, None, STATE_KID, &[]);
+        let archive = dir2.join("app.active.state.1");
+        match corrupt {
+            Some(junk) => std::fs::write(&archive, junk).expect("corrupt archive"),
+            None => std::fs::remove_file(&archive).expect("remove archive"),
+        }
+        let out = st_run(
+            dir2,
+            &["state", "show", "app.active", "--trust-keys", "trust.toml"],
+        );
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert_eq!(
+            out.stdout,
+            format!("{{\"reason\":\"{expected}\",\"state\":\"unverifiable\"}}\n").as_bytes(),
+            "{label}"
+        );
+    }
+}
+
+fn st_forgery_show_order_subcases() {
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_record(dir, &[]);
+    assert!(out.status.success());
+    let head_bytes = std::fs::read(dir.join("app.active.state")).expect("head");
+    let sidecar_bytes = std::fs::read(dir.join("app.active.state.sig")).expect("sidecar");
+    let sidecar_text = String::from_utf8(sidecar_bytes.clone()).expect("utf8 sidecar");
+    let public = std::fs::read_to_string(dir.join("fixture.public")).expect("public");
+    let show = |extra: &[&str]| {
+        let mut args: Vec<&str> = vec!["--trust-keys", "trust.toml"];
+        args.extend_from_slice(extra);
+        st_show(dir, &args)
+    };
+
+    // Trust-load failures are E032 at step (2), stderr only, before any
+    // sidecar/state judgement.
+    for (name, body) in [
+        ("bad-toml", "not toml [[["),
+        ("no-keys", "revoked = []\n"),
+        (
+            "bad-public",
+            "[[keys]]\nid = \"fixture-state\"\npublic = \"zz\"\n",
+        ),
+    ] {
+        st_write_str(dir, "bad-trust.toml", body);
+        let out = st_show(dir, &["--trust-keys", "bad-trust.toml"]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]), "{name}");
+    }
+    // Ordinary mode: a malformed entry-level agents value verifies
+    // exactly as with that field absent.
+    for (name, agents_line) in [
+        ("agents-non-array", "agents = \"oops\"\n"),
+        ("agents-mixed-array", "agents = [1, \"a\"]\n"),
+    ] {
+        st_write_str(
+            dir,
+            "agents-trust.toml",
+            &format!("[[keys]]\nid = \"{STATE_KID}\"\npublic = \"{public}\"\n{agents_line}"),
+        );
+        let out = st_show(dir, &["--trust-keys", "agents-trust.toml"]);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice(),
+            "{name}"
+        );
+    }
+    // Duplicate agents key is malformed in both modes.
+    st_write_str(
+        dir,
+        "dup-agents.toml",
+        &format!(
+            "[[keys]]\nid = \"{STATE_KID}\"\npublic = \"{public}\"\nagents = []\nagents = []\n"
+        ),
+    );
+    let out = st_show(dir, &["--trust-keys", "dup-agents.toml"]);
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+
+    // revoked kid E038, unknown kid E032.
+    st_write_str(
+        dir,
+        "revoked.toml",
+        &format!(
+            "revoked = [\"{STATE_KID}\"]\n[[keys]]\nid = \"{STATE_KID}\"\npublic = \"{public}\"\n"
+        ),
+    );
+    let out = st_show(dir, &["--trust-keys", "revoked.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E038"]));
+    st_write_str(
+        dir,
+        "unknown.toml",
+        &format!("[[keys]]\nid = \"other-kid\"\npublic = \"{public}\"\n"),
+    );
+    let out = st_show(dir, &["--trust-keys", "unknown.toml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+
+    // role-or-version-carrying sidecar is E039 immediately after sidecar
+    // parse, before bound-path, revoked, unknown-kid, expiry, signature.
+    for extra_line in ["role = \"overlay\"\n", "version = \"1.0.0\"\n"] {
+        st_write_str(
+            dir,
+            "app.active.state.sig",
+            &format!("{extra_line}{sidecar_text}"),
+        );
+        let out = show(&[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+    }
+    // Role-carrying sidecar with a mismatched bound path still E039.
+    st_write_str(
+        dir,
+        "app.active.state.sig",
+        &format!(
+            "role = \"overlay\"\n{}",
+            sidecar_text.replace("path = \"app.active.state\"", "path = \"elsewhere.state\"")
+        ),
+    );
+    let out = show(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+    std::fs::write(dir.join("app.active.state.sig"), &sidecar_bytes).expect("restore sidecar");
+
+    // Malformed sidecar / missing sidecar / directory sidecar / non-UTF-8
+    // sidecar: E032 with a readable head.
+    for (name, action) in [
+        ("malformed", 0),
+        ("missing", 1),
+        ("directory", 2),
+        ("non-utf8", 3),
+    ] {
+        let sidecar_path = dir.join("app.active.state.sig");
+        match action {
+            0 => std::fs::write(&sidecar_path, b"not toml [[[").expect("malformed"),
+            1 => std::fs::remove_file(&sidecar_path).expect("remove"),
+            2 => {
+                std::fs::remove_file(&sidecar_path).expect("remove");
+                std::fs::create_dir(&sidecar_path).expect("dir sidecar");
+            }
+            _ => std::fs::write(&sidecar_path, [0xffu8, 0xfe]).expect("non-utf8"),
+        }
+        let out = show(&[]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]), "{name}");
+        if action == 2 {
+            std::fs::remove_dir(&sidecar_path).expect("remove dir sidecar");
+        }
+        std::fs::write(&sidecar_path, &sidecar_bytes).expect("restore sidecar");
+    }
+
+    // Expired sidecar E037; malformed expires E032; signature mismatch E032.
+    st_resign(dir, None, STATE_KID, &["--expires", "2000-01-01"]);
+    let out = show(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E037"]));
+    st_resign(dir, None, STATE_KID, &[]);
+    st_write_str(
+        dir,
+        "app.active.state.sig",
+        &format!("expires = \"not-a-date\"\n{sidecar_text}"),
+    );
+    let out = show(&[]);
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    std::fs::write(dir.join("app.active.state.sig"), &sidecar_bytes).expect("restore sidecar");
+    let mut tampered = head_bytes.clone();
+    let idx = tampered
+        .windows(b"\"generation\":1".len())
+        .position(|window| window == b"\"generation\":1")
+        .expect("generation");
+    tampered[idx + "\"generation\":".len()] = b'2';
+    std::fs::write(dir.join("app.active.state"), &tampered).expect("tampered head");
+    let out = show(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    std::fs::write(dir.join("app.active.state"), &head_bytes).expect("restore head");
+
+    // Missing head plus malformed sidecar = E042 (head read first).
+    std::fs::remove_file(dir.join("app.active.state")).expect("remove head");
+    std::fs::write(dir.join("app.active.state.sig"), b"not toml [[[").expect("bad sidecar");
+    let out = show(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    // Oversize head plus role-carrying sidecar = E042 (head read first).
+    std::fs::write(
+        dir.join("app.active.state"),
+        vec![b'x'; 4 * 1024 * 1024 + 1],
+    )
+    .expect("oversize head");
+    st_write_str(
+        dir,
+        "app.active.state.sig",
+        &format!("role = \"overlay\"\n{sidecar_text}"),
+    );
+    let out = show(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    std::fs::write(dir.join("app.active.state"), &head_bytes).expect("restore head");
+    std::fs::write(dir.join("app.active.state.sig"), &sidecar_bytes).expect("restore sidecar");
+
+    // Bound mismatch: copied state under another name and a
+    // different-directory spelling both refuse E039.
+    std::fs::copy(dir.join("app.active.state"), dir.join("other.state")).expect("copy head");
+    std::fs::copy(
+        dir.join("app.active.state.sig"),
+        dir.join("other.state.sig"),
+    )
+    .expect("copy sidecar");
+    let out = show(&["--state", "other.state"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+    std::fs::create_dir_all(dir.join("sub")).expect("sub dir");
+    std::fs::copy(
+        dir.join("app.active.state"),
+        dir.join("sub/app.active.state"),
+    )
+    .expect("copy head");
+    std::fs::copy(
+        dir.join("app.active.state.sig"),
+        dir.join("sub/app.active.state.sig"),
+    )
+    .expect("copy sidecar");
+    let out = show(&["--state", "sub/app.active.state"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+
+    // ./-prefixed applier/sidecar spellings equal only after both-side
+    // normalize_identity verify; a different-directory spelling refuses.
+    let dir_dot_guard = st_fresh_temp();
+    let dir_dot = &dir_dot_guard.path;
+    let _ = st_fixture_pair(dir_dot);
+    let out = st_record(dir_dot, &["--state", "./app.active.state"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for spelling in ["app.active.state", "./app.active.state"] {
+        let out = st_show(
+            dir_dot,
+            &["--state", spelling, "--trust-keys", "trust.toml"],
+        );
+        assert!(
+            out.status.success(),
+            "{spelling}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+        );
+    }
+    std::fs::create_dir_all(dir_dot.join("sub")).expect("sub");
+    std::fs::copy(
+        dir_dot.join("app.active.state"),
+        dir_dot.join("sub/app.active.state"),
+    )
+    .expect("copy head");
+    std::fs::copy(
+        dir_dot.join("app.active.state.sig"),
+        dir_dot.join("sub/app.active.state.sig"),
+    )
+    .expect("copy sidecar");
+    let out = st_show(
+        dir_dot,
+        &[
+            "--state",
+            "sub/app.active.state",
+            "--trust-keys",
+            "trust.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+}
+
+fn st_forgery_predecessor_subcases() {
+    // Predecessor tamper, wrong kid, key rotation, and the invalid-reason
+    // pairwise sub-cases.
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_record(dir, &[]);
+    assert!(out.status.success());
+    let head_bytes = std::fs::read(dir.join("app.active.state")).expect("head");
+    let sidecar_bytes = std::fs::read(dir.join("app.active.state.sig")).expect("sidecar");
+    let secret_bytes = std::fs::read(dir.join("fixture.secret")).expect("secret");
+    let head_value: serde_json::Value = serde_json::from_slice(&head_bytes).expect("json");
+
+    // Tampered predecessor without re-signing refuses E032; nothing is
+    // written and no generation is allocated.
+    let mut tampered = head_bytes.clone();
+    let doc_hash_pos = tampered
+        .windows(b"\"document_hash\":\"sha256:".len())
+        .position(|window| window == b"\"document_hash\":\"sha256:")
+        .expect("document_hash")
+        + "\"document_hash\":\"sha256:".len();
+    tampered[doc_hash_pos] = if tampered[doc_hash_pos] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    std::fs::write(dir.join("app.active.state"), &tampered).expect("tampered predecessor");
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    assert_eq!(
+        std::fs::read(dir.join("app.active.state")).expect("head"),
+        tampered
+    );
+    assert_eq!(
+        std::fs::read(dir.join("app.active.state.sig")).expect("sidecar"),
+        sidecar_bytes
+    );
+    assert!(std::fs::symlink_metadata(dir.join("app.active.state.1")).is_err());
+
+    // Non-canonical predecessor bytes re-signed are E042.
+    let spaced = String::from_utf8(head_bytes.clone())
+        .expect("utf8")
+        .replacen("\"generation\":1", "\"generation\": 1", 1);
+    std::fs::write(dir.join("app.active.state"), spaced.as_bytes()).expect("spaced");
+    st_resign(dir, None, STATE_KID, &[]);
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+
+    // Malformed predecessor re-signed is E042.
+    std::fs::write(dir.join("app.active.state"), b"{\"truncated\":").expect("malformed");
+    st_resign(dir, None, STATE_KID, &[]);
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+
+    // Unknown-version predecessor re-signed is E042 (record never extends
+    // an unknown-version state).
+    let mut unknown = head_value.clone();
+    unknown["state_version"] = serde_json::json!(3);
+    std::fs::write(
+        dir.join("app.active.state"),
+        active_core::state::canonical_state_value_bytes(&unknown),
+    )
+    .expect("unknown version");
+    st_resign(dir, None, STATE_KID, &[]);
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+
+    // Wrong-kid predecessor: unknown signing key E032 under --kid
+    // fixture-state, and applier-kid mismatch E039 under --kid other-kid.
+    std::fs::write(dir.join("app.active.state"), &head_bytes).expect("restore head");
+    st_resign(dir, None, "other-kid", &[]);
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    let out = st_run(
+        dir,
+        &[
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            "other-kid",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+
+    // Key rotation with the same kid refuses E032.
+    std::fs::write(dir.join("app.active.state.sig"), &sidecar_bytes).expect("restore sidecar");
+    let out = st_run(dir, &["keygen", "--out", "rot"]);
+    assert!(out.status.success());
+    std::fs::copy(dir.join("rot.secret"), dir.join("fixture.secret")).expect("rotate key");
+    let out = st_record(dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+    std::fs::write(dir.join("fixture.secret"), &secret_bytes).expect("restore key");
+
+    // genesis + malformed predecessor = E042 (not exit 2).
+    let dir_g = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_g.path);
+    let out = st_record(&dir_g.path, &[]);
+    assert!(out.status.success());
+    std::fs::write(dir_g.path.join("app.active.state"), b"{\"truncated\":").expect("malformed");
+    st_resign(&dir_g.path, None, STATE_KID, &[]);
+    let out = st_record(&dir_g.path, &["--reason", "genesis"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    // genesis + unknown-version predecessor = E042.
+    let g_head: serde_json::Value = {
+        let dir_ok = st_fresh_temp();
+        let _ = st_fixture_pair(&dir_ok.path);
+        let out = st_record(&dir_ok.path, &[]);
+        assert!(out.status.success());
+        let mut value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir_ok.path.join("app.active.state")).expect("head"),
+        )
+        .expect("json");
+        value["state_version"] = serde_json::json!(3);
+        let bytes = active_core::state::canonical_state_value_bytes(&value);
+        std::fs::write(dir_g.path.join("app.active.state"), &bytes).expect("unknown version");
+        st_resign(&dir_g.path, None, STATE_KID, &[]);
+        let out = st_record(&dir_g.path, &["--reason", "genesis"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+        value
+    };
+    let _ = g_head;
+
+    // genesis + valid head with missing/malformed sidecar = E032.
+    for malformed in [false, true] {
+        let dir_s = st_fresh_temp();
+        let _ = st_fixture_pair(&dir_s.path);
+        let out = st_record(&dir_s.path, &[]);
+        assert!(out.status.success());
+        let sidecar = dir_s.path.join("app.active.state.sig");
+        if malformed {
+            std::fs::write(&sidecar, b"not toml [[[").expect("malformed sidecar");
+        } else {
+            std::fs::remove_file(&sidecar).expect("missing sidecar");
+        }
+        let out = st_record(&dir_s.path, &["--reason", "genesis"]);
+        assert_eq!(out.status.code(), Some(1), "malformed={malformed}");
+        assert_eq!(
+            st_stderr_codes(&out),
+            st_code_set(&["E032"]),
+            "malformed={malformed}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // apply/rollback + absent predecessor = invalid-reason exit 2 (control).
+    let dir_a = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_a.path);
+    for reason in ["apply", "rollback"] {
+        let out = st_record(&dir_a.path, &["--reason", reason]);
+        assert_eq!(out.status.code(), Some(2), "{reason}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            "Error: invalid-reason: apply and rollback require a predecessor\n"
+        );
+    }
+
+    // Generation overflow: a predecessor at i64::MAX refuses E042 under
+    // the lock before any archive, signing, or head write.
+    let dir_overflow = st_fresh_temp();
+    let _ = st_fixture_pair(&dir_overflow.path);
+    let receipt_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir_overflow.path.join("receipt.active")).expect("receipt"),
+    )
+    .expect("json");
+    let document_hash = receipt_json["result"].as_str().expect("result");
+    let max_predecessor = st_write_predecessor(
+        &dir_overflow.path,
+        "app.active.state",
+        "app.active.state",
+        i64::MAX,
+        document_hash,
+    );
+    let out = st_record(&dir_overflow.path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(st_stderr_codes(&out), st_code_set(&["E042"]));
+    assert_eq!(
+        std::fs::read(dir_overflow.path.join("app.active.state")).expect("head"),
+        max_predecessor,
+        "the overflow refusal writes nothing"
+    );
+    assert!(std::fs::symlink_metadata(
+        dir_overflow
+            .path
+            .join(format!("app.active.state.{}", i64::MAX))
+    )
+    .is_err());
+}
+
+fn st_forgery_orphan_and_prune_subcases() {
+    // Orphan archives with generation >= head are ignored by show and
+    // record; they are never pruned or read.
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    let out = st_record(dir, &[]);
+    assert!(out.status.success());
+    let orphan = dir.join("app.active.state.5");
+    std::fs::write(&orphan, b"orphan-archive").expect("orphan");
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    let out = st_record(dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&orphan).expect("orphan"), b"orphan-archive");
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":2,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+    std::fs::write(dir.join("app.active.state.9"), b"orphan-9").expect("orphan 9");
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(out.status.success());
+
+    // Prune boundary at generation 10: history/archives 9..2, gen-1
+    // archive pruned, chain to generation 9 still verifies.
+    let dir10_guard = st_fresh_temp();
+    let dir10 = &dir10_guard.path;
+    let _ = st_fixture_pair(dir10);
+    for _ in 0..10 {
+        let out = st_record(dir10, &[]);
+        assert!(out.status.success());
+    }
+    assert!(std::fs::symlink_metadata(dir10.join("app.active.state.1")).is_err());
+    for generation in 2..=9 {
+        assert!(
+            dir10
+                .join(format!("app.active.state.{generation}"))
+                .is_file(),
+            "generation {generation} archive retained"
+        );
+    }
+    let head10 = st_head(dir10, None);
+    assert_eq!(head10["applied"]["generation"], 10);
+    assert_eq!(head10["history"].as_array().expect("history").len(), 8);
+    assert_eq!(head10["history_truncated"], serde_json::json!(true));
+    let out = st_show(dir10, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":10,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+    );
+
+    // Two failing unlinks (directory prune targets) emit the prune
+    // warning exactly once after any stored diagnostics and before
+    // stdout, never twice.
+    let dir_fail_guard = st_fresh_temp();
+    let dir_fail = &dir_fail_guard.path;
+    let warning_doc = "port = 1\nport = 1\n";
+    let receipt = st_make_receipt(warning_doc, &[], None, "strict");
+    st_write_str(dir_fail, "app.active", warning_doc);
+    st_write(dir_fail, "receipt.active", &receipt.bytes);
+    st_key(dir_fail);
+    let predecessor = st_write_predecessor(
+        dir_fail,
+        "app.active.state",
+        "app.active.state",
+        11,
+        &receipt.result,
+    );
+    for generation in [1u64, 2u64] {
+        let dir_target = dir_fail.join(format!("app.active.state.{generation}"));
+        std::fs::create_dir(&dir_target).expect("prune directory target");
+        std::fs::write(dir_target.join("child"), b"child").expect("child");
+    }
+    std::fs::write(dir_fail.join("app.active.state.3"), b"remove-me").expect("regular target");
+    let out = st_record(dir_fail, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        stderr,
+        format!(
+            "app.active:2:1: [Warning] W011: duplicate key 'port'; last wins\n{}",
+            ST_PRUNE_WARNING_LINE
+        ),
+        "stored diagnostics then exactly one prune warning"
+    );
+    assert_eq!(
+        stderr.matches("could not prune old state archive").count(),
+        1
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"generation\":12,\"state\":\"app.active.state\"}\n".as_slice()
+    );
+    assert!(dir_fail.join("app.active.state.1").is_dir());
+    assert!(dir_fail.join("app.active.state.2").is_dir());
+    assert!(std::fs::symlink_metadata(dir_fail.join("app.active.state.3")).is_err());
+    assert_eq!(
+        std::fs::read(dir_fail.join("app.active.state.11")).expect("archive"),
+        predecessor
+    );
+}
+
+fn st_forgery_symlink_hardlink_subcases() {
+    const HEAD_SYMLINK_LINE: &str =
+        "Error: refusing aliased state output path: state head is a symlink or reparse point\n";
+    // Hardlinked head: show via the recorded name verifies stale:false; a
+    // copied sidecar under the alias name still refuses E039 (bound path).
+    let dir_guard = st_fresh_temp();
+    let dir = &dir_guard.path;
+    let _ = st_fixture_pair(dir);
+    for _ in 0..2 {
+        let out = st_record(dir, &[]);
+        assert!(out.status.success());
+    }
+    let alias = dir.join("alias.state");
+    if st_try_hardlink(&dir.join("app.active.state"), &alias, "head alias") {
+        let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            b"{\"generation\":2,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+        );
+        // Show reads the hardlinked head through the alias name too:
+        // with no alias sidecar the head read succeeds and the sidecar
+        // step is E032, never a hardlink refusal.
+        let out = st_show(
+            dir,
+            &["--state", "alias.state", "--trust-keys", "trust.toml"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+        // A sidecar re-signed bound to the alias name passes sidecar
+        // verification and refuses E039 at show step (5): the head's
+        // applier.path is the recorded name, and step (5) pins
+        // normalize(applier.path) == normalize(sidecar path). A hardlink
+        // name with a distinct normalized identity cannot satisfy both
+        // step (3) (sidecar bound to the shown name) and step (5)
+        // (applier.path equal to it); the normalize-equivalent alias arm
+        // below pins the case that does verify stale:false.
+        st_resign(dir, Some("alias.state"), STATE_KID, &[]);
+        let out = st_show(
+            dir,
+            &["--state", "alias.state", "--trust-keys", "trust.toml"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+        // A sidecar copied from the recorded name is bound to that name
+        // and still refuses E039 under the alias.
+        std::fs::copy(
+            dir.join("app.active.state.sig"),
+            dir.join("alias.state.sig"),
+        )
+        .expect("copy sidecar");
+        let out = st_show(
+            dir,
+            &["--state", "alias.state", "--trust-keys", "trust.toml"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E039"]));
+    } else {
+        st_hardlink_n_a("head alias");
+    }
+
+    // Symlinked head + sidecar + generation-1 archive: show follows and
+    // verifies stale:false; dangling sidecar link = E032; dangling
+    // archive link = chain-missing.
+    let sym_guard = st_fresh_temp();
+    let sym_dir = &sym_guard.path;
+    let _ = st_fixture_pair(sym_dir);
+    for _ in 0..2 {
+        let out = st_record(sym_dir, &[]);
+        assert!(out.status.success());
+    }
+    let real = sym_dir.join("real");
+    std::fs::create_dir_all(&real).expect("real dir");
+    for name in [
+        "app.active.state",
+        "app.active.state.sig",
+        "app.active.state.1",
+    ] {
+        std::fs::rename(sym_dir.join(name), real.join(name)).expect("move real file");
+    }
+    let mut all_linked = true;
+    for name in [
+        "app.active.state",
+        "app.active.state.sig",
+        "app.active.state.1",
+    ] {
+        if !st_try_symlink_file(&real.join(name), &sym_dir.join(name)) {
+            all_linked = false;
+            break;
+        }
+    }
+    if all_linked {
+        let out = st_show(sym_dir, &["--trust-keys", "trust.toml"]);
+        assert!(
+            out.status.success(),
+            "show through symlinked head+sidecar+archive: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            b"{\"generation\":2,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+        );
+        // Dangling sidecar link = E032.
+        std::fs::remove_file(sym_dir.join("app.active.state.sig")).expect("remove link");
+        assert!(st_try_symlink_file(
+            &sym_dir.join("missing-sidecar-target"),
+            &sym_dir.join("app.active.state.sig")
+        ));
+        let out = st_show(sym_dir, &["--trust-keys", "trust.toml"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(st_stderr_codes(&out), st_code_set(&["E032"]));
+        std::fs::remove_file(sym_dir.join("app.active.state.sig")).expect("remove dangling");
+        assert!(st_try_symlink_file(
+            &real.join("app.active.state.sig"),
+            &sym_dir.join("app.active.state.sig")
+        ));
+        // Dangling archive link = chain-missing.
+        std::fs::remove_file(sym_dir.join("app.active.state.1")).expect("remove archive link");
+        assert!(st_try_symlink_file(
+            &sym_dir.join("missing-archive-target"),
+            &sym_dir.join("app.active.state.1")
+        ));
+        let out = st_show(sym_dir, &["--trust-keys", "trust.toml"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            out.stdout,
+            b"{\"reason\":\"chain-missing\",\"state\":\"unverifiable\"}\n".as_slice()
+        );
+    } else {
+        eprintln!("n/a: symlink creation is not permitted on this platform");
+    }
+
+    // Record over a symlinked head refuses with the exact line; link and
+    // target stay byte-identical and no generation is allocated.
+    let link_head_guard = st_fresh_temp();
+    let link_head = &link_head_guard.path;
+    let _ = st_fixture_pair(link_head);
+    let out = st_record(link_head, &[]);
+    assert!(out.status.success());
+    let gen1_head = std::fs::read(link_head.join("app.active.state")).expect("head");
+    std::fs::rename(
+        link_head.join("app.active.state"),
+        link_head.join("real.state"),
+    )
+    .expect("move head");
+    if st_try_symlink_file(
+        &link_head.join("real.state"),
+        &link_head.join("app.active.state"),
+    ) {
+        let out = st_record(link_head, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            HEAD_SYMLINK_LINE
+        );
+        assert_eq!(
+            std::fs::read(link_head.join("real.state")).expect("target"),
+            gen1_head
+        );
+        assert!(
+            std::fs::symlink_metadata(link_head.join("app.active.state"))
+                .expect("link metadata")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(std::fs::symlink_metadata(link_head.join("app.active.state.1")).is_err());
+    } else {
+        eprintln!("n/a: symlink creation is not permitted on this platform");
+    }
+
+    // Record through each name of a hardlinked head refuses with the
+    // exact hardlink line, both names byte-identical, no generation
+    // allocated; removing the extra name lets the next record succeed
+    // with the next contiguous generation.
+    let hard_guard = st_fresh_temp();
+    let hard_dir = &hard_guard.path;
+    let _ = st_fixture_pair(hard_dir);
+    let out = st_record(hard_dir, &[]);
+    assert!(out.status.success());
+    let gen1_head = std::fs::read(hard_dir.join("app.active.state")).expect("head");
+    let extra = hard_dir.join("extra.state");
+    if st_try_hardlink(
+        &hard_dir.join("app.active.state"),
+        &extra,
+        "hardlinked head",
+    ) {
+        for extra_args in [vec![], vec!["--state", "extra.state"]] {
+            let out = st_record(hard_dir, &extra_args);
+            assert_eq!(out.status.code(), Some(1), "{extra_args:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr).as_ref(),
+                ST_HEAD_HARDLINK_LINE,
+                "{extra_args:?}"
+            );
+            assert_eq!(
+                std::fs::read(hard_dir.join("app.active.state")).expect("head"),
+                gen1_head
+            );
+            assert_eq!(std::fs::read(&extra).expect("extra"), gen1_head);
+            assert!(std::fs::symlink_metadata(hard_dir.join("app.active.state.1")).is_err());
+            assert!(std::fs::symlink_metadata(hard_dir.join("extra.state.sig")).is_err());
+        }
+        std::fs::remove_file(&extra).expect("remove extra name");
+        let out = st_record(hard_dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&out), 2);
+    } else {
+        st_hardlink_n_a("hardlinked head");
+    }
+
+    // Sidecar and archive symlinks are replaced themselves on record; the
+    // former targets stay byte-identical.
+    let side_guard = st_fresh_temp();
+    let side_dir = &side_guard.path;
+    let _ = st_fixture_pair(side_dir);
+    let out = st_record(side_dir, &[]);
+    assert!(out.status.success());
+    let gen1_sidecar = std::fs::read(side_dir.join("app.active.state.sig")).expect("sidecar");
+    std::fs::rename(
+        side_dir.join("app.active.state.sig"),
+        side_dir.join("real-sig.bin"),
+    )
+    .expect("move sidecar");
+    if st_try_symlink_file(
+        &side_dir.join("real-sig.bin"),
+        &side_dir.join("app.active.state.sig"),
+    ) {
+        let side_target_perms = st_permission_identity(&side_dir.join("real-sig.bin"));
+        let out = st_record(side_dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(side_dir.join("real-sig.bin")).expect("target"),
+            gen1_sidecar,
+            "the former sidecar target stays byte-identical"
+        );
+        assert_eq!(
+            st_permission_identity(&side_dir.join("real-sig.bin")),
+            side_target_perms,
+            "the former sidecar target stays permission-identical"
+        );
+        assert!(
+            !std::fs::symlink_metadata(side_dir.join("app.active.state.sig"))
+                .expect("sidecar metadata")
+                .file_type()
+                .is_symlink()
+        );
+        let out = st_show(side_dir, &["--trust-keys", "trust.toml"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            b"{\"generation\":2,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+        );
+    } else {
+        eprintln!("n/a: symlink creation is not permitted on this platform");
+    }
+
+    let archive_guard = st_fresh_temp();
+    let archive_dir = &archive_guard.path;
+    let _ = st_fixture_pair(archive_dir);
+    let out = st_record(archive_dir, &[]);
+    assert!(out.status.success());
+    let gen1_head = std::fs::read(archive_dir.join("app.active.state")).expect("head");
+    let archive_target = archive_dir.join("real-archive.bin");
+    std::fs::write(&archive_target, b"old-archive-target").expect("archive target");
+    if st_try_symlink_file(&archive_target, &archive_dir.join("app.active.state.1")) {
+        let archive_target_perms = st_permission_identity(&archive_target);
+        let out = st_record(archive_dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&archive_target).expect("target"),
+            b"old-archive-target",
+            "the former archive target stays byte-identical"
+        );
+        assert_eq!(
+            st_permission_identity(&archive_target),
+            archive_target_perms,
+            "the former archive target stays permission-identical"
+        );
+        assert_eq!(
+            std::fs::read(archive_dir.join("app.active.state.1")).expect("archive"),
+            gen1_head
+        );
+        assert!(
+            !std::fs::symlink_metadata(archive_dir.join("app.active.state.1"))
+                .expect("archive metadata")
+                .file_type()
+                .is_symlink()
+        );
+    } else {
+        eprintln!("n/a: symlink creation is not permitted on this platform");
+    }
+
+    // Concurrency arms: two records raced through the symlinked head path
+    // and the target path - the symlinked-path record refuses, the target
+    // record succeeds exactly once with the next contiguous generation,
+    // and no forked pair appears at the link path.
+    let race_guard = st_fresh_temp();
+    let race_dir = &race_guard.path;
+    let _ = st_fixture_pair(race_dir);
+    let out = st_record(race_dir, &["--state", "real.state"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if st_try_symlink_file(
+        &race_dir.join("real.state"),
+        &race_dir.join("app.active.state"),
+    ) {
+        let sym_race = st_spawn_record(race_dir, &["--state", "app.active.state"]);
+        let target_race = st_spawn_record(race_dir, &["--state", "real.state"]);
+        let sym_out = sym_race.wait_with_output().expect("wait sym race");
+        let target_out = target_race.wait_with_output().expect("wait target race");
+        assert_eq!(sym_out.status.code(), Some(1));
+        assert!(sym_out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&sym_out.stderr).as_ref(),
+            HEAD_SYMLINK_LINE
+        );
+        assert!(
+            target_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&target_out.stderr)
+        );
+        assert_eq!(st_stdout_generation(&target_out), 2);
+        let head = st_head(race_dir, Some("real.state"));
+        assert_eq!(head["applied"]["generation"], 2);
+        assert!(std::fs::symlink_metadata(race_dir.join("app.active.state"))
+            .expect("link metadata")
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(race_dir.join("app.active.state.sig")).is_err());
+    } else {
+        eprintln!("n/a: symlink creation is not permitted on this platform");
+    }
+
+    // Two records raced through the two names of a hardlinked head both
+    // refuse, no generation is allocated, and no forked pair appears at
+    // either name.
+    let hard_race_guard = st_fresh_temp();
+    let hard_race = &hard_race_guard.path;
+    let _ = st_fixture_pair(hard_race);
+    let out = st_record(hard_race, &[]);
+    assert!(out.status.success());
+    let gen1_head = std::fs::read(hard_race.join("app.active.state")).expect("head");
+    if st_try_hardlink(
+        &hard_race.join("app.active.state"),
+        &hard_race.join("extra.state"),
+        "raced hardlinked head",
+    ) {
+        let race_a = st_spawn_record(hard_race, &[]);
+        let race_b = st_spawn_record(hard_race, &["--state", "extra.state"]);
+        let out_a = race_a.wait_with_output().expect("wait a");
+        let out_b = race_b.wait_with_output().expect("wait b");
+        for (name, out) in [("a", &out_a), ("b", &out_b)] {
+            assert_eq!(out.status.code(), Some(1), "{name}");
+            assert!(out.stdout.is_empty(), "{name}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr).as_ref(),
+                ST_HEAD_HARDLINK_LINE,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(hard_race.join("app.active.state")).expect("head"),
+            gen1_head
+        );
+        assert_eq!(
+            std::fs::read(hard_race.join("extra.state")).expect("extra"),
+            gen1_head
+        );
+        assert!(std::fs::symlink_metadata(hard_race.join("app.active.state.1")).is_err());
+        assert!(std::fs::symlink_metadata(hard_race.join("extra.state.sig")).is_err());
+    } else {
+        st_hardlink_n_a("raced hardlinked head");
+    }
+
+    // Show through either name of a hardlinked head verifies stale:false
+    // when the distinct hardlink name normalizes to the recorded path.
+    // On Unix a filename may contain a literal backslash and
+    // normalize_identity treats it as a separator, so the alias
+    // `a\app.active.state` normalizes to the recorded `a/app.active.state`.
+    // Windows cannot name a file with a backslash and offers no
+    // normalize-equivalent distinct name, so the arm is n/a there.
+    #[cfg(unix)]
+    {
+        let eq_guard = st_fresh_temp();
+        let eq_dir = &eq_guard.path;
+        let _ = st_fixture_pair(eq_dir);
+        std::fs::create_dir_all(eq_dir.join("a")).expect("sub dir");
+        let out = st_run(
+            eq_dir,
+            &[
+                "state",
+                "record",
+                "app.active",
+                "--receipt",
+                "receipt.active",
+                "--key",
+                "fixture.secret",
+                "--kid",
+                STATE_KID,
+                "--state",
+                "a/app.active.state",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let alias = eq_dir.join("a\\app.active.state");
+        if st_try_hardlink(
+            &eq_dir.join("a").join("app.active.state"),
+            &alias,
+            "normalize-equivalent alias",
+        ) {
+            let out = st_run(
+                eq_dir,
+                &[
+                    "sign",
+                    "--force",
+                    "--key",
+                    "fixture.secret",
+                    "--kid",
+                    STATE_KID,
+                    "a\\app.active.state",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "resign normalize-equivalent alias: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let out = st_run(
+                eq_dir,
+                &[
+                    "state",
+                    "show",
+                    "app.active",
+                    "--state",
+                    "a\\app.active.state",
+                    "--trust-keys",
+                    "trust.toml",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "show through the normalize-equivalent alias: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.stdout,
+                b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+            );
+            let out = st_run(
+                eq_dir,
+                &[
+                    "state",
+                    "show",
+                    "app.active",
+                    "--state",
+                    "a/app.active.state",
+                    "--trust-keys",
+                    "trust.toml",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "show through the recorded name: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.stdout,
+                b"{\"generation\":1,\"lockfile\":\"not-recorded\",\"stale\":false}\n".as_slice()
+            );
+        } else {
+            st_hardlink_n_a("normalize-equivalent alias");
+        }
+        // A symlink to a non-regular file is the missing/unreadable
+        // outcome of its step: a generation-1 archive link to the null
+        // device is chain-missing, never a chain-mismatch over an empty
+        // read.
+        let dev_guard = st_fresh_temp();
+        let dev_dir = &dev_guard.path;
+        let _ = st_fixture_pair(dev_dir);
+        for _ in 0..2 {
+            let out = st_record(dev_dir, &[]);
+            assert!(out.status.success());
+        }
+        std::fs::remove_file(dev_dir.join("app.active.state.1")).expect("remove archive");
+        if st_try_symlink_file(
+            std::path::Path::new("/dev/null"),
+            &dev_dir.join("app.active.state.1"),
+        ) {
+            let out = st_show(dev_dir, &["--trust-keys", "trust.toml"]);
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(
+                out.stdout,
+                b"{\"reason\":\"chain-missing\",\"state\":\"unverifiable\"}\n".as_slice(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            eprintln!("n/a: symlink creation is not permitted on this platform");
+        }
+        // A FIFO at the sidecar path is unreadable (E032) without
+        // blocking the open.
+        let fifo_guard = st_fresh_temp();
+        let fifo_dir = &fifo_guard.path;
+        let _ = st_fixture_pair(fifo_dir);
+        let out = st_record(fifo_dir, &[]);
+        assert!(out.status.success());
+        let sidecar = fifo_dir.join("app.active.state.sig");
+        std::fs::remove_file(&sidecar).expect("remove sidecar");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&sidecar)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if made {
+            let out = st_show(fifo_dir, &["--trust-keys", "trust.toml"]);
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(
+                st_stderr_codes(&out),
+                st_code_set(&["E032"]),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            eprintln!("n/a: mkfifo is not available on this platform");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "n/a: a distinct hardlink name with a normalize-equivalent spelling needs a backslash-bearing filename (Unix only)"
+        );
+    }
+}
+
+#[test]
+fn state_artifact_forgery_is_detected() {
+    st_forgery_wrong_type_and_boundary_subcases();
+    st_forgery_bound_chain_version_subcases();
+    st_forgery_show_order_subcases();
+    st_forgery_predecessor_subcases();
+    st_forgery_orphan_and_prune_subcases();
+    st_forgery_symlink_hardlink_subcases();
+}

@@ -1,0 +1,51 @@
+{
+  "version": "2.0.0",
+  "profile": "strict",
+  "capability": "strict",
+  "capabilities": [
+    "apply",
+    "evaluate",
+    "inspect",
+    "read-secrets",
+    "sign"
+  ],
+  "tainted": false,
+  "payload": {
+    "port": 5432
+  },
+  "receipt": {
+    "outcome": "clean",
+    "result": "sha256:73e364fc64bb70d1371cf3ac771066820621cdc0602929fc9ff16a8ef7851276",
+    "capability": "strict",
+    "mode": "config",
+    "budget": {
+      "nodes": 100000,
+      "depth": 256,
+      "array_len": 100000,
+      "keys": 100000,
+      "wall_ms": 100,
+      "value_size": 10000000,
+      "total_size": 100000000
+    },
+    "diagnostics": [],
+    "effects": "unknown",
+    "attenuation": {
+      "from": [
+        "apply",
+        "evaluate",
+        "inspect",
+        "read-secrets",
+        "sign"
+      ],
+      "to": [
+        "apply",
+        "evaluate",
+        "inspect",
+        "read-secrets",
+        "sign"
+      ],
+      "by": "local"
+    }
+  },
+  "result": "sha256:73e364fc64bb70d1371cf3ac771066820621cdc0602929fc9ff16a8ef7851276"
+}

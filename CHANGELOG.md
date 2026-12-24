@@ -10,6 +10,26 @@ standalone Infinity codec).
 
 ## [Unreleased]
 
+- L-P17: applied-state artifacts land as `active state record` and
+  `active state show`. A record recomputes the v2 bound content hash
+  from the on-disk document and the receipt's own evaluation tuple
+  (budget/profile/mode/schema), verifies payload, taint, and an
+  optional sender signature, then signs a canonical JSON head
+  (`state_version = 2`) and sidecar. The head stores the receipt
+  digest, applier kid/path, bounded 8-entry history,
+  `previous_state`, the evaluation tuple, env read-set, and a
+  redacted `source_name`; archives retain 8 prior generations.
+  `show` verifies trust, chain, and state shape before recomputing
+  staleness under the stored tuple, with exact current/stale/
+  unverifiable JSON shapes and `--require-current`. Record uses an
+  OS exclusive lock file (never deleted, leftover safe), the
+  replace-link atomic primitive, and lock-keyed generation
+  allocation. Five `.statecase` conformance bundles 0156-0160 and
+  eighteen named tests land with the behavior.
+  `spec/applied-state.md` is new; audit-trail, threat-model, envelope
+  authority, budgets, tooling, and diagnostics documentation is
+  updated. No new diagnostic code, authority, registry entry, or
+  value kind is added.
 - L-P33: CRDT overlays for agent fleet state land as `active overlay
   merge` and `active overlay apply` (no new crate). An overlay is an
   ordinary Active document with `overlay_version = 1`, `overlay_kind =

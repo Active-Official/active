@@ -629,6 +629,46 @@ impl std::fmt::Debug for SeamError {
     }
 }
 
+/// L-P17 environment read-set collector. Only names for which the
+/// Node::Env evaluation arm actually performs a lookup are recorded
+/// (reached nodes, including schema defaults/checks actually evaluated,
+/// and missed lookups that fall back to a default); static scans and
+/// pre-resolution never record.
+#[derive(Clone, Default)]
+pub struct EnvReads(std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<String>>>);
+
+impl EnvReads {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.0.borrow().iter().cloned().collect()
+    }
+
+    pub(crate) fn record(&self, name: String) {
+        self.0.borrow_mut().insert(name);
+    }
+}
+
+/// L-P17 evaluation result plus the env read-set reached during the walk.
+/// Seeds are returned even when the walk fails, so a diagnostic can still
+/// be redacted with what was discovered before the error.
+pub struct EvalWithEnvReads {
+    pub outcome: Result<(Value, Vec<Diagnostic>), EvalError>,
+    pub seeds: SecretRedactor,
+    pub env_reads: EnvReads,
+}
+
+/// L-P17 evaluation result with env read-set and provenance maps.
+pub struct EvalWithReadsAndProvenance {
+    pub outcome: Result<(Value, Vec<Diagnostic>), EvalError>,
+    pub seeds: SecretRedactor,
+    pub env_reads: EnvReads,
+    pub layers: LayerMap,
+    pub merges: crate::unify::MergeProvenance,
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub resilient: bool,
@@ -695,6 +735,14 @@ pub struct Engine {
     /// L-P28: a closure guard set only by `Sandbox`; external code cannot
     /// construct a guarded engine.
     pub(crate) sandbox_guard: Option<crate::sandbox::SandboxGuard>,
+    /// L-P17 read-set collector; `None` on every ordinary evaluation.
+    pub env_read_log: Option<EnvReads>,
+    /// L-P17: receiver-side envelope taint verification. Ordinary
+    /// evaluation keeps this true; state receipt parsing sets it false
+    /// because the receipt's payload is already the redacted marker and
+    /// record verifies the taint claim against the on-disk document's
+    /// own recomputation at its pinned step (6).
+    pub verify_envelope_taint: bool,
 }
 
 impl Default for Engine {
@@ -3897,6 +3945,8 @@ impl Engine {
             envelope_trust: None,
             capabilities: crate::authority::CapabilitySet::all(),
             sandbox_guard: None,
+            env_read_log: None,
+            verify_envelope_taint: true,
         }
     }
 
@@ -4397,6 +4447,44 @@ impl Engine {
         outcome.map(|(value, diagnostics)| (value, diagnostics, seeds))
     }
 
+    /// L-P17: evaluate while collecting the env read-set in addition to
+    /// runtime secret seeds. The collector is returned even when
+    /// evaluation fails so callers can inspect what was reached.
+    pub fn evaluate_with_env_reads(&self, module: &Module) -> EvalWithEnvReads {
+        let reads = EnvReads::new();
+        let mut engine = self.clone();
+        engine.env_read_log = Some(reads.clone());
+        let (outcome, seeds) = engine.evaluate_collecting_seeds(module);
+        EvalWithEnvReads {
+            outcome,
+            seeds,
+            env_reads: reads,
+        }
+    }
+
+    /// L-P17: one evaluation returning the env read-set, runtime secret
+    /// seeds, layer provenance, and merge provenance together.
+    pub fn evaluate_with_reads_and_provenance(
+        &self,
+        module: &Module,
+    ) -> EvalWithReadsAndProvenance {
+        let reads = EnvReads::new();
+        let mut engine = self.clone();
+        engine.env_read_log = Some(reads.clone());
+        let layer_owner = crate::layers::begin_owner();
+        let merge_owner = crate::unify::begin_recording_owner();
+        let (outcome, seeds) = engine.evaluate_collecting_seeds(module);
+        let layers = layer_owner.finish();
+        let merges = merge_owner.finish();
+        EvalWithReadsAndProvenance {
+            outcome,
+            seeds,
+            env_reads: reads,
+            layers,
+            merges,
+        }
+    }
+
     /// Evaluate while collecting runtime secret seeds, returning the
     /// seeds even when the walk fails. Seeds are written as each node
     /// evaluates, so a type, blob, or budget error still leaves the
@@ -4497,6 +4585,11 @@ impl Engine {
         if memo.config.as_ref() != Some(&token) {
             memo.clear_store();
             memo.config = Some(token);
+        }
+        // L-P17: a read-set collector must see the Node::Env arm for
+        // every reached environment read; memo hits would skip it.
+        if self.env_read_log.is_some() {
+            memo.local.clear();
         }
         memo.last_eval_count = 0;
         memo.last_memo_hits = 0;
@@ -5445,6 +5538,9 @@ impl Engine {
                     // `env.Path` and `env.PATH` are the same variable on
                     // every platform.
                     let key = canonical_env_name(name);
+                    if let Some(reads) = &self.env_read_log {
+                        reads.record(key.clone());
+                    }
                     // One resolution order: the closed snapshot, then the
                     // value this walk pinned from the lazy fallback for a
                     // material name (L-P12 review: the redaction profile
@@ -6750,7 +6846,10 @@ impl Engine {
                 )
             });
         }
-        let taint_error = match crate::envelope::sender_taint(module) {
+        let taint_error = if !self.verify_envelope_taint {
+            None
+        } else {
+            match crate::envelope::sender_taint(module) {
             TaintClaim::NoEnvelope => None,
             TaintClaim::Missing => Some(
                 "envelope has no `tainted` claim: a receiver cannot verify the payload's taint"
@@ -6795,6 +6894,7 @@ impl Engine {
                     }
                 }
             },
+            }
         };
         if let Some(message) = taint_error {
             diagnostics.push(Diagnostic {

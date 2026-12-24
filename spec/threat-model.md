@@ -258,6 +258,37 @@ unsigned policy:
   (never canonicalised, never truncated to a basename): a copied overlay
   under another path fails E039 even with the same basename.
 
+### 4.2 Applied-state signatures and replay (L-P17)
+
+`active state record` writes a head `<state>` plus a detached
+`<state>.sig` sidecar whose Ed25519 identity is the state path as
+supplied (normalised per `sign.rs`) with `role` and `version` empty and
+`expires` only from `--expires`. `verify_bytes_no_role_version` is the
+same verification entry overlays use: a role- or version-carrying state
+sidecar is E039 immediately after sidecar parse, before bound-path,
+revoked, unknown-kid, expiry, and signature checks; `active verify` and
+ordinary `verify_bytes` keep their live behaviour.
+
+- State identity is the exact state path spelling, so a copied state
+  fails E039 even when its basename matches. Show step (5) compares
+  `applier.kid` to the signer kid and normalises `applier.path` against
+  the bound sidecar path on both sides.
+- Replay residual: a still-valid old sidecar verifies. Freshness is the
+  signed `previous_state` chain (generation-1 archive verified against
+  `previous_state` at show step (6)) plus a deployment pin held out of
+  band; no registry anchor is invented. A key holder can forge; that is
+  the trust boundary. Missing or pruned older archives are not claimed
+  to prove completeness.
+- Record verifies a predecessor with an in-memory `TrustedKeys` literal
+  whose only key is the verifying half of `--key`, with empty `revoked`
+  and empty `agents`; key rotation cannot extend a state (different
+  kid/key refuses E032/E039) and starts a new state path at genesis. An
+  expired predecessor sidecar refuses extension E037.
+- Record also verifies the receipt's sender, when present, with
+  `verify_sender` over the extracted `envelope.receipt` digest: a sender
+  present without `--envelope-trust` or with an id-only assertion is
+  E045, and an unverified sender id is never recorded.
+
 ## 5. Key-management expectations
 
 1. Generate per-purpose keys (release, team, automation);

@@ -1142,3 +1142,38 @@ surface = "crdt"
 file = "crdt/0155-unsigned-cross-agent.case"
 kind = "refused"
 harness = "crdt"
+
+[[bundles]]
+id = "0156-record-show"
+surface = "state"
+file = "state/0156-record-show.statecase"
+kind = "clean"
+harness = "state"
+
+[[bundles]]
+id = "0157-tampered-state"
+surface = "state"
+file = "state/0157-tampered-state.statecase"
+kind = "refused"
+harness = "state"
+
+[[bundles]]
+id = "0158-stale-state"
+surface = "state"
+file = "state/0158-stale-state.statecase"
+kind = "clean"
+harness = "state"
+
+[[bundles]]
+id = "0159-secret-state"
+surface = "state"
+file = "state/0159-secret-state.statecase"
+kind = "refused"
+harness = "state"
+
+[[bundles]]
+id = "0160-rollback-state"
+surface = "state"
+file = "state/0160-rollback-state.statecase"
+kind = "clean"
+harness = "state"

@@ -253,6 +253,7 @@ class RegistryTest(unittest.TestCase):
             "contracts",
             "crdt",
             "state",
+            "clock",
             "differential",
         }
         wired = {name for name, _, _, _ in PATHS}

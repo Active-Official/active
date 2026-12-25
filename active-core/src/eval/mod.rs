@@ -1457,11 +1457,11 @@ fn apply_pending_merges(
             (real, report)
         };
         let before = value_at_path(map, &local)
-            .map(&measure_pair)
+            .map(measure_pair)
             .unwrap_or((0, 0));
         if set_value_at(map, &local, current) {
             let after = value_at_path(map, &local)
-                .map(&measure_pair)
+                .map(measure_pair)
                 .unwrap_or((0, 0));
             if budget.max_value_size != 0 && after.0 > budget.max_value_size {
                 return Err(EvalError::budget_exceeded(

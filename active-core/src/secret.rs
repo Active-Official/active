@@ -49,7 +49,7 @@ const MIN_SUBSTRING_BYTES: usize = 4;
 /// data, so following them would taint unrelated values.
 pub fn node_children(node: &Node) -> Vec<NodeId> {
     match node {
-        Node::Literal(_) | Node::Ident(_) | Node::PatchDirective { .. } => Vec::new(),
+        Node::Literal(_) | Node::Ident(_) | Node::PatchDirective { .. } | Node::Clock => Vec::new(),
         Node::Env { default, .. } => default.iter().copied().collect(),
         Node::Secret { locator } => vec![*locator],
         Node::ContentAddressed { media_type, data } => vec![*media_type, *data],

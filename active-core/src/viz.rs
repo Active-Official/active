@@ -606,6 +606,7 @@ fn kind_name(value: &Value) -> &'static str {
         Value::Table(_) => "Table",
         Value::Secret(_) => "Secret",
         Value::Blob { .. } => "Blob",
+        Value::Instant(_) => "Instant",
     }
 }
 
@@ -713,7 +714,7 @@ fn shape_size(
         },
         Value::Null => 4,
         Value::Bool(_) => 5,
-        Value::Int(_) | Value::Float(_) | Value::DurationMs(_) => 8,
+        Value::Int(_) | Value::Float(_) | Value::DurationMs(_) | Value::Instant(_) => 8,
         Value::Quantity(_, _) => 16,
         Value::Secret(_) => marker,
         Value::Blob { .. } => 96,

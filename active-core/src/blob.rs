@@ -107,6 +107,10 @@ pub fn document_salt(module: &crate::ir::Module) -> [u8; 32] {
                 hasher.update(b"d");
                 hasher.update(&ms.to_le_bytes());
             }
+            Value::Instant(epoch) => {
+                hasher.update(b"i");
+                hasher.update(&epoch.to_le_bytes());
+            }
             Value::Quantity(_, unit) => {
                 hasher.update(b"q");
                 hasher.update(unit.suffix().as_bytes());

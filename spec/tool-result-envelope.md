@@ -200,6 +200,12 @@ emitted; an overrun is X008 with `machine` named.
    sender's envelope, raised, or lowered by it (LANG-F-005). A future
    ceiling-carrying field must be separately named and the effective
    ceiling is the minimum of the local profile and the declared limits.
+   The same holds for the deterministic clock (L-P63): v1 and v2
+   envelopes carry no clock member, the `budget` field cannot smuggle
+   one, and a document reading `clock.now` over the bridge is refused
+   **E056** — the clock is a value input, never a capability, and the
+   `capability` set and the E034 version gate are unchanged by it. A
+   clock channel belongs to a later envelope version.
 4. **Version gate.** A missing or non-parseable `version` is rejected;
    an unknown major is rejected (majors 1 and 2 are implemented). The
    gate runs before evaluation on the default path

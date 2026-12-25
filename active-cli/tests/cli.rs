@@ -22267,3 +22267,2997 @@ fn state_artifact_forgery_is_detected() {
     st_forgery_orphan_and_prune_subcases();
     st_forgery_symlink_hardlink_subcases();
 }
+// ------------------------------------------------------------------
+// L-P63 deterministic time (clock): named pins. Each host prints its
+// folded sub-cases as `<host>#<slug>` under `--nocapture` so a failure
+// names the exact sub-case. 31 named tests live in this block plus the
+// LSP pair in active-lsp/tests/lsp.rs and the gen hosts below.
+// ------------------------------------------------------------------
+
+fn clock_stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn clock_json(out: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).expect("stdout is one JSON document")
+}
+
+#[test]
+fn clock_e056_invalid_at() {
+    // `<host>#<slug>`: malformed spellings are E056 invalid (exit 1),
+    // quoting the caller's flag text.
+    let f = fixture("clock_invalid_at.active", "a = clock.now\n");
+    const EXPECTED: &str = "expected YYYY-MM-DDTHH:MM:SSZ or epoch seconds";
+    const YEAR: &str = "year outside 0001-9999";
+    const EPOCH: &str = "epoch seconds outside [-62135596800, 253402300799]";
+    for (slug, value, reason) in [
+        ("garbage", "garbage", EXPECTED),
+        ("lowercase", "2026-12-08t00:00:00z", EXPECTED),
+        ("offset", "2026-12-08T00:00:00+02:00", EXPECTED),
+        ("fractional", "2026-12-08T00:00:00.5Z", EXPECTED),
+        ("hour24", "2026-12-08T24:00:00Z", EXPECTED),
+        // Only a syntactically 20-character date with year 0000 takes
+        // the year reason; a five-digit year and an impossible date are
+        // date-shaped failures with the expected-format reason.
+        ("year-zero", "0000-01-01T00:00:00Z", YEAR),
+        ("five-digit-year", "10000-01-01T00:00:00Z", EXPECTED),
+        ("impossible-date", "2026-02-30T00:00:00Z", EXPECTED),
+        ("epoch-high", "253402300800", EPOCH),
+        ("epoch-low", "-62135596801", EPOCH),
+        ("leading-zeros", "007", EXPECTED),
+        ("negative-zero", "-0", EXPECTED),
+        ("plus-sign", "+123", EXPECTED),
+    ] {
+        let out = active()
+            .args(["eval"])
+            .arg(&f)
+            .args(["--at", value])
+            .output()
+            .expect("run active");
+        let err = clock_stderr(&out);
+        assert!(
+            !out.status.success(),
+            "clock_e056_invalid_at#{slug}: must fail"
+        );
+        assert!(
+            err.contains("E056") && err.contains("is not a valid instant") && err.contains(reason),
+            "clock_e056_invalid_at#{slug}: {err}"
+        );
+        eprintln!("clock_e056_invalid_at#{slug} ok");
+    }
+    // Repeated --at is a clap arity error (exit 2), settled before any file.
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "0", "--at", "1"])
+        .output()
+        .expect("run active");
+    assert_eq!(out.status.code(), Some(2), "clock_e056_invalid_at#repeated");
+    eprintln!("clock_e056_invalid_at#repeated ok");
+    // C22 spellings, exact outcomes (also folded here per the ruling).
+    let run = |args: &[&str]| -> std::process::Output {
+        let mut cmd = active();
+        cmd.args(["eval"]).arg(&f);
+        cmd.args(args);
+        cmd.output().expect("run active")
+    };
+    // `--at --` is missing-value clap exit 2 (bare -- is never consumed).
+    let out = run(&["--at", "--"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "clock_e056_invalid_at#at-bare-double-dash: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_e056_invalid_at#at-bare-double-dash ok");
+    // `--at=--` is the value "--", E056 invalid exit 1.
+    let out = run(&["--at=--"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E056") && err.contains("--at '--' is not a valid instant"),
+        "clock_e056_invalid_at#at-equals-double-dash: {err}"
+    );
+    eprintln!("clock_e056_invalid_at#at-equals-double-dash ok");
+    // `--at --profile` captures "--profile" as the value: E056 invalid.
+    let out = run(&["--at", "--profile"]);
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E056") && err.contains("--at '--profile' is not a valid instant"),
+        "clock_e056_invalid_at#at-consumes-profile: {err}"
+    );
+    eprintln!("clock_e056_invalid_at#at-consumes-profile ok");
+    // `--at --profile <name>`: --at captures "--profile", <name> is a
+    // stray positional (file already filled) = clap exit 2.
+    let out = run(&["--at", "--profile", "name"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "clock_e056_invalid_at#at-profile-stray: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_e056_invalid_at#at-profile-stray ok");
+    // `--at -foo` and `--at=` and `--at ""` are E056 invalid at step (4).
+    for (slug, args) in [
+        ("at-dash-foo", vec!["--at", "-foo"]),
+        ("at-empty-equals", vec!["--at="]),
+        ("at-empty-string", vec!["--at", ""]),
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "clock_e056_invalid_at#{slug}");
+        let err = clock_stderr(&out);
+        assert!(
+            err.contains("E056") && err.contains("is not a valid instant"),
+            "clock_e056_invalid_at#{slug}: {err}"
+        );
+        eprintln!("clock_e056_invalid_at#{slug} ok");
+    }
+    // `--AT` and `--atx` are unknown flags: clap exit 2.
+    for (slug, flag) in [("upper-AT", "--AT"), ("atx", "--atx")] {
+        let out = run(&[flag, "0"]);
+        assert_eq!(out.status.code(), Some(2), "clock_e056_invalid_at#{slug}");
+        eprintln!("clock_e056_invalid_at#{slug} ok");
+    }
+    // `--at` last is a missing-value clap exit 2.
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .arg("--at")
+        .output()
+        .expect("run active");
+    assert_eq!(out.status.code(), Some(2), "clock_e056_invalid_at#at-last");
+    eprintln!("clock_e056_invalid_at#at-last ok");
+    // --at before or after the file positional, both spellings, succeed.
+    for (slug, args) in [
+        (
+            "before-space",
+            vec!["--at".to_string(), "0".to_string(), f.display().to_string()],
+        ),
+        (
+            "before-equals",
+            vec!["--at=0".to_string(), f.display().to_string()],
+        ),
+        (
+            "after-equals",
+            vec![f.display().to_string(), "--at=0".to_string()],
+        ),
+    ] {
+        let out = active()
+            .args(["eval"])
+            .args(&args)
+            .output()
+            .expect("run active");
+        assert!(
+            out.status.success(),
+            "clock_e056_invalid_at#{slug}: {}",
+            clock_stderr(&out)
+        );
+        eprintln!("clock_e056_invalid_at#{slug} ok");
+    }
+    // check and convert accept --at on the same terms (a valid value
+    // supplies the instant; a malformed one is E056 invalid before
+    // evaluation).
+    let clock_doc = fixture("clock_check_convert.active", "a = clock.now\n");
+    let out = active()
+        .args(["check"])
+        .arg(&clock_doc)
+        .args(["--at", "0"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "clock_e056_invalid_at#check-convert: {}",
+        clock_stderr(&out)
+    );
+    let out = active()
+        .args(["convert"])
+        .arg(&clock_doc)
+        .args(["--to", "json", "--at", "0"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"epoch_s\": 0"),
+        "clock_e056_invalid_at#check-convert: {}",
+        clock_stderr(&out)
+    );
+    for (slug, args) in [
+        (
+            "check-malformed-at",
+            vec![
+                "check".to_string(),
+                clock_doc.to_string_lossy().into_owned(),
+                "--at".to_string(),
+                "garbage".to_string(),
+            ],
+        ),
+        (
+            "convert-malformed-at",
+            vec![
+                "convert".to_string(),
+                clock_doc.to_string_lossy().into_owned(),
+                "--to".to_string(),
+                "json".to_string(),
+                "--at".to_string(),
+                "garbage".to_string(),
+            ],
+        ),
+    ] {
+        let out = active().args(&args).output().expect("run active");
+        let err = clock_stderr(&out);
+        assert!(
+            !out.status.success() && err.contains("E056") && err.contains("is not a valid instant"),
+            "clock_e056_invalid_at#{slug}: {err}"
+        );
+        eprintln!("clock_e056_invalid_at#{slug} ok");
+    }
+    eprintln!("clock_e056_invalid_at#check-convert ok");
+    // The echo escapes quotes and apostrophes; no backticks anywhere.
+    let f2 = fixture("clock_invalid_quote.active", "a = clock.now\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&f2)
+        .args(["--at", "a'b\"c"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("--at 'a\\'b\\\"c' is not a valid instant"),
+        "clock_e056_invalid_at#echo-escaped: {err}"
+    );
+    assert!(
+        !err.contains('`'),
+        "clock_e056_invalid_at#no-backticks: {err}"
+    );
+    eprintln!("clock_e056_invalid_at#echo-escaped ok");
+}
+
+#[test]
+fn clock_e056_unknown_member() {
+    // `<host>#<slug>`: only `now` is admitted; every other member, a
+    // member after `now`, and a call postfix is E056 unknown member.
+    for (slug, source) in [
+        ("foo", "a = clock.foo\n"),
+        ("after-now", "a = clock.now.foo\n"),
+        ("call", "a = clock.now()\n"),
+        ("utc", "a = clock.utc\n"),
+    ] {
+        let f = fixture(&format!("clock_unknown_{slug}.active"), source);
+        let out = active()
+            .args(["check"])
+            .arg(&f)
+            .output()
+            .expect("run active");
+        let err = clock_stderr(&out);
+        assert!(!out.status.success(), "clock_e056_unknown_member#{slug}");
+        assert!(
+            err.contains("E056") && err.contains("unknown clock member"),
+            "clock_e056_unknown_member#{slug}: {err}"
+        );
+        eprintln!("clock_e056_unknown_member#{slug} ok");
+    }
+    // Spaced spelling is the same tokens and reads the clock.
+    let f = fixture("clock_spaced.active", "a = clock . now\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "0"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "clock_e056_unknown_member#spaced: {}",
+        clock_stderr(&out)
+    );
+    assert_eq!(
+        clock_json(&out)["a"]["$active.instant"]["epoch_s"],
+        serde_json::json!(0)
+    );
+    eprintln!("clock_e056_unknown_member#spaced ok");
+    // E056 row exactly once, the verbatim explainer guidance, and
+    // `active explain --from` surfacing that guidance on an E056 fixture.
+    let docs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/diagnostics.md"
+    ))
+    .expect("diagnostics doc");
+    assert_eq!(
+        docs.matches("| E056 |").count(),
+        1,
+        "clock_e056_unknown_member#e056-row-once"
+    );
+    eprintln!("clock_e056_unknown_member#e056-row-once ok");
+    let explain = active_core::convert::explain_code("E056");
+    assert_eq!(
+        explain,
+        "Deterministic time was read without a pinned instant, or the pinned instant or clock member is invalid: pass a valid --at instant and use a known clock member; clock reads are never taken from the ambient system time.",
+        "clock_e056_unknown_member#e056-explain-exact"
+    );
+    eprintln!("clock_e056_unknown_member#e056-explain-exact ok");
+    let ef = fixture("clock_e056_explain.active", "a = clock.now\n");
+    let out = active()
+        .args(["explain", "--from"])
+        .arg(&ef)
+        .output()
+        .expect("run active");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        text.contains("E056") && text.contains(explain),
+        "clock_e056_unknown_member#e056-explain-from: {text} / {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_e056_unknown_member#e056-explain-from ok");
+}
+
+#[test]
+fn clock_negative_instant_diff_t001() {
+    let f = fixture(
+        "clock_neg_diff.active",
+        "t0 = clock.now\nt1 = t0 + 10s\nd = t0 - t1\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("T001"),
+        "clock_negative_instant_diff_t001: {err}"
+    );
+    eprintln!("clock_negative_instant_diff_t001#negative ok");
+}
+
+#[test]
+fn clock_subsecond_duration_t001() {
+    for (slug, expr) in [
+        ("plus", "clock.now + 1500ms"),
+        ("minus", "clock.now - 1500ms"),
+        // Whole-second durations near u64::MAX still land outside the
+        // admitted window (never wrapped into a valid instant).
+        ("huge-plus", "clock.now + 18446744073709551000ms"),
+        ("huge-minus", "clock.now - 18446744073709551000ms"),
+    ] {
+        let f = fixture(
+            &format!("clock_subsecond_{slug}.active"),
+            &format!("t = {expr}\n"),
+        );
+        let out = active()
+            .args(["eval"])
+            .arg(&f)
+            .args(["--at", "2026-12-08T00:00:00Z"])
+            .output()
+            .expect("run active");
+        let err = clock_stderr(&out);
+        assert!(
+            !out.status.success(),
+            "clock_subsecond_duration_t001#{slug}"
+        );
+        assert!(
+            err.contains("T001"),
+            "clock_subsecond_duration_t001#{slug}: {err}"
+        );
+        eprintln!("clock_subsecond_duration_t001#{slug} ok");
+    }
+}
+
+#[test]
+fn clock_cross_kind_ord_t001() {
+    let f = fixture("clock_cross_ord.active", "b = clock.now > 10s\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("T001") && err.contains("instant"),
+        "clock_cross_kind_ord_t001: {err}"
+    );
+    eprintln!("clock_cross_kind_ord_t001#ord ok");
+}
+
+#[test]
+fn clock_cross_kind_eq_false() {
+    let f = fixture("clock_cross_eq.active", "b = clock.now == 10s\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    assert_eq!(clock_json(&out)["b"], serde_json::json!(false));
+    eprintln!("clock_cross_kind_eq_false#eq ok");
+    // C21 secret arm (folded sub-case): the same Instant at a material
+    // path emits the marker and at a benign path emits the wrapper.
+    let mut profile = active_core::secret::SecretProfile::default();
+    profile.absorb_material_paths(["t".to_string()]);
+    let mut table = active_core::Value::Table(Default::default());
+    if let active_core::Value::Table(fields) = &mut table {
+        fields.insert("t".to_string(), active_core::Value::Instant(1796688000));
+        fields.insert("safe".to_string(), active_core::Value::Instant(1796688000));
+    }
+    let redacted = active_core::convert::redact_value(&profile, &table);
+    let redacted_json = active_core::convert::value_to_json(redacted.as_value());
+    assert_eq!(redacted_json["t"], serde_json::json!("***SECRET***"));
+    assert_eq!(
+        redacted_json["safe"]["$active.instant"]["epoch_s"],
+        1796688000
+    );
+    eprintln!("clock_cross_kind_eq_false#secret-material-benign ok");
+    // C21 graph/viz: Clock labelled clock.now; viz taint/budget include
+    // Instant without evaluating it.
+    let module = active_core::parse("a = clock.now\n", "clock-graph").expect("parse");
+    let labels = active_core::graph::label_map(&module);
+    assert!(
+        labels.values().any(|label| label == "clock.now"),
+        "clock_cross_kind_eq_false#graph-label: {labels:?}"
+    );
+    let gf = fixture("clock_graph.active", "a = clock.now\n");
+    let out = active()
+        .args(["graph"])
+        .arg(&gf)
+        .output()
+        .expect("run active");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("clock.now"),
+        "clock_cross_kind_eq_false#graph-cli: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let clock_id = module
+        .arena
+        .iter()
+        .enumerate()
+        .find_map(|(index, node)| {
+            matches!(node, active_core::Node::Clock).then_some(active_core::NodeId(index as u32))
+        })
+        .expect("Clock node");
+    let a_id = active_core::graph::resolve_key(&module, "a").expect("a binding");
+    assert_eq!(
+        a_id, clock_id,
+        "clock_cross_kind_eq_false#graph-cone: the value path a resolves to the Clock node"
+    );
+    assert!(
+        !active_core::graph::transitive_dependents(&module, clock_id).is_empty(),
+        "clock_cross_kind_eq_false#graph-cone: the Clock node has a dependent"
+    );
+    let chain = active_core::parse("a = clock.now\nb = a + 1s\n", "clock-chain").expect("parse");
+    let chain_clock = chain
+        .arena
+        .iter()
+        .enumerate()
+        .find_map(|(index, node)| {
+            matches!(node, active_core::Node::Clock).then_some(active_core::NodeId(index as u32))
+        })
+        .expect("Clock node");
+    let impact = active_core::graph::impact_paths(&chain, chain_clock);
+    assert!(
+        impact.iter().any(|label| label == "b"),
+        "clock_cross_kind_eq_false#graph-cone: impact through clock.now reports b: {impact:?}"
+    );
+    let _ = active_core::viz::taint_data(&module, &table);
+    let _ = active_core::viz::budget_data(&module, &table, &active_core::Budget::strict(), &[]);
+    eprintln!("clock_cross_kind_eq_false#graph-viz-instant ok");
+    // C21 compat: Instant vs other is C042; bound tightening follows the
+    // live Duration bound comparison (C042); a new Instant field follows
+    // the C040 default rules.
+    let old = active_core::parse("schema = { t = Int }\nt = 1\n", "compat-old").expect("parse");
+    let new = active_core::parse("schema = { t = Instant }\nt = clock.now\n", "compat-new")
+        .expect("parse");
+    let findings = active_core::convert::compat::compare(&old, &new).expect("compare");
+    assert!(
+        findings.iter().any(|f| f.code == "C042"),
+        "clock_cross_kind_eq_false#compat-type-changed: {findings:?}"
+    );
+    let old = active_core::parse(
+        "schema = { t = Instant(min = 0) }\nt = clock.now\n",
+        "compat-min-old",
+    )
+    .expect("parse");
+    let new = active_core::parse(
+        "schema = { t = Instant(min = 10) }\nt = clock.now\n",
+        "compat-min-new",
+    )
+    .expect("parse");
+    let findings = active_core::convert::compat::compare(&old, &new).expect("compare");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == "C042" && f.message.contains("tightened")),
+        "clock_cross_kind_eq_false#compat-bound-tightened: {findings:?}"
+    );
+    let old = active_core::parse("schema = { a = Int }\na = 1\n", "compat-add-old").expect("parse");
+    let new = active_core::parse(
+        "schema = { a = Int, t = Instant }\na = 1\nt = clock.now\n",
+        "compat-add-new",
+    )
+    .expect("parse");
+    let findings = active_core::convert::compat::compare(&old, &new).expect("compare");
+    assert!(
+        findings.iter().any(|f| f.code == "C040"),
+        "clock_cross_kind_eq_false#compat-added-field: {findings:?}"
+    );
+    eprintln!("clock_cross_kind_eq_false#compat-instant ok");
+    // C21 doc renders the wrapper.
+    let items = active_core::convert::doc::collect_items(&module, &table);
+    let markdown = active_core::convert::doc::doc_to_markdown("Clock", &items);
+    assert!(
+        markdown.contains("$active.instant"),
+        "clock_cross_kind_eq_false#doc-wrapper: {markdown}"
+    );
+    eprintln!("clock_cross_kind_eq_false#doc-wrapper ok");
+    // C21 inspect renders the wrapper and kind Instant.
+    let report = active_core::convert::value_inspect::inspect_path(&module, &table, "safe")
+        .expect("inspect");
+    assert_eq!(report["kind"], "Instant");
+    assert_eq!(report["value"]["$active.instant"]["epoch_s"], 1796688000);
+    eprintln!("clock_cross_kind_eq_false#inspect-wrapper ok");
+    // C21 diff: Instant type name, structural equality, and a change.
+    let a = active_core::Value::Instant(1796688000);
+    let b = active_core::Value::Instant(1796688001);
+    assert_eq!(active_core::diff::value_type_name(&a), "instant");
+    assert!(active_core::diff::same_value(
+        &a,
+        &active_core::Value::Instant(1796688000)
+    ));
+    assert!(!active_core::diff::same_value(&a, &b));
+    let mut left = active_core::Value::Table(Default::default());
+    let mut right = active_core::Value::Table(Default::default());
+    if let (active_core::Value::Table(l), active_core::Value::Table(r)) = (&mut left, &mut right) {
+        l.insert("t".to_string(), a.clone());
+        r.insert("t".to_string(), b.clone());
+    }
+    assert!(
+        !active_core::diff::diff_values(&left, &right).is_empty(),
+        "clock_cross_kind_eq_false#diff-change"
+    );
+    eprintln!("clock_cross_kind_eq_false#diff-instant ok");
+    // C21 unify: two equal Instants agree in a table merge (no E046).
+    let uf = fixture(
+        "clock_unify.active",
+        "a = { t = clock.now } + { t = clock.now }\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&uf)
+        .args(["--at", "1796688000"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "clock_cross_kind_eq_false#unify-instant: {}",
+        clock_stderr(&out)
+    );
+    assert_eq!(
+        clock_json(&out)["a"]["t"]["$active.instant"]["epoch_s"],
+        1796688000
+    );
+    eprintln!("clock_cross_kind_eq_false#unify-instant ok");
+    // The identity hash is the canonical wrapper JSON.
+    let mut hashed = active_core::Value::Table(Default::default());
+    if let active_core::Value::Table(fields) = &mut hashed {
+        fields.insert("a".to_string(), active_core::Value::Instant(100));
+    }
+    let wrapper: serde_json::Value =
+        serde_json::from_str(r#"{"a":{"$active.instant":{"epoch_s":100}}}"#).expect("json");
+    assert_eq!(
+        active_core::provenance::content_hash(&hashed),
+        active_core::provenance::content_hash_json(&wrapper),
+        "clock_cross_kind_eq_false#content-hash-wrapper"
+    );
+    eprintln!("clock_cross_kind_eq_false#content-hash-wrapper ok");
+    // C21 heal: resilient never coerces Int or String to Instant.
+    for (slug, src) in [
+        ("int", "schema = { t = Instant }\nt = 100\n"),
+        ("string", "schema = { t = Instant }\nt = \"100\"\n"),
+    ] {
+        let f = fixture(&format!("clock_heal_{slug}.active"), src);
+        let out = active()
+            .args(["eval", "--resilient"])
+            .arg(&f)
+            .args(["--at", "1796688000"])
+            .output()
+            .expect("run active");
+        let err = clock_stderr(&out);
+        assert!(
+            !out.status.success() && err.contains("T002") && !err.contains("coercible"),
+            "clock_cross_kind_eq_false#heal-{slug}: {err}"
+        );
+        eprintln!("clock_cross_kind_eq_false#heal-{slug} ok");
+    }
+}
+
+#[test]
+fn clock_schema_bounds_t003() {
+    // Below minimum.
+    let f = fixture(
+        "clock_bounds_min.active",
+        "schema = { t = Instant(min = 1800000000) }\nt = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("T003") && err.contains("below minimum"),
+        "clock_schema_bounds_t003#below-minimum: {err}"
+    );
+    eprintln!("clock_schema_bounds_t003#below-minimum ok");
+    // Out-of-window bound is an invalid pattern (T003).
+    let f = fixture(
+        "clock_bounds_bad.active",
+        "schema = { t = Instant(min = 999999999999999) }\nt = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("T003") && err.contains("invalid pattern in schema"),
+        "clock_schema_bounds_t003#invalid-pattern: {err}"
+    );
+    eprintln!("clock_schema_bounds_t003#invalid-pattern ok");
+    // min > max is an invalid pattern as well.
+    let f = fixture(
+        "clock_bounds_range.active",
+        "schema = { t = Instant(min = 2000000000, max = 1000000000) }\nt = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("T003") && err.contains("invalid pattern in schema"),
+        "clock_schema_bounds_t003#min-gt-max: {err}"
+    );
+    eprintln!("clock_schema_bounds_t003#min-gt-max ok");
+    // Above maximum.
+    let f = fixture(
+        "clock_bounds_max.active",
+        "schema = { t = Instant(max = 1000) }\nt = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("T003") && err.contains("above maximum"),
+        "clock_schema_bounds_t003#above-maximum: {err}"
+    );
+    eprintln!("clock_schema_bounds_t003#above-maximum ok");
+    // A non-integer bound is an invalid pattern (T003).
+    let f = fixture(
+        "clock_bounds_float.active",
+        "schema = { t = Instant(min = 1.5) }\nt = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("T003") && err.contains("invalid pattern in schema"),
+        "clock_schema_bounds_t003#non-integer-bound: {err}"
+    );
+    eprintln!("clock_schema_bounds_t003#non-integer-bound ok");
+    // Array<Instant> mismatch is T002 at arr[1].
+    let f = fixture(
+        "clock_bounds_array.active",
+        "schema = { arr = Array<Instant> }\narr = [clock.now, 42]\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("T002") && err.contains("arr[1]"),
+        "clock_schema_bounds_t003#array-instant-t002: {err}"
+    );
+    eprintln!("clock_schema_bounds_t003#array-instant-t002 ok");
+}
+
+#[test]
+fn clock_import_in_window_w021() {
+    let f = fixture(
+        "clock_import_in.json",
+        "{\"x\":{\"$active.instant\":{\"epoch_s\":100}}}\n",
+    );
+    let out = active()
+        .args(["import"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    let source = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        source.contains("x = null"),
+        "clock_import_in_window_w021: {source}"
+    );
+    let err = clock_stderr(&out);
+    assert!(err.contains("W021"), "clock_import_in_window_w021: {err}");
+    eprintln!("clock_import_in_window_w021#in-window ok");
+    // Array-element and nested-array positions are nested positions: the
+    // wrapper is recognised, imports as null + W021 naming the element.
+    for (slug, json, path_needle) in [
+        (
+            "array-element",
+            "{\"arr\":[{\"$active.instant\":{\"epoch_s\":100}}]}",
+            "arr[0]",
+        ),
+        (
+            "nested-array",
+            "{\"x\":{\"arr\":[[{\"$active.instant\":{\"epoch_s\":100}}]]}}",
+            "x.arr[0][0]",
+        ),
+    ] {
+        let f = fixture(&format!("clock_import_{slug}.json"), json);
+        let out = active()
+            .args(["import"])
+            .arg(&f)
+            .output()
+            .expect("run active");
+        assert!(out.status.success(), "clock_import_in_window_w021#{slug}");
+        let source = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            source.contains("null"),
+            "clock_import_in_window_w021#{slug}: {source}"
+        );
+        let err = clock_stderr(&out);
+        assert!(
+            err.contains("W021") && err.contains(path_needle),
+            "clock_import_in_window_w021#{slug}: {err}"
+        );
+        eprintln!("clock_import_in_window_w021#{slug} ok");
+    }
+    // W021 row exactly once, immediately after W020; exact explainer.
+    let docs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/diagnostics.md"
+    ))
+    .expect("diagnostics doc");
+    assert_eq!(
+        docs.matches("| W021 |").count(),
+        1,
+        "clock_import_in_window_w021#w021-row-once"
+    );
+    let w20 = docs.find("| W020 |").expect("W020 row");
+    let w21 = docs.find("| W021 |").expect("W021 row");
+    assert!(w21 > w20, "clock_import_in_window_w021#w021-after-w020");
+    let between = &docs[w20..w21];
+    assert_eq!(
+        between.matches("\n| W0").count(),
+        0,
+        "clock_import_in_window_w021#w021-immediately-after-w020"
+    );
+    eprintln!("clock_import_in_window_w021#w021-row-placement ok");
+    let explain = active_core::convert::explain_code("W021");
+    assert_eq!(
+        explain,
+        "An imported $active.instant wrapper was degraded to null, whether its epoch_s was inside or outside the admitted instant range: Instants come from a run's clock and do not round-trip through import, so check the imported timestamp's source; neither variant is refused, restored as an Instant, or silently clamped.",
+        "clock_import_in_window_w021#w021-explain-exact"
+    );
+    eprintln!("clock_import_in_window_w021#w021-explain-exact ok");
+    // active explain --from cannot carry W021 (only import degradation
+    // raises it): an explain run over a valid document prints no W021.
+    let clean = fixture("clock_import_explain_clean.active", "a = 1\n");
+    let out = active()
+        .args(["explain", "--from"])
+        .arg(&clean)
+        .output()
+        .expect("run active");
+    assert!(
+        !clock_stderr(&out).contains("W021")
+            && !String::from_utf8_lossy(&out.stdout).contains("W021"),
+        "clock_import_in_window_w021#w021-cannot-carry"
+    );
+    eprintln!("clock_import_in_window_w021#w021-cannot-carry ok");
+}
+
+#[test]
+fn clock_import_out_of_window_w021() {
+    let f = fixture(
+        "clock_import_out.json",
+        "{\"x\":{\"$active.instant\":{\"epoch_s\":999999999999}}}\n",
+    );
+    let out = active()
+        .args(["import"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    let source = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        source.contains("x = null"),
+        "clock_import_out_of_window_w021: {source}"
+    );
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("W021") && err.contains("outside the admitted instant range"),
+        "clock_import_out_of_window_w021: {err}"
+    );
+    eprintln!("clock_import_out_of_window_w021#out-of-window ok");
+    // A JSON integer beyond i64 (u64::MAX) is still an out-of-window epoch.
+    let f = fixture(
+        "clock_import_u64.json",
+        "{\"x\":{\"$active.instant\":{\"epoch_s\":18446744073709551615}}}\n",
+    );
+    let out = active()
+        .args(["import"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "clock_import_out_of_window_w021#u64");
+    let source = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        source.contains("x = null"),
+        "clock_import_out_of_window_w021#u64: {source}"
+    );
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("W021")
+            && err.contains("18446744073709551615")
+            && err.contains("outside the admitted instant range"),
+        "clock_import_out_of_window_w021#u64: {err}"
+    );
+    eprintln!("clock_import_out_of_window_w021#u64 ok");
+}
+
+#[test]
+fn clock_import_root_exception() {
+    // A root-position wrapper is not a nested key value, so it degrades
+    // to a plain table with W007 (the duration precedent).
+    let f = fixture(
+        "clock_import_root.json",
+        "{\"$active.instant\":{\"epoch_s\":100}}\n",
+    );
+    let out = active()
+        .args(["import"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    let source = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        source.contains("_active_instant") && source.contains("epoch_s = 100"),
+        "clock_import_root_exception: {source}"
+    );
+    let err = clock_stderr(&out);
+    assert!(err.contains("W007"), "clock_import_root_exception: {err}");
+    assert!(
+        !err.contains("W021"),
+        "clock_import_root_exception must not W021: {err}"
+    );
+    eprintln!("clock_import_root_exception#root ok");
+    // Extra keys or a non-integer epoch_s are not a wrapper: plain table
+    // with W007 (never W021), at nested and root positions alike.
+    for (slug, json) in [
+        (
+            "extra-key",
+            "{\"x\":{\"$active.instant\":{\"epoch_s\":100,\"extra\":1}}}",
+        ),
+        (
+            "non-integer-epoch",
+            "{\"x\":{\"$active.instant\":{\"epoch_s\":\"100\"}}}",
+        ),
+        (
+            "float-epoch",
+            "{\"x\":{\"$active.instant\":{\"epoch_s\":100.5}}}",
+        ),
+        // Only a JSON integer is an epoch: an exponent token, an
+        // integral-valued float token, and an integer beyond u64 (which
+        // serde_json also represents as f64) all degrade to plain tables.
+        (
+            "exponent-epoch",
+            "{\"x\":{\"$active.instant\":{\"epoch_s\":1e20}}}",
+        ),
+        (
+            "decimal-epoch",
+            "{\"x\":{\"$active.instant\":{\"epoch_s\":100.0}}}",
+        ),
+        (
+            "beyond-u64-epoch",
+            "{\"x\":{\"$active.instant\":{\"epoch_s\":18446744073709551616}}}",
+        ),
+    ] {
+        let f = fixture(&format!("clock_import_plain_{slug}.json"), json);
+        let out = active()
+            .args(["import"])
+            .arg(&f)
+            .output()
+            .expect("run active");
+        assert!(out.status.success(), "clock_import_root_exception#{slug}");
+        let err = clock_stderr(&out);
+        assert!(
+            err.contains("W007") && !err.contains("W021"),
+            "clock_import_root_exception#{slug}: {err}"
+        );
+        eprintln!("clock_import_root_exception#{slug} ok");
+    }
+}
+
+#[test]
+fn clock_export_toml_yaml() {
+    let f = fixture("clock_export.active", "a = clock.now\n");
+    for (slug, fmt, needle) in [
+        ("toml", "toml", "epoch_s = 1796688000"),
+        ("yaml", "yaml", "epoch_s: 1796688000"),
+    ] {
+        let out = active()
+            .args(["convert"])
+            .arg(&f)
+            .args(["--at", "2026-12-08T00:00:00Z", "--to", fmt])
+            .output()
+            .expect("run active");
+        assert!(
+            out.status.success(),
+            "clock_export_toml_yaml#{slug}: {}",
+            clock_stderr(&out)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            text.contains("$active.instant"),
+            "clock_export_toml_yaml#{slug}: {text}"
+        );
+        assert!(
+            text.contains(needle),
+            "clock_export_toml_yaml#{slug}: {text}"
+        );
+        eprintln!("clock_export_toml_yaml#{slug} ok");
+    }
+}
+
+/// RULING C18: byte-exact golden description for the two audit writers.
+/// The expected bytes are assembled here (fixed source path, fixed
+/// version, fixed default budget) and compared against the whole file
+/// written by the real CLI, never via substring checks.
+struct GoldenAudit<'a> {
+    source: &'a str,
+    mode: &'a str,
+    max_nodes: u64,
+    resilient: bool,
+    failure_class: Option<&'a str>,
+    peer: Option<&'a str>,
+    evaluated_at: Option<&'a str>,
+    nodes: usize,
+    diagnostics: &'a [&'a str],
+    result: Option<&'a str>,
+    outcome: &'a str,
+}
+
+impl GoldenAudit<'_> {
+    fn clean(source: &'static str, nodes: usize, result: &'static str) -> Self {
+        Self {
+            source,
+            mode: "config",
+            max_nodes: 100_000,
+            resilient: false,
+            failure_class: None,
+            peer: None,
+            evaluated_at: Some("2026-12-08T00:00:00Z"),
+            nodes,
+            diagnostics: &[],
+            result: Some(result),
+            outcome: "clean",
+        }
+    }
+
+    fn header(&self, mode: &str) -> String {
+        let mut out = String::new();
+        out.push_str("audit = {\n  tool = \"active\",\n  version = \"");
+        out.push_str(env!("CARGO_PKG_VERSION"));
+        out.push_str("\",\n  source = \"");
+        out.push_str(self.source);
+        out.push_str("\",\n  mode = \"");
+        out.push_str(mode);
+        out.push_str("\",\n  budget = { nodes = ");
+        out.push_str(&self.max_nodes.to_string());
+        out.push_str(", depth = 256, array_len = 100000, keys = 100000, wall_ms = 100, value_size = 10000000, total_size = 100000000 },\n  parse = { resilient = ");
+        out.push_str(if self.resilient { "true" } else { "false" });
+        out.push_str(", allow_parent_escapes = false, materialise_blobs = false },\n");
+        out
+    }
+
+    /// `write_audit_trail` golden: failure_class, peer, evaluated_at,
+    /// then nodes/diagnostics/result/outcome.
+    fn audit_trail(&self) -> String {
+        let mut out = self.header(self.mode);
+        if let Some(class) = self.failure_class {
+            out.push_str(&format!("  failure_class = \"{class}\",\n"));
+        }
+        if let Some(peer) = self.peer {
+            out.push_str(&format!("  peer = \"{peer}\",\n"));
+        }
+        if let Some(at) = self.evaluated_at {
+            out.push_str(&format!("  evaluated_at = \"{at}\",\n"));
+        }
+        let codes = self
+            .diagnostics
+            .iter()
+            .map(|code| format!("\"{code}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "  nodes = {},\n  diagnostics = [{}],\n  result = {},\n  outcome = \"{}\"\n}}\n",
+            self.nodes,
+            codes,
+            match self.result {
+                Some(hash) => format!("\"sha256:{hash}\""),
+                None => "null".to_string(),
+            },
+            self.outcome,
+        ));
+        out
+    }
+
+    /// `write_failed_parse_audit` golden: peer, evaluated_at, then
+    /// nodes/diagnostics/result/failure_class/outcome.
+    fn failed_parse(&self) -> String {
+        let mut out = self.header("unknown");
+        if let Some(peer) = self.peer {
+            out.push_str(&format!("  peer = \"{peer}\",\n"));
+        }
+        if let Some(at) = self.evaluated_at {
+            out.push_str(&format!("  evaluated_at = \"{at}\",\n"));
+        }
+        let codes = self
+            .diagnostics
+            .iter()
+            .map(|code| format!("\"{code}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "  nodes = 0,\n  diagnostics = [{}],\n  result = null,\n  failure_class = \"{}\",\n  outcome = \"failed\"\n}}\n",
+            codes,
+            self.failure_class.expect("failed-parse class"),
+        ));
+        out
+    }
+}
+
+/// Fixed-cwd fixtures for the C18 goldens: relative source paths keep the
+/// audit `source` member byte-identical across machines.
+fn golden_audit_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("active-cli-tests").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(dir.join("doc.active"), "a = 1\n").expect("write");
+    std::fs::write(dir.join("clock.active"), "a = clock.now\n").expect("write");
+    std::fs::write(
+        dir.join("badval.active"),
+        "schema = { a = Int }\na = \"x\"\n",
+    )
+    .expect("write");
+    std::fs::write(dir.join("badparse.active"), "a = \n").expect("write");
+    dir
+}
+
+#[test]
+fn clock_audit_trail_evaluated_at() {
+    let f = fixture("clock_audit.active", "a = clock.now\n");
+    let dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-audit");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let audit = dir.join("audit.active");
+    // Epoch spelling normalizes to the same RFC-3339 record.
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "1796688000", "--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    let text = std::fs::read_to_string(&audit).expect("audit written");
+    assert!(
+        text.contains("evaluated_at = \"2026-12-08T00:00:00Z\""),
+        "clock_audit_trail_evaluated_at#epoch-normalizes: {text}"
+    );
+    eprintln!("clock_audit_trail_evaluated_at#epoch-normalizes ok");
+    // RFC-3339 spelling records the identical string.
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "2026-12-08T00:00:00Z", "--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    let text = std::fs::read_to_string(&audit).expect("audit written");
+    assert!(
+        text.contains("evaluated_at = \"2026-12-08T00:00:00Z\""),
+        "clock_audit_trail_evaluated_at#rfc3339: {text}"
+    );
+    eprintln!("clock_audit_trail_evaluated_at#rfc3339 ok");
+    // No --at: the field is absent entirely (no null placeholder).
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success());
+    let text = std::fs::read_to_string(&audit).expect("audit written");
+    assert!(
+        !text.contains("evaluated_at"),
+        "clock_audit_trail_evaluated_at#absent: {text}"
+    );
+    eprintln!("clock_audit_trail_evaluated_at#absent ok");
+
+    // RULING C18: byte-exact golden fixtures for write_audit_trail,
+    // fixed relative source paths, peer absent and present variants.
+    let gdir = golden_audit_dir("clock-audit-golden-trail");
+    let golden = |args: &[&str]| -> (bool, String, String, String) {
+        let audit = gdir.join("audit.active");
+        let _ = std::fs::remove_file(&audit);
+        let out = active()
+            .current_dir(&gdir)
+            .args(args)
+            .args(["--audit-trail", "audit.active"])
+            .output()
+            .expect("run active");
+        let text = std::fs::read_to_string(&audit).expect("audit written");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            clock_stderr(&out),
+            text,
+        )
+    };
+    let clean_hash = "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862";
+    let resilient_hash = "bac82bcae3ff0e486fd02d6dce53dc6444bcbd21f6ab5dea0a69e86e8b723b7f";
+    let at = "2026-12-08T00:00:00Z";
+
+    // Success clean, peer absent and present.
+    for peer in [None, Some("peer-1")] {
+        let mut g = GoldenAudit::clean("doc.active", 2, clean_hash);
+        g.peer = peer;
+        let mut args = vec!["eval", "doc.active", "--at", "1796688000"];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, _, err, text) = golden(&args);
+        assert!(
+            ok,
+            "clock_audit_trail_evaluated_at#golden-clean-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.audit_trail(),
+            "clock_audit_trail_evaluated_at#golden-clean-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_trail_evaluated_at#golden-clean ok");
+
+    // Validation failed with the result absent (strict), peer variants.
+    for peer in [None, Some("peer-1")] {
+        let g = GoldenAudit {
+            source: "badval.active",
+            mode: "config",
+            max_nodes: 100_000,
+            resilient: false,
+            failure_class: Some("validation"),
+            peer,
+            evaluated_at: Some(at),
+            nodes: 4,
+            diagnostics: &["T002@a"],
+            result: None,
+            outcome: "failed",
+        };
+        let mut args = vec!["eval", "badval.active", "--at", "1796688000"];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, _, err, text) = golden(&args);
+        assert!(
+            !ok && err.contains("T002"),
+            "...#golden-validation-absent-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.audit_trail(),
+            "clock_audit_trail_evaluated_at#golden-validation-absent-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_trail_evaluated_at#golden-validation-absent ok");
+
+    // Validation failed with the result present (resilient), peer variants.
+    for peer in [None, Some("peer-1")] {
+        let g = GoldenAudit {
+            source: "badval.active",
+            mode: "config",
+            max_nodes: 100_000,
+            resilient: true,
+            failure_class: None,
+            peer,
+            evaluated_at: Some(at),
+            nodes: 4,
+            diagnostics: &["T002@a"],
+            result: Some(resilient_hash),
+            outcome: "failed",
+        };
+        let mut args = vec!["eval", "badval.active", "--resilient", "--at", "1796688000"];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, _, err, text) = golden(&args);
+        assert!(
+            !ok && err.contains("T002"),
+            "...#golden-validation-present-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.audit_trail(),
+            "clock_audit_trail_evaluated_at#golden-validation-present-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_trail_evaluated_at#golden-validation-present ok");
+
+    // Fatal evaluation budget (X001), peer variants.
+    for peer in [None, Some("peer-1")] {
+        let g = GoldenAudit {
+            source: "doc.active",
+            mode: "config",
+            max_nodes: 1,
+            resilient: false,
+            failure_class: Some("budget"),
+            peer,
+            evaluated_at: Some(at),
+            nodes: 2,
+            diagnostics: &["X001"],
+            result: None,
+            outcome: "failed",
+        };
+        let mut args = vec![
+            "eval",
+            "doc.active",
+            "--at",
+            "1796688000",
+            "--max-nodes",
+            "1",
+        ];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, _, err, text) = golden(&args);
+        assert!(
+            !ok && err.contains("X001"),
+            "...#golden-fatal-budget-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.audit_trail(),
+            "clock_audit_trail_evaluated_at#golden-fatal-budget-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_trail_evaluated_at#golden-fatal-budget ok");
+
+    // Fatal evaluation other (E056 requires, no --at): no evaluated_at.
+    let g = GoldenAudit {
+        source: "clock.active",
+        mode: "config",
+        max_nodes: 100_000,
+        resilient: false,
+        failure_class: Some("other"),
+        peer: None,
+        evaluated_at: None,
+        nodes: 2,
+        diagnostics: &["E056"],
+        result: None,
+        outcome: "failed",
+    };
+    let (ok, _, err, text) = golden(&["eval", "clock.active"]);
+    assert!(!ok && err.contains("E056"), "...#golden-fatal-other: {err}");
+    assert_eq!(
+        text,
+        g.audit_trail(),
+        "clock_audit_trail_evaluated_at#golden-fatal-other"
+    );
+    eprintln!("clock_audit_trail_evaluated_at#golden-fatal-other ok");
+
+    // Fatal projection failure after a clean evaluation: the fatal
+    // writer's record (failure_class other, result null, outcome clean).
+    let g = GoldenAudit {
+        source: "doc.active",
+        mode: "config",
+        max_nodes: 100_000,
+        resilient: false,
+        failure_class: Some("other"),
+        peer: None,
+        evaluated_at: Some(at),
+        nodes: 2,
+        diagnostics: &[],
+        result: None,
+        outcome: "clean",
+    };
+    let (ok, _, err, text) =
+        golden(&["eval", "doc.active", "--at", "1796688000", "--path", "nope"]);
+    assert!(
+        !ok && err.contains("unknown path"),
+        "...#golden-fatal-projection: {err}"
+    );
+    assert_eq!(
+        text,
+        g.audit_trail(),
+        "clock_audit_trail_evaluated_at#golden-fatal-projection"
+    );
+    eprintln!("clock_audit_trail_evaluated_at#golden-fatal-projection ok");
+
+    // Unsupported --format after success: the success record, no
+    // failure_class, stdout empty.
+    let (ok, stdout, err, text) = golden(&[
+        "eval",
+        "doc.active",
+        "--at",
+        "1796688000",
+        "--format",
+        "bogus",
+    ]);
+    assert!(
+        !ok && stdout.is_empty() && err.contains("unsupported format"),
+        "...#golden-unsupported-format: {err}"
+    );
+    assert_eq!(
+        text,
+        GoldenAudit::clean("doc.active", 2, clean_hash).audit_trail(),
+        "clock_audit_trail_evaluated_at#golden-unsupported-format"
+    );
+    eprintln!("clock_audit_trail_evaluated_at#golden-unsupported-format ok");
+}
+
+#[test]
+fn clock_negative_epoch_cli() {
+    let f = fixture("clock_negative.active", "a = clock.now\n");
+    for (slug, flag) in [("space", "--at"), ("equals", "--at=-62135596800")] {
+        let mut cmd = active();
+        cmd.args(["eval"]).arg(&f);
+        if slug == "space" {
+            cmd.args([flag, "-62135596800"]);
+        } else {
+            cmd.arg(flag);
+        }
+        let out = cmd.output().expect("run active");
+        assert!(
+            out.status.success(),
+            "clock_negative_epoch_cli#{slug}: {}",
+            clock_stderr(&out)
+        );
+        assert_eq!(
+            clock_json(&out)["a"]["$active.instant"]["epoch_s"],
+            serde_json::json!(-62135596800_i64),
+            "clock_negative_epoch_cli#{slug}"
+        );
+        eprintln!("clock_negative_epoch_cli#{slug} ok");
+    }
+}
+
+#[test]
+fn clock_contextual_ident_preserved() {
+    let f = fixture("clock_contextual.active", "clock = 1\na = { clock = 1 }\n");
+    let out = active()
+        .args(["check"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(out.status.success(), "{}", clock_stderr(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    eprintln!("clock_contextual_ident_preserved#keys ok");
+    // Bare `clock` as a value stays an ordinary (unresolved) identifier.
+    let f = fixture("clock_bare.active", "a = clock\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success());
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("W001") && err.contains("unresolved identifier 'clock'"),
+        "clock_contextual_ident_preserved#bare: {err}"
+    );
+    assert!(
+        !err.contains("E056"),
+        "clock_contextual_ident_preserved#bare must not E056: {err}"
+    );
+    eprintln!("clock_contextual_ident_preserved#bare ok");
+    // `(clock).now` is ordinary member access, not a clock-ref.
+    let f = fixture("clock_grouped.active", "a = (clock).now\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success());
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("W001") && err.contains("clock.now"),
+        "clock_contextual_ident_preserved#grouped: {err}"
+    );
+    assert!(
+        !err.contains("E056"),
+        "clock_contextual_ident_preserved#grouped must not E056: {err}"
+    );
+    eprintln!("clock_contextual_ident_preserved#grouped ok");
+    // The full preserved-form enumeration: every form keeps its ordinary
+    // identifier meaning (OK, never E056).
+    for (slug, src) in [
+        ("let-clock", "let clock = 2\na = clock\n"),
+        ("let-clock-plus", "let clock = 2\na = clock + 1\n"),
+        ("x-clock", "x = { clock = 1 }\na = x.clock\n"),
+        ("x-clock-y", "x = { clock = { y = 2 } }\na = x.clock.y\n"),
+        ("schema-clock", "schema = { clock = Int }\nclock = 1\n"),
+    ] {
+        let f = fixture(&format!("clock_preserved_{slug}.active"), src);
+        let out = active()
+            .args(["check"])
+            .arg(&f)
+            .output()
+            .expect("run active");
+        let err = clock_stderr(&out);
+        assert!(
+            out.status.success() && !err.contains("E056"),
+            "clock_contextual_ident_preserved#{slug}: {err}"
+        );
+        eprintln!("clock_contextual_ident_preserved#{slug} ok");
+    }
+    // Spaced token forms are the same Node::Clock.
+    for (slug, src) in [
+        ("spaced-dot-space", "a = clock . now\n"),
+        ("spaced-dot-attached", "a = clock. now\n"),
+        ("spaced-dot-before", "a = clock .now\n"),
+    ] {
+        let f = fixture(&format!("clock_spaced_{slug}.active"), src);
+        let out = active()
+            .args(["eval"])
+            .arg(&f)
+            .args(["--at", "0"])
+            .output()
+            .expect("run active");
+        assert!(
+            out.status.success(),
+            "clock_contextual_ident_preserved#{slug}: {}",
+            clock_stderr(&out)
+        );
+        assert_eq!(clock_json(&out)["a"]["$active.instant"]["epoch_s"], 0);
+        eprintln!("clock_contextual_ident_preserved#{slug} ok");
+    }
+    let f = fixture("clock_now_foo.active", "a = clock.now.foo\n");
+    let out = active()
+        .args(["check"])
+        .arg(&f)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E056") && err.contains("unknown clock member 'foo'"),
+        "clock_contextual_ident_preserved#now-foo: {err}"
+    );
+    eprintln!("clock_contextual_ident_preserved#now-foo ok");
+    // C21 fmt round-trip: clock.now and Instant schema types format
+    // losslessly in both styles and reparse byte-stable.
+    let f = fixture(
+        "clock_fmt.active",
+        "schema = { t = Instant, u = Array<Instant> }\na = clock.now\nt = clock.now\nu = [clock.now]\n",
+    );
+    for style in ["brace", "indent"] {
+        let first = active()
+            .args(["fmt", "--style", style])
+            .arg(&f)
+            .output()
+            .expect("run active");
+        assert!(
+            first.status.success(),
+            "clock_contextual_ident_preserved#fmt-{style}: {}",
+            clock_stderr(&first)
+        );
+        let text = String::from_utf8(first.stdout).expect("utf8");
+        assert!(
+            text.contains("a = clock.now") && text.contains("t = Instant"),
+            "clock_contextual_ident_preserved#fmt-{style}: {text}"
+        );
+        let formatted = fixture(&format!("clock_fmt_{style}.active"), &text);
+        let second = active()
+            .args(["fmt", "--style", style])
+            .arg(&formatted)
+            .output()
+            .expect("run active");
+        assert_eq!(
+            second.stdout,
+            text.as_bytes(),
+            "clock_contextual_ident_preserved#fmt-{style}-stable"
+        );
+        let check = active()
+            .args(["check"])
+            .arg(&formatted)
+            .args(["--at", "0"])
+            .output()
+            .expect("run active");
+        assert!(
+            check.status.success(),
+            "clock_contextual_ident_preserved#fmt-{style}-reparse: {}",
+            clock_stderr(&check)
+        );
+        eprintln!("clock_contextual_ident_preserved#fmt-{style} ok");
+    }
+}
+
+#[test]
+fn clock_gate_precedence_matrix() {
+    // B1 order: clap (2) → read (E017) → parse (E0xx) → clock gate → evaluate.
+    let good = fixture("clock_prec_good.active", "a = clock.now\n");
+    let parse_bad = fixture("clock_prec_parse.active", "a = \n");
+    let missing = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock_prec_missing.active");
+    let _ = std::fs::remove_file(&missing);
+
+    // read preempts the clock gate.
+    let out = active()
+        .args(["eval"])
+        .arg(&missing)
+        .args(["--at", "garbage"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E017"),
+        "clock_gate_precedence_matrix#read-first: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#read-first ok");
+
+    // parse preempts the clock gate.
+    let out = active()
+        .args(["eval"])
+        .arg(&parse_bad)
+        .args(["--at", "garbage"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !err.contains("E056"),
+        "clock_gate_precedence_matrix#parse-first: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#parse-first ok");
+
+    // clock gate preempts evaluation diagnostics.
+    let out = active()
+        .args(["eval"])
+        .arg(&good)
+        .args(["--at", "garbage2"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E056"),
+        "clock_gate_precedence_matrix#gate-before-eval: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#gate-before-eval ok");
+
+    // malformed beats requires (both would fire; only invalid reports).
+    let out = active()
+        .args(["eval"])
+        .arg(&good)
+        .args(["--at", "nope"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("is not a valid instant") && !err.contains("requires a declared instant"),
+        "clock_gate_precedence_matrix#invalid-beats-requires: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#invalid-beats-requires ok");
+
+    // (5) pre-scan gates precede the requires scan: pure E047 is never
+    // masked by scan X001 or E056 (Case A in evaluate).
+    let env_doc = fixture(
+        "clock_prec_env.active",
+        "a = env.CLOCK_PREC_NOPE\nb = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&env_doc)
+        .args(["--pure", "--max-nodes", "1"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E047") && !err.contains("X001") && !err.contains("E056"),
+        "clock_gate_precedence_matrix#pure-case-a: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#pure-case-a ok");
+    // Case B pre-lookup gates (no Clock, cacheable, pure-refused): E047,
+    // never the scan X001.
+    let env_plain = fixture(
+        "clock_prec_env_plain.active",
+        "a = env.CLOCK_PREC_NOPE\nb = 1\nc = 2\nd = 3\n",
+    );
+    let gate_dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-gate-cache");
+    let _ = std::fs::remove_dir_all(&gate_dir);
+    std::fs::create_dir_all(&gate_dir).expect("dir");
+    let out = cached(&gate_dir)
+        .args(["eval", "--cache"])
+        .arg(gate_dir.join("cache"))
+        .arg(&env_plain)
+        .args(["--pure", "--max-nodes", "1"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E047") && !err.contains("X001") && !err.contains("E056"),
+        "clock_gate_precedence_matrix#pure-case-b: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#pure-case-b ok");
+    // Missing capability: E049 before the scan, never X001.
+    let out = active()
+        .args(["--capability", "inspect", "eval"])
+        .arg(&good)
+        .args(["--at", "0", "--max-nodes", "1"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E049") && !err.contains("X001") && !err.contains("E056"),
+        "clock_gate_precedence_matrix#capability-e049: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#capability-e049 ok");
+    // Scan X001 before the Clock: max_nodes too small to reach it.
+    let scan_doc = fixture(
+        "clock_prec_scan.active",
+        "a = 1\nb = 2\nc = 3\nd = clock.now\n",
+    );
+    let out = active()
+        .args(["eval"])
+        .arg(&scan_doc)
+        .args(["--max-nodes", "2"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("X001") && !err.contains("E056"),
+        "clock_gate_precedence_matrix#scan-x001-before-clock: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#scan-x001-before-clock ok");
+    // H1: envelope-trust load failure is pre-capture, beats malformed
+    // --at, and writes no audit record.
+    let h1_dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-h1");
+    let _ = std::fs::remove_dir_all(&h1_dir);
+    std::fs::create_dir_all(&h1_dir).expect("dir");
+    let bad_trust = h1_dir.join("bad-trust.toml");
+    std::fs::write(&bad_trust, "not valid toml [[[\n").expect("write bad trust");
+    let audit = h1_dir.join("audit.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&good)
+        .args(["--at", "garbage", "--envelope-trust"])
+        .arg(&bad_trust)
+        .args(["--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && !err.contains("E056") && !audit.exists(),
+        "clock_gate_precedence_matrix#h1-trust-beats-malformed: {err} / audit={}",
+        audit.exists()
+    );
+    eprintln!("clock_gate_precedence_matrix#h1-trust-beats-malformed ok");
+    // Control: malformed --at with no envelope-trust flag keeps its
+    // post-capture E056 record.
+    let out = active()
+        .args(["eval"])
+        .arg(&good)
+        .args(["--at", "garbage", "--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E056") && audit.exists(),
+        "clock_gate_precedence_matrix#h1-control-e056-record: {err}"
+    );
+    let text = std::fs::read_to_string(&audit).expect("audit");
+    assert!(
+        text.contains("failure_class = \"other\"") && text.contains("diagnostics = [\"E056\"]"),
+        "clock_gate_precedence_matrix#h1-control-e056-record: {text}"
+    );
+    eprintln!("clock_gate_precedence_matrix#h1-control-e056-record ok");
+    // Side-effect order: unsupported --format with --audit-trail and an
+    // envelope-build-failing document writes exactly one success record,
+    // bails on the format, and never builds the envelope.
+    let fmt_dir = h1_dir.join("format");
+    std::fs::create_dir_all(&fmt_dir).expect("dir");
+    let cfg_doc = fmt_dir.join("cfg.active");
+    std::fs::write(&cfg_doc, "a = 1\n").expect("write cfg");
+    let fmt_audit = fmt_dir.join("audit.active");
+    let envelope_path = fmt_dir.join("envelope.json");
+    let out = active()
+        .args(["eval"])
+        .arg(&cfg_doc)
+        .args(["--format", "bogus", "--audit-trail"])
+        .arg(&fmt_audit)
+        .args(["--envelope"])
+        .arg(&envelope_path)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && err.contains("unsupported format")
+            && fmt_audit.exists()
+            && !envelope_path.exists(),
+        "clock_gate_precedence_matrix#unsupported-format-audit-then-bail: {err} / stdout={} / audit={} / env={}",
+        String::from_utf8_lossy(&out.stdout),
+        fmt_audit.exists(),
+        envelope_path.exists()
+    );
+    let text = std::fs::read_to_string(&fmt_audit).expect("audit");
+    assert!(
+        text.contains("outcome = \"clean\"") && !text.contains("failure_class"),
+        "clock_gate_precedence_matrix#unsupported-format-success-record: {text}"
+    );
+    eprintln!("clock_gate_precedence_matrix#unsupported-format-audit-then-bail ok");
+    // The unsupported-format bail leaves --store and a pre-existing
+    // --envelope sentinel untouched; eval declares no --out target.
+    let store_lib = fmt_dir.join("lib.active");
+    std::fs::write(&store_lib, "v = 1\n").expect("write store lib");
+    let store_doc = fmt_dir.join("store_doc.active");
+    std::fs::write(&store_doc, "include \"lib.active\"\na = 1\n").expect("write store doc");
+    let absent_store = fmt_dir.join("store_absent");
+    let audit_store1 = fmt_dir.join("audit_store1.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&store_doc)
+        .args(["--format", "bogus", "--audit-trail"])
+        .arg(&audit_store1)
+        .args(["--store"])
+        .arg(&absent_store)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && audit_store1.exists()
+            && !absent_store.exists(),
+        "clock_gate_precedence_matrix#unsupported-format-store-untouched: {} / audit={} / store={}",
+        clock_stderr(&out),
+        audit_store1.exists(),
+        absent_store.exists()
+    );
+    let sentinel_store = fmt_dir.join("store_sentinel");
+    std::fs::create_dir_all(&sentinel_store).expect("store dir");
+    let store_sentinel_file = sentinel_store.join("sentinel.txt");
+    std::fs::write(&store_sentinel_file, "SENTINEL-STORE").expect("write sentinel");
+    let audit_store2 = fmt_dir.join("audit_store2.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&store_doc)
+        .args(["--format", "bogus", "--audit-trail"])
+        .arg(&audit_store2)
+        .args(["--store"])
+        .arg(&sentinel_store)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && audit_store2.exists()
+            && std::fs::read(&store_sentinel_file).expect("sentinel") == b"SENTINEL-STORE"
+            && std::fs::read_dir(&sentinel_store).expect("dir").count() == 1,
+        "clock_gate_precedence_matrix#unsupported-format-store-untouched: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_gate_precedence_matrix#unsupported-format-store-untouched ok");
+    let envelope_sentinel = fmt_dir.join("envelope_sentinel.json");
+    std::fs::write(&envelope_sentinel, "SENTINEL-ENV").expect("write env sentinel");
+    let audit_env = fmt_dir.join("audit_env_sentinel.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&cfg_doc)
+        .args(["--format", "bogus", "--audit-trail"])
+        .arg(&audit_env)
+        .args(["--envelope"])
+        .arg(&envelope_sentinel)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && audit_env.exists()
+            && std::fs::read(&envelope_sentinel).expect("env sentinel") == b"SENTINEL-ENV",
+        "clock_gate_precedence_matrix#unsupported-format-envelope-untouched: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_gate_precedence_matrix#unsupported-format-envelope-untouched ok");
+    let out = active()
+        .args(["eval"])
+        .arg(&cfg_doc)
+        .args(["--out", "x.json"])
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("unexpected argument '--out'"),
+        "clock_gate_precedence_matrix#unsupported-format-out-na: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_gate_precedence_matrix#unsupported-format-out-na ok");
+    // Supported format + the same envelope-build failure: zero audit
+    // records, envelope error exit 1, no stdout, no envelope file.
+    let fmt_audit2 = fmt_dir.join("audit2.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&cfg_doc)
+        .args(["--audit-trail"])
+        .arg(&fmt_audit2)
+        .args(["--envelope"])
+        .arg(&envelope_path)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && !fmt_audit2.exists()
+            && !envelope_path.exists()
+            && err.contains("Data-mode"),
+        "clock_gate_precedence_matrix#envelope-build-failure-zero-records: {err} / audit={}",
+        fmt_audit2.exists()
+    );
+    eprintln!("clock_gate_precedence_matrix#envelope-build-failure-zero-records ok");
+
+    // No `?:` fallback: `clock.now ?: 1` is a trailing-token W015 (the
+    // `1` is ignored), never a default; with --at the value is the
+    // declared instant.
+    let elvis = fixture("clock_elvis.active", "a = clock.now ?: 1\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&elvis)
+        .args(["--at", "1000"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("W015") && !err.contains("E056"),
+        "clock_gate_precedence_matrix#no-elvis-fallback: {err}"
+    );
+    assert_eq!(
+        clock_json(&out)["a"]["$active.instant"]["epoch_s"],
+        serde_json::json!(1000),
+        "clock_gate_precedence_matrix#no-elvis-fallback"
+    );
+    eprintln!("clock_gate_precedence_matrix#no-elvis-fallback ok");
+
+    // No-clock-channel subcommands: lineage, query, simulate (--today is
+    // not a clock alias), and state record refuse clock.now E056 at
+    // evaluation; state show reports document-unverifiable.
+    let clock_doc = fixture("clock_no_channel.active", "a = clock.now\n");
+    let clock_doc_text = clock_doc.to_string_lossy().into_owned();
+    for (slug, args) in [
+        (
+            "lineage-clock-e056",
+            vec![
+                "lineage".to_string(),
+                "a".to_string(),
+                clock_doc_text.clone(),
+            ],
+        ),
+        (
+            "query-clock-e056",
+            vec!["query".to_string(), "a".to_string(), clock_doc_text.clone()],
+        ),
+    ] {
+        let out = active().args(&args).output().expect("run active");
+        let err = clock_stderr(&out);
+        assert!(
+            !out.status.success()
+                && err.contains("E056")
+                && err.contains("requires a declared instant"),
+            "clock_gate_precedence_matrix#{slug}: {err}"
+        );
+        eprintln!("clock_gate_precedence_matrix#{slug} ok");
+    }
+    let sim_dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-sim");
+    let _ = std::fs::remove_dir_all(&sim_dir);
+    std::fs::create_dir_all(&sim_dir).expect("dir");
+    std::fs::write(sim_dir.join("simulation.active"), "environment = {}\n").expect("write");
+    std::fs::write(sim_dir.join("document.active"), "a = clock.now\n").expect("write");
+    let out = active()
+        .current_dir(&sim_dir)
+        .args([
+            "simulate",
+            "simulation.active",
+            "document.active",
+            "--today",
+            "2027-02-15",
+        ])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success()
+            && err.contains("E056")
+            && err.contains("requires a declared instant"),
+        "clock_gate_precedence_matrix#simulate-clock-e056: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#simulate-clock-e056 ok");
+
+    let state_dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-state");
+    let _ = std::fs::remove_dir_all(&state_dir);
+    std::fs::create_dir_all(&state_dir).expect("dir");
+    std::fs::write(state_dir.join("app.active"), "a = clock.now\n").expect("write");
+    let receipt_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("state-pre-clock")
+        .join("receipt.active");
+    std::fs::copy(&receipt_src, state_dir.join("receipt.active")).expect("copy receipt");
+    let keygen = active()
+        .current_dir(&state_dir)
+        .args(["keygen", "--out", "fixture"])
+        .output()
+        .expect("run keygen");
+    assert!(keygen.status.success(), "keygen");
+    let out = active()
+        .current_dir(&state_dir)
+        .args([
+            "state",
+            "record",
+            "app.active",
+            "--receipt",
+            "receipt.active",
+            "--key",
+            "fixture.secret",
+            "--kid",
+            "k1",
+        ])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success()
+            && err.contains("E056")
+            && err.contains("requires a declared instant"),
+        "clock_gate_precedence_matrix#state-record-clock-e056: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#state-record-clock-e056 ok");
+
+    let show_dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-state-show");
+    let _ = std::fs::remove_dir_all(&show_dir);
+    std::fs::create_dir_all(&show_dir).expect("dir");
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("state-pre-clock");
+    for name in ["app.active.state", "app.active.state.sig", "trust.toml"] {
+        std::fs::copy(fixture_dir.join(name), show_dir.join(name)).expect("copy");
+    }
+    std::fs::write(show_dir.join("app.active"), "a = clock.now\n").expect("write");
+    let out = active()
+        .current_dir(&show_dir)
+        .args(["state", "show", "app.active", "--trust-keys", "trust.toml"])
+        .output()
+        .expect("run active");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("state show JSON");
+    assert!(
+        !out.status.success()
+            && body["state"] == serde_json::json!("unverifiable")
+            && body["reason"] == serde_json::json!("document-unverifiable"),
+        "clock_gate_precedence_matrix#state-show-clock-unverifiable: {body}"
+    );
+    eprintln!("clock_gate_precedence_matrix#state-show-clock-unverifiable ok");
+
+    // Overlay: merge with clock.now in an operation value is E058 shape;
+    // apply on a base document reading clock.now is E056-requires.
+    let ov_clock = fixture(
+        "clock_overlay_clock.active",
+        "overlay_version = 1\noverlay_kind = \"authored\"\nagents = [\"a\"]\noperations = [{ kind = \"lww_set\", path = \"x\", value = clock.now, agent = \"a\", counter = 1 }]\n",
+    );
+    let out = active()
+        .args(["overlay", "merge"])
+        .arg(&ov_clock)
+        .arg(&ov_clock)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("E058") && err.contains("non-closed"),
+        "clock_gate_precedence_matrix#overlay-merge-clock-e058: {err}"
+    );
+    eprintln!("clock_gate_precedence_matrix#overlay-merge-clock-e058 ok");
+    let overlay_doc = "overlay_version = 1\noverlay_kind = \"authored\"\nagents = [\"a\"]\noperations = [{ kind = \"lww_set\", path = \"x\", value = 1, agent = \"a\", counter = 1 }]\n";
+    let parsed_overlay = active_core::overlay::parse_and_validate_overlay(
+        overlay_doc,
+        "overlay.active",
+        active_core::ParseOptions::default(),
+    )
+    .expect("valid overlay");
+    let base_module = active_core::parse("a = clock.now\n", "base.active").expect("parse base");
+    let outcome = active_core::overlay::apply_overlay(
+        &base_module,
+        &parsed_overlay.module,
+        &parsed_overlay.overlay,
+        active_core::CapabilitySet::all(),
+    );
+    let error = outcome.error.expect("base clock.now must fail apply");
+    assert_eq!(
+        error.code(),
+        "E056",
+        "clock_gate_precedence_matrix#overlay-apply-base-clock-e056"
+    );
+    eprintln!("clock_gate_precedence_matrix#overlay-apply-base-clock-e056 ok");
+
+    // X009 diagnostics row (exactly once, after X008) and the exact
+    // explain_code("X009") guidance (L-P63 machine-view Instant ruling).
+    let diag_doc = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("docs")
+            .join("diagnostics.md"),
+    )
+    .expect("diagnostics doc");
+    assert_eq!(
+        diag_doc.matches("| X009 |").count(),
+        1,
+        "clock_gate_precedence_matrix#x009-explain-exact: X009 row exactly once"
+    );
+    assert!(
+        diag_doc.find("| X008 |").expect("X008 row") < diag_doc.find("| X009 |").expect("X009 row"),
+        "clock_gate_precedence_matrix#x009-explain-exact: X009 row after X008"
+    );
+    let x009_explain = "Machine view cannot represent Instant: Active Infinity has no Instant value, so no machine bytes were emitted. Use the agent view, which carries the $active.instant wrapper, or remove the Instant from the value; raising max_view_bytes does not help.";
+    assert_eq!(
+        active_core::convert::explain_code("X009"),
+        x009_explain,
+        "clock_gate_precedence_matrix#x009-explain-exact"
+    );
+    assert_ne!(
+        active_core::convert::explain_code("X009"),
+        active_core::convert::explain_code("ZZZ"),
+        "clock_gate_precedence_matrix#x009-explain-exact: never the unknown-code fallback"
+    );
+    eprintln!("clock_gate_precedence_matrix#x009-explain-exact ok");
+
+    // active explain --from cannot carry X009: it explains source
+    // diagnostics only, so a clock.now document surfaces E056 guidance
+    // and never the machine-view refusal.
+    let x009_doc = fixture("clock_x009_explain.active", "a = clock.now\n");
+    let out = active()
+        .args(["explain", "--from"])
+        .arg(&x009_doc)
+        .output()
+        .expect("run active");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        !text.contains("X009") && text.contains("E056"),
+        "clock_gate_precedence_matrix#x009-cannot-carry: {text}"
+    );
+    eprintln!("clock_gate_precedence_matrix#x009-cannot-carry ok");
+}
+
+#[test]
+fn clock_cache_bypass_no_at() {
+    // NC-G5-2 through the cache: different --at values never share an
+    // entry; a clockless run never reads a clocked entry.
+    let dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "a = clock.now\n").expect("write");
+    let cache = dir.join("cache");
+
+    let first = cached(&dir)
+        .args(["eval", "--cache"])
+        .arg(&cache)
+        .arg(&doc)
+        .args(["--at", "1000"])
+        .output()
+        .expect("run active");
+    assert!(first.status.success(), "{}", clock_stderr(&first));
+    let first_json = String::from_utf8_lossy(&first.stdout).to_string();
+    assert!(
+        first_json.contains("\"epoch_s\": 1000"),
+        "clock_cache_bypass_no_at#same-at-served: {first_json}"
+    );
+
+    // Same --at: served (identical bytes).
+    let repeat = cached(&dir)
+        .args(["eval", "--cache"])
+        .arg(&cache)
+        .arg(&doc)
+        .args(["--at", "1000"])
+        .output()
+        .expect("run active");
+    assert!(repeat.status.success(), "{}", clock_stderr(&repeat));
+    assert_eq!(
+        String::from_utf8_lossy(&repeat.stdout).trim(),
+        first_json.trim(),
+        "clock_cache_bypass_no_at#same-at-served"
+    );
+    eprintln!("clock_cache_bypass_no_at#same-at-served ok");
+
+    // Different --at: a fresh evaluation with the new instant.
+    let other = cached(&dir)
+        .args(["eval", "--cache"])
+        .arg(&cache)
+        .arg(&doc)
+        .args(["--at", "2000"])
+        .output()
+        .expect("run active");
+    assert!(other.status.success(), "{}", clock_stderr(&other));
+    let other_text = String::from_utf8_lossy(&other.stdout).to_string();
+    assert!(
+        other_text.contains("\"epoch_s\": 2000"),
+        "clock_cache_bypass_no_at#different-at-fresh: {other_text}"
+    );
+    eprintln!("clock_cache_bypass_no_at#different-at-fresh ok");
+
+    // No --at: never the clocked entry; the run refuses E056.
+    let clockless = cached(&dir)
+        .args(["eval", "--cache"])
+        .arg(&cache)
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(!clockless.status.success());
+    let err = clock_stderr(&clockless);
+    assert!(
+        err.contains("E056"),
+        "clock_cache_bypass_no_at#clockless: {err}"
+    );
+    eprintln!("clock_cache_bypass_no_at#clockless-refused ok");
+
+    // Presence predicate over the composed arena (Case A/C): a Clock only
+    // in an include, @patch payload, inactive profile, schema default, or
+    // dead binding still counts.
+    let pres_dir = dir.join("presence");
+    std::fs::create_dir_all(&pres_dir).expect("presence dir");
+    std::fs::write(pres_dir.join("lib.active"), "x = clock.now\n").expect("write lib");
+    let cases: Vec<(&str, String, bool)> = vec![
+        (
+            "include",
+            "include \"lib.active\"\na = 1\n".to_string(),
+            false,
+        ),
+        (
+            "dead-binding",
+            "let unused = clock.now\na = 1\n".to_string(),
+            false,
+        ),
+        (
+            "inactive-profile",
+            "active_profile = \"prod\"\nprofile \"prod\" { x = 1 }\nprofile \"dev\" { x = clock.now }\na = 1\n".to_string(),
+            false,
+        ),
+        (
+            "schema-default",
+            "schema = { t = Int(default = 1), u = Instant(default = clock.now) }\nt = 1\n".to_string(),
+            true,
+        ),
+        (
+            "patch-payload",
+            "a = 1\n@patch(\"a\", clock.now)\n".to_string(),
+            false,
+        ),
+        // L-P63 cache presence over an expanded comprehension body: the
+        // authored element node is already in the arena, so a Clock that
+        // only appears in the element is Case A without an instant and
+        // Case C (clock=<epoch>) with one, never a null-clock key.
+        (
+            "comprehension",
+            "a = [clock.now for x in [1, 2]]\n".to_string(),
+            false,
+        ),
+    ];
+    for (slug, src, resilient) in cases {
+        let doc_path = pres_dir.join(format!("{slug}.active"));
+        std::fs::write(&doc_path, &src).expect("write doc");
+        let cache = pres_dir.join(format!("cache-{slug}"));
+        let run = |at: Option<&str>, cache: &std::path::Path| -> std::process::Output {
+            let mut cmd = cached(&pres_dir);
+            cmd.args(["eval", "--cache"]).arg(cache).arg(&doc_path);
+            if resilient {
+                cmd.arg("--resilient");
+            }
+            if let Some(at) = at {
+                cmd.args(["--at", at]);
+            }
+            cmd.output().expect("run active")
+        };
+        // No instant: Case A bypass, refuses E056-requires, no entry written.
+        let out = run(None, &cache);
+        assert!(
+            !out.status.success() && clock_stderr(&out).contains("E056"),
+            "clock_cache_bypass_no_at#{slug}-no-at: {}",
+            clock_stderr(&out)
+        );
+        let entries: Vec<_> = std::fs::read_dir(&cache)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            entries.is_empty(),
+            "clock_cache_bypass_no_at#{slug}-no-store: {entries:?}"
+        );
+        eprintln!("clock_cache_bypass_no_at#{slug}-case-a-bypass ok");
+        // Instant 1000 stores under clock=1000.
+        let out = run(Some("1000"), &cache);
+        assert!(
+            out.status.success(),
+            "clock_cache_bypass_no_at#{slug}-at-1000: {}",
+            clock_stderr(&out)
+        );
+        let entries: Vec<_> = std::fs::read_dir(&cache)
+            .expect("cache")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "clock_cache_bypass_no_at#{slug}-one-entry"
+        );
+        let path = entries[0].path();
+        let mut entry: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        entry["json"] = serde_json::json!("{\"served\": \"cache\"}");
+        std::fs::write(&path, serde_json::to_string(&entry).expect("json")).expect("sentinel");
+        let hit = run(Some("1000"), &cache);
+        assert!(
+            hit.status.success()
+                && String::from_utf8_lossy(&hit.stdout).trim() == "{\"served\": \"cache\"}",
+            "clock_cache_bypass_no_at#{slug}-same-instant-hit: {}",
+            String::from_utf8_lossy(&hit.stdout)
+        );
+        let miss = run(Some("2000"), &cache);
+        assert!(
+            miss.status.success()
+                && String::from_utf8_lossy(&miss.stdout).trim() != "{\"served\": \"cache\"}",
+            "clock_cache_bypass_no_at#{slug}-different-instant-miss: {}",
+            clock_stderr(&miss)
+        );
+        eprintln!("clock_cache_bypass_no_at#{slug}-clocked-key ok");
+    }
+    // Case D: an instant with no Clock in scope keys clock=null, so a hit
+    // under a different declared instant serves (the value cannot depend
+    // on it).
+    let plain = pres_dir.join("plain.active");
+    std::fs::write(&plain, "a = 1\n").expect("write plain");
+    let cache_d = pres_dir.join("cache-case-d");
+    let run_d = |at: &str| -> std::process::Output {
+        let mut cmd = cached(&pres_dir);
+        cmd.args(["eval", "--cache"])
+            .arg(&cache_d)
+            .arg(&plain)
+            .args(["--at", at]);
+        cmd.output().expect("run active")
+    };
+    let out = run_d("1000");
+    assert!(
+        out.status.success(),
+        "clock_cache_bypass_no_at#case-d-first: {}",
+        clock_stderr(&out)
+    );
+    let entries: Vec<_> = std::fs::read_dir(&cache_d)
+        .expect("cache")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "clock_cache_bypass_no_at#case-d-one-entry"
+    );
+    let path = entries[0].path();
+    let mut entry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    entry["json"] = serde_json::json!("{\"served\": \"cache\"}");
+    std::fs::write(&path, serde_json::to_string(&entry).expect("json")).expect("sentinel");
+    let hit = run_d("2000");
+    assert!(
+        hit.status.success()
+            && String::from_utf8_lossy(&hit.stdout).trim() == "{\"served\": \"cache\"}",
+        "clock_cache_bypass_no_at#case-d-null-key-hit: {}",
+        String::from_utf8_lossy(&hit.stdout)
+    );
+    eprintln!("clock_cache_bypass_no_at#case-d-null-key ok");
+
+    // NC-G5-3: the no-instant requires scan is charged X001 (with the
+    // scan's span); an instant-present run is not scan-charged (its X001,
+    // when the arena exceeds max_nodes, comes from the static preflight
+    // with no span).
+    let big = fixture("clock_scan_big.active", "a = 1\nb = 2\nc = 3\nd = 4\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&big)
+        .args(["--max-nodes", "3"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("X001") && err.contains(":4:5: [Error] X001"),
+        "clock_cache_bypass_no_at#nc-g5-3-clockless-x001-scan-span: {err}"
+    );
+    eprintln!("clock_cache_bypass_no_at#nc-g5-3-clockless-x001-scan-span ok");
+    let out = active()
+        .args(["eval"])
+        .arg(&big)
+        .args(["--at", "0", "--max-nodes", "3"])
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("[Error] X001") && !err.contains(":4:5: [Error] X001"),
+        "clock_cache_bypass_no_at#nc-g5-3-instant-no-scan-charge: {err}"
+    );
+    eprintln!("clock_cache_bypass_no_at#nc-g5-3-instant-no-scan-charge ok");
+}
+
+#[test]
+fn clock_sandbox_closure_at_agree_disagree_absent() {
+    // The v2 manifest clock_s is authoritative: agreement proceeds,
+    // disagreement is E048, absence refuses a clock.now read with E056.
+    let dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-closure");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let doc = dir.join("doc.active");
+    std::fs::write(&doc, "a = clock.now\n").expect("write");
+
+    let manifest_with = |dir: &std::path::Path, clock_s: Option<i64>| {
+        let mut text = String::from("{\"version\":2,\"source_name\":\"doc.active\"");
+        if let Some(epoch) = clock_s {
+            text.push_str(&format!(",\"clock_s\":{epoch}"));
+        }
+        text.push('}');
+        let path = dir.join("manifest.json");
+        std::fs::write(&path, text).expect("write manifest");
+        path
+    };
+
+    // Agree: manifest clock_s + matching --at proceeds (the flag is not
+    // dropped under closure when it agrees; the sandboxed runner reads
+    // the closure clock).
+    let manifest = manifest_with(&dir, Some(1000));
+    let out = active()
+        .args(["--sandbox-closure"])
+        .arg(&manifest)
+        .args(["eval"])
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success(),
+        "clock_sandbox_closure_at_agree_disagree_absent#agree: {}",
+        clock_stderr(&out)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("\"epoch_s\": 1000"), "#agree: {text}");
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#agree ok");
+
+    // Absent: no clock_s anywhere; the read refuses E056.
+    let manifest = manifest_with(&dir, None);
+    let out = active()
+        .args(["--sandbox-closure"])
+        .arg(&manifest)
+        .args(["eval"])
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success(),
+        "clock_sandbox_closure_at_agree_disagree_absent#absent"
+    );
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E056") || err.contains("E048"),
+        "clock_sandbox_closure_at_agree_disagree_absent#absent: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#absent ok");
+
+    // A v1 manifest carrying clock_s is rejected as an unknown field.
+    let v1 = dir.join("manifest-v1.json");
+    std::fs::write(
+        &v1,
+        "{\"version\":1,\"source_name\":\"doc.active\",\"clock_s\":1000}",
+    )
+    .expect("write v1");
+    let out = active()
+        .args(["--sandbox-closure"])
+        .arg(&v1)
+        .args(["eval"])
+        .arg(&doc)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success(),
+        "clock_sandbox_closure_at_agree_disagree_absent#v1-clock_s"
+    );
+    let err = clock_stderr(&out);
+    assert!(
+        err.contains("E048") || err.contains("clock_s"),
+        "clock_sandbox_closure_at_agree_disagree_absent#v1-clock_s: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#v1-clock_s ok");
+
+    // (2a) --at/clock_s comparison with the manifest authoritative.
+    let run_closure = |manifest: &std::path::Path, at: Option<&str>| -> std::process::Output {
+        let mut cmd = active();
+        cmd.args(["--sandbox-closure"])
+            .arg(manifest)
+            .args(["eval"])
+            .arg(&doc);
+        if let Some(at) = at {
+            cmd.args(["--at", at]);
+        }
+        cmd.output().expect("run active")
+    };
+    // Agree: matching --at proceeds with instant = clock_s.
+    let manifest = manifest_with(&dir, Some(1000));
+    let out = run_closure(&manifest, Some("1000"));
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"epoch_s\": 1000"),
+        "clock_sandbox_closure_at_agree_disagree_absent#agree-at: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#agree-at ok");
+    // Disagreeing --at is E048 at (2a).
+    let out = run_closure(&manifest, Some("2000"));
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("E048") && err.contains("disagrees"),
+        "clock_sandbox_closure_at_agree_disagree_absent#disagree: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#disagree ok");
+    // Well-formed --at with no clock_s is E048 at (2a).
+    let manifest_no_clock = manifest_with(&dir, None);
+    let out = run_closure(&manifest_no_clock, Some("1000"));
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("E048") && err.contains("no clock_s"),
+        "clock_sandbox_closure_at_agree_disagree_absent#no-clock-s: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#no-clock-s ok");
+    // Malformed --at is not compared: valid closure falls through to (4)
+    // E056 invalid; an invalid closure still beats it with E048 at (2a).
+    let out = run_closure(&manifest_no_clock, Some("garbage"));
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("E056") && err.contains("is not a valid instant"),
+        "clock_sandbox_closure_at_agree_disagree_absent#malformed-falls-through: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#malformed-falls-through ok");
+    let invalid_manifest = dir.join("manifest-invalid.json");
+    std::fs::write(&invalid_manifest, "{\"version\":9}").expect("write invalid");
+    let out = run_closure(&invalid_manifest, Some("garbage"));
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("E048") && !err.contains("E056"),
+        "clock_sandbox_closure_at_agree_disagree_absent#invalid-closure-beats-malformed: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#invalid-closure-beats-malformed ok");
+    // Manifest validation wins over the document read: invalid manifest +
+    // missing document = manifest E048, document never opened.
+    let missing_doc = dir.join("does-not-exist.active");
+    let out = active()
+        .args(["--sandbox-closure"])
+        .arg(&invalid_manifest)
+        .args(["eval"])
+        .arg(&missing_doc)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success() && err.contains("E048") && !err.contains("cannot read"),
+        "clock_sandbox_closure_at_agree_disagree_absent#manifest-beats-read: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#manifest-beats-read ok");
+    // Valid manifest + missing document (no document_b64) = E048
+    // document-read failure, beating malformed --at.
+    let out = run_closure(&manifest_no_clock, Some("garbage"));
+    let out_missing = {
+        let mut cmd = active();
+        cmd.args(["--sandbox-closure"])
+            .arg(&manifest_no_clock)
+            .args(["eval"])
+            .arg(&missing_doc)
+            .args(["--at", "garbage"]);
+        cmd.output().expect("run active")
+    };
+    let _ = out;
+    let err = clock_stderr(&out_missing);
+    assert!(
+        !out_missing.status.success() && err.contains("E048") && !err.contains("E056"),
+        "clock_sandbox_closure_at_agree_disagree_absent#valid-manifest-missing-doc: {err}"
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#valid-manifest-missing-doc ok");
+    // A self-contained manifest (document_b64) + missing positional
+    // document proceeds on the manifest bytes.
+    let b64 = {
+        // "a = clock.now\n" base64 (standard, padded).
+        "YSA9IGNsb2NrLm5vdwo="
+    };
+    let self_contained = dir.join("manifest-b64.json");
+    std::fs::write(
+        &self_contained,
+        format!("{{\"version\":2,\"document_b64\":\"{b64}\",\"clock_s\":1000}}"),
+    )
+    .expect("write self-contained");
+    let out = active()
+        .args(["--sandbox-closure"])
+        .arg(&self_contained)
+        .args(["eval"])
+        .arg(&missing_doc)
+        .args(["--at", "1000"])
+        .output()
+        .expect("run active");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"epoch_s\": 1000"),
+        "clock_sandbox_closure_at_agree_disagree_absent#document-b64-proceeds: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_sandbox_closure_at_agree_disagree_absent#document-b64-proceeds ok");
+}
+
+#[test]
+fn clock_audit_malformed_with_parse_failure() {
+    // A parse failure preempts the clock gate: the audit records the
+    // parse failure (failure_class "parse") with NO evaluated_at even
+    // when --at was well-formed, and with a malformed --at the record
+    // still carries no evaluated_at.
+    let f = fixture("clock_audit_parse.active", "a = \n");
+    let dir = std::env::temp_dir()
+        .join("active-cli-tests")
+        .join("clock-audit-parse");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let audit = dir.join("audit.active");
+
+    let out = active()
+        .args(["eval"])
+        .arg(&f)
+        .args(["--at", "1796688000", "--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success());
+    let text = std::fs::read_to_string(&audit).expect("audit written");
+    assert!(
+        text.contains("failure_class = \"parse\""),
+        "clock_audit_malformed_with_parse_failure#parse-class: {text}"
+    );
+    // A well-formed `--at` is recorded even on a parse failure (every
+    // attempt), and the parse error still preempts the clock gate.
+    assert!(
+        text.contains("evaluated_at = \"2026-12-08T00:00:00Z\""),
+        "clock_audit_malformed_with_parse_failure#parse-evaluated_at: {text}"
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#parse-failure ok");
+
+    // Malformed --at on a parseable document: failure_class "other",
+    // no evaluated_at, E056 in the record.
+    let good = fixture("clock_audit_good.active", "a = clock.now\n");
+    let out = active()
+        .args(["eval"])
+        .arg(&good)
+        .args(["--at", "garbage", "--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success());
+    let text = std::fs::read_to_string(&audit).expect("audit written");
+    assert!(
+        text.contains("failure_class = \"other\""),
+        "clock_audit_malformed_with_parse_failure#other-class: {text}"
+    );
+    assert!(
+        !text.contains("evaluated_at"),
+        "clock_audit_malformed_with_parse_failure#malformed-no-evaluated_at: {text}"
+    );
+    assert!(
+        text.contains("E056"),
+        "clock_audit_malformed_with_parse_failure#malformed-codes: {text}"
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#malformed ok");
+
+    // The malformed --at record reuses the failed-parse writer shape:
+    // mode unknown, nodes 0, result null, diagnostics [E056], no
+    // evaluated_at, and the failure_class line sits after result.
+    let text = std::fs::read_to_string(&audit).expect("audit");
+    for needle in [
+        "mode = \"unknown\"",
+        "nodes = 0",
+        "result = null",
+        "diagnostics = [\"E056\"]",
+        "failure_class = \"other\"",
+    ] {
+        assert!(
+            text.contains(needle),
+            "clock_audit_malformed_with_parse_failure#malformed-shape-{needle}: {text}"
+        );
+    }
+    assert!(
+        text.find("result = null").unwrap() < text.find("failure_class").unwrap(),
+        "clock_audit_malformed_with_parse_failure#class-after-result: {text}"
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#malformed-shape ok");
+
+    // Read failure E017 after capture writes one record with the parse
+    // writer's shape (mode unknown, nodes 0, diagnostics [E017],
+    // failure_class parse), with evaluated_at iff --at was well-formed.
+    let missing_doc = dir.join("clock-audit-missing.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&missing_doc)
+        .args(["--at", "1796688000", "--audit-trail"])
+        .arg(&audit)
+        .output()
+        .expect("run active");
+    assert!(!out.status.success());
+    let text = std::fs::read_to_string(&audit).expect("audit written");
+    assert!(
+        text.contains("diagnostics = [\"E017\"]")
+            && text.contains("failure_class = \"parse\"")
+            && text.contains("mode = \"unknown\"")
+            && text.contains("nodes = 0")
+            && text.contains("evaluated_at = \"2026-12-08T00:00:00Z\""),
+        "clock_audit_malformed_with_parse_failure#read-failure-record: {text}"
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#read-failure-record ok");
+
+    // Envelope-trust load failure before capture writes NO audit record.
+    let bad_trust = dir.join("bad-trust.toml");
+    std::fs::write(&bad_trust, "not valid toml [[[\n").expect("write bad trust");
+    let no_audit = dir.join("no-audit.active");
+    let _ = std::fs::remove_file(&no_audit);
+    let out = active()
+        .args(["eval"])
+        .arg(&good)
+        .args(["--envelope-trust"])
+        .arg(&bad_trust)
+        .args(["--audit-trail"])
+        .arg(&no_audit)
+        .output()
+        .expect("run active");
+    assert!(
+        !out.status.success() && !no_audit.exists(),
+        "clock_audit_malformed_with_parse_failure#envelope-trust-no-record: {}",
+        clock_stderr(&out)
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#envelope-trust-no-record ok");
+
+    // Unsupported --format after a successful evaluation writes the
+    // success record before the format bail (no stdout).
+    let fmt_doc = fixture("clock_audit_format.active", "a = clock.now\n");
+    let fmt_audit = dir.join("format-audit.active");
+    let out = active()
+        .args(["eval"])
+        .arg(&fmt_doc)
+        .args(["--at", "1796688000", "--format", "bogus", "--audit-trail"])
+        .arg(&fmt_audit)
+        .output()
+        .expect("run active");
+    let err = clock_stderr(&out);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && err.contains("unsupported format")
+            && fmt_audit.exists(),
+        "clock_audit_malformed_with_parse_failure#unsupported-format-record: {err}"
+    );
+    let text = std::fs::read_to_string(&fmt_audit).expect("audit");
+    assert!(
+        text.contains("outcome = \"clean\"")
+            && text.contains("evaluated_at = \"2026-12-08T00:00:00Z\"")
+            && !text.contains("failure_class"),
+        "clock_audit_malformed_with_parse_failure#unsupported-format-record-shape: {text}"
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#unsupported-format-record ok");
+
+    // RULING C18: byte-exact golden fixtures for
+    // write_failed_parse_audit, fixed relative source paths, peer absent
+    // and present variants.
+    let gdir = golden_audit_dir("clock-audit-golden-parse");
+    let golden = |args: &[&str]| -> (bool, String, String) {
+        let audit = gdir.join("audit.active");
+        let _ = std::fs::remove_file(&audit);
+        let out = active()
+            .current_dir(&gdir)
+            .args(args)
+            .args(["--audit-trail", "audit.active"])
+            .output()
+            .expect("run active");
+        let text = std::fs::read_to_string(&audit).expect("audit written");
+        (out.status.success(), clock_stderr(&out), text)
+    };
+    let at = "2026-12-08T00:00:00Z";
+
+    // Read failure E017 after capture, peer variants.
+    for peer in [None, Some("peer-1")] {
+        let g = GoldenAudit {
+            source: "missing.active",
+            mode: "unknown",
+            max_nodes: 100_000,
+            resilient: false,
+            failure_class: Some("parse"),
+            peer,
+            evaluated_at: Some(at),
+            nodes: 0,
+            diagnostics: &["E017"],
+            result: None,
+            outcome: "failed",
+        };
+        let mut args = vec!["eval", "missing.active", "--at", "1796688000"];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, err, text) = golden(&args);
+        assert!(
+            !ok && err.contains("E017"),
+            "...#golden-read-failure-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.failed_parse(),
+            "clock_audit_malformed_with_parse_failure#golden-read-failure-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_malformed_with_parse_failure#golden-read-failure ok");
+
+    // Parse failure with a well-formed --at, peer variants.
+    for peer in [None, Some("peer-1")] {
+        let g = GoldenAudit {
+            source: "badparse.active",
+            mode: "unknown",
+            max_nodes: 100_000,
+            resilient: false,
+            failure_class: Some("parse"),
+            peer,
+            evaluated_at: Some(at),
+            nodes: 0,
+            diagnostics: &["E002"],
+            result: None,
+            outcome: "failed",
+        };
+        let mut args = vec!["eval", "badparse.active", "--at", "1796688000"];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, err, text) = golden(&args);
+        assert!(
+            !ok && err.contains("E002"),
+            "...#golden-parse-failure-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.failed_parse(),
+            "clock_audit_malformed_with_parse_failure#golden-parse-failure-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_malformed_with_parse_failure#golden-parse-failure ok");
+
+    // Parse failure preempts the clock gate: a malformed --at leaves no
+    // evaluated_at in the parse-failure record.
+    let g = GoldenAudit {
+        source: "badparse.active",
+        mode: "unknown",
+        max_nodes: 100_000,
+        resilient: false,
+        failure_class: Some("parse"),
+        peer: None,
+        evaluated_at: None,
+        nodes: 0,
+        diagnostics: &["E002"],
+        result: None,
+        outcome: "failed",
+    };
+    let (ok, err, text) = golden(&["eval", "badparse.active", "--at", "garbage"]);
+    assert!(
+        !ok && err.contains("E002"),
+        "...#golden-parse-malformed-at: {err}"
+    );
+    assert_eq!(
+        text,
+        g.failed_parse(),
+        "clock_audit_malformed_with_parse_failure#golden-parse-malformed-at"
+    );
+    eprintln!("clock_audit_malformed_with_parse_failure#golden-parse-malformed-at ok");
+
+    // Malformed --at: failed-parse writer, failure_class other, no
+    // evaluated_at, peer variants.
+    for peer in [None, Some("peer-1")] {
+        let g = GoldenAudit {
+            source: "clock.active",
+            mode: "unknown",
+            max_nodes: 100_000,
+            resilient: false,
+            failure_class: Some("other"),
+            peer,
+            evaluated_at: None,
+            nodes: 0,
+            diagnostics: &["E056"],
+            result: None,
+            outcome: "failed",
+        };
+        let mut args = vec!["eval", "clock.active", "--at", "garbage"];
+        if let Some(p) = peer {
+            args.extend(["--peer", p]);
+        }
+        let (ok, err, text) = golden(&args);
+        assert!(
+            !ok && err.contains("E056"),
+            "...#golden-malformed-at-{peer:?}: {err}"
+        );
+        assert_eq!(
+            text,
+            g.failed_parse(),
+            "clock_audit_malformed_with_parse_failure#golden-malformed-at-{peer:?}"
+        );
+    }
+    eprintln!("clock_audit_malformed_with_parse_failure#golden-malformed-at ok");
+}
+
+#[test]
+fn clock_renderer_refuses_clock_and_instant() {
+    // L-P63 renderer ruling: canonical_value_source (Node) refuses Clock
+    // E058 non-closed at any depth; canonical_evaluated_scalar_source
+    // (&Value) refuses Instant E058 non-source-value at any depth. Instant
+    // never enters canonical_value_source.
+    let module =
+        active_core::parse("a = clock.now\nb = [clock.now]\n", "clock-renderer").expect("parse");
+    let clock_ids: Vec<active_core::NodeId> = module
+        .arena
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            matches!(node, active_core::Node::Clock).then_some(active_core::NodeId(index as u32))
+        })
+        .collect();
+    assert!(
+        !clock_ids.is_empty(),
+        "clock_renderer_refuses_clock_and_instant#node-present"
+    );
+    for id in &clock_ids {
+        let err = active_core::overlay::canonical_value_source(&module.arena, *id)
+            .expect_err("Clock must refuse");
+        assert_eq!(
+            err.condition, "non-closed",
+            "clock_renderer_refuses_clock_and_instant#clock-condition: {err:?}"
+        );
+        assert!(
+            err.detail.contains("clock.now"),
+            "clock_renderer_refuses_clock_and_instant#clock-detail: {err:?}"
+        );
+    }
+    let array_id = module
+        .arena
+        .iter()
+        .enumerate()
+        .find_map(|(index, node)| {
+            matches!(node, active_core::Node::Array { .. })
+                .then_some(active_core::NodeId(index as u32))
+        })
+        .expect("array node");
+    let err = active_core::overlay::canonical_value_source(&module.arena, array_id)
+        .expect_err("nested Clock must refuse");
+    assert_eq!(
+        err.condition, "non-closed",
+        "clock_renderer_refuses_clock_and_instant#clock-nested: {err:?}"
+    );
+    eprintln!("clock_renderer_refuses_clock_and_instant#clock-root-nested ok");
+    // Instant root and nested via canonical_evaluated_scalar_source.
+    let instant = active_core::Value::Instant(1796688000);
+    let err = active_core::overlay::canonical_evaluated_scalar_source(&instant)
+        .expect_err("Instant must refuse");
+    assert_eq!(
+        err.condition, "non-source-value",
+        "clock_renderer_refuses_clock_and_instant#instant-condition: {err:?}"
+    );
+    assert!(
+        err.detail.contains("instant"),
+        "clock_renderer_refuses_clock_and_instant#instant-detail: {err:?}"
+    );
+    let nested = active_core::Value::Array(vec![active_core::Value::Instant(0)]);
+    let err = active_core::overlay::canonical_evaluated_scalar_source(&nested)
+        .expect_err("nested Instant must refuse");
+    assert_eq!(
+        err.condition, "non-scalar",
+        "clock_renderer_refuses_clock_and_instant#instant-nested: {err:?}"
+    );
+    eprintln!("clock_renderer_refuses_clock_and_instant#instant-root-nested ok");
+    // Overlay capture refuses clock.now as E058 non-closed.
+    let overlay_doc = "overlay_version = 1\noverlay_kind = \"lww\"\nagents = [\"a\"]\noperations = [{ kind = \"lww_set\", path = \"x\", value = clock.now, agent = \"a\", counter = 1 }]\n";
+    match active_core::overlay::parse_and_validate_overlay(
+        overlay_doc,
+        "overlay.active",
+        active_core::ParseOptions::default(),
+    ) {
+        Err(active_core::overlay::OverlaySourceError::Shape(diag)) => {
+            assert_eq!(
+                diag.code, "E058",
+                "clock_renderer_refuses_clock_and_instant#capture-refused: {diag:?}"
+            );
+        }
+        Err(active_core::overlay::OverlaySourceError::Parse(diags)) => panic!(
+            "clock_renderer_refuses_clock_and_instant#capture-refused: clock.now parses; got parse diagnostics {:?}",
+            diags.iter().map(|d| d.code.clone()).collect::<Vec<_>>()
+        ),
+        Ok(_) => panic!(
+            "clock_renderer_refuses_clock_and_instant#capture-refused: overlay with clock.now must refuse"
+        ),
+    }
+    eprintln!("clock_renderer_refuses_clock_and_instant#capture-refused ok");
+}
+
+#[test]
+fn state_pre_clock_still_verified_current() {
+    // The Item 11 pre-clock fixture (recorded before any clock input
+    // existed) still verifies clean: the clock did not change the
+    // applied-state evaluation tuple for clockless documents.
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("state-pre-clock");
+    let temp = st_fresh_temp();
+    let dir = &temp.path;
+    for name in [
+        "app.active",
+        "app.active.state",
+        "app.active.state.sig",
+        "trust.toml",
+    ] {
+        std::fs::copy(fixture_dir.join(name), dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    let out = st_show(dir, &["--trust-keys", "trust.toml"]);
+    assert!(
+        out.status.success(),
+        "state_pre_clock_still_verified_current#show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("show JSON");
+    assert_eq!(body["stale"], serde_json::json!(false));
+    eprintln!("state_pre_clock_still_verified_current#verified ok");
+}

@@ -40,6 +40,9 @@ pub const ACTIVE_ERR_PURE_REFUSED: i32 = 15;
 pub const ACTIVE_ERR_SANDBOX_REFUSED: i32 = 16;
 /// L-P35: content authority was not granted (E049).
 pub const ACTIVE_ERR_CAPABILITY_DENIED: i32 = 17;
+/// L-P63: a `clock.now` read had no caller-declared instant, or the
+/// declared instant was outside the admitted window (E056).
+pub const ACTIVE_ERR_CLOCK_REFUSED: i32 = 18;
 
 thread_local! {
     static LAST_ERROR: Cell<i32> = const { Cell::new(ACTIVE_ERR_OK) };
@@ -79,6 +82,10 @@ pub struct ActiveModule {
     /// L-P35: authorities this host holds (default all). `active_set_capabilities`
     /// narrows them; a document needing a missing one is E049.
     capabilities: active_core::CapabilitySet,
+    /// L-P63: the caller-declared evaluation instant (epoch seconds)
+    /// from `ActiveOptions.clock_present` / `clock_epoch_s`, or `None`
+    /// when the host declared no clock.
+    clock: Option<i64>,
 }
 
 /// A registered host callback: C function plus userdata (F-016).
@@ -529,24 +536,63 @@ pub unsafe extern "C" fn active_module_parse(
         }
         // The options pointer is real in v1 (LANG-G-008): never silently
         // ignored. A null pointer means tighten-only, the safe default.
-        let trusted = if options.is_null() {
-            false
+        // The size word (and every other field) is read with raw
+        // unaligned reads BEFORE any reference is formed, so a caller
+        // buffer that is merely 4-byte aligned cannot cause UB on a
+        // strict-alignment target (L-P63).
+        let (trusted, clock) = if options.is_null() {
+            (false, None)
         } else {
-            // SAFETY: caller passes a valid ActiveOptions or null; the
-            // size word is validated before any other field is read (G-016).
-            let o = unsafe { &*options };
-            if o.struct_size as usize != std::mem::size_of::<ActiveOptions>() {
+            // C16: never form a reference to ActiveOptions. The pointer
+            // must be at least 4-byte aligned (a misaligned pointer is
+            // refused without dereferencing), then the size word is read
+            // with read_unaligned at offset 0 only. A size word of 8 is
+            // the legacy {struct_size, trusted} layout: bytes past 8 are
+            // never read. A size word of 24 reads the L-P63 fields:
+            // clock_present at offset 8 and clock_epoch_s (i64) at
+            // offset 16, both read_unaligned; padding bytes 12..16 are
+            // never read. Any other size fails closed reading nothing
+            // past offset 4.
+            let base = options as *const u8;
+            if !(base as usize).is_multiple_of(4) {
                 set_last(ACTIVE_ERR_BAD_ARGUMENT);
                 return std::ptr::null_mut();
             }
-            match o.trusted {
+            let size_word = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) };
+            if size_word != 8 && size_word != 24 {
+                set_last(ACTIVE_ERR_BAD_ARGUMENT);
+                return std::ptr::null_mut();
+            }
+            let trusted_word = unsafe { std::ptr::read_unaligned(base.add(4).cast::<u32>()) };
+            let trusted = match trusted_word {
                 0 => false,
                 1 => true,
                 _ => {
                     set_last(ACTIVE_ERR_BAD_ARGUMENT);
                     return std::ptr::null_mut();
                 }
-            }
+            };
+            let clock = if size_word == 24 {
+                let present_word = unsafe { std::ptr::read_unaligned(base.add(8).cast::<u32>()) };
+                match present_word {
+                    0 => None,
+                    1 => {
+                        let epoch = unsafe { std::ptr::read_unaligned(base.add(16).cast::<i64>()) };
+                        if !active_core::types::instant_in_window(epoch) {
+                            set_last(ACTIVE_ERR_BAD_ARGUMENT);
+                            return std::ptr::null_mut();
+                        }
+                        Some(epoch)
+                    }
+                    _ => {
+                        set_last(ACTIVE_ERR_BAD_ARGUMENT);
+                        return std::ptr::null_mut();
+                    }
+                }
+            } else {
+                None
+            };
+            (trusted, clock)
         };
         // SAFETY: caller guarantees `len` readable bytes at `source`
         // for this call (documented in docs/FFI.md section 1).
@@ -568,6 +614,7 @@ pub unsafe extern "C" fn active_module_parse(
                     trusted,
                     pure: false,
                     capabilities: active_core::CapabilitySet::all(),
+                    clock,
                 }))
             }
             Err(code) => {
@@ -695,10 +742,17 @@ pub struct ActiveBudget {
 /// C layout of the parse options struct (docs/FFI.md section 2, LANG-G-008).
 /// Field zero is the size word; `trusted` is 0 (tighten-only, default) or 1
 /// (trusted mode). Any other value fails closed with `BAD_ARGUMENT`.
+/// L-P63 widens the struct from 8 to 24 bytes (align 8): `clock_present`
+/// (0 or 1) at offset 8, four padding bytes 12..16, and `clock_epoch_s`
+/// (i64) at offset 16 carry the caller-declared evaluation instant. The
+/// size word accepts 8 (legacy layout, bytes past 8 never read) or 24
+/// (both clock fields read); any other value is `BAD_ARGUMENT`.
 #[repr(C)]
 pub struct ActiveOptions {
     pub struct_size: u32,
     pub trusted: u32,
+    pub clock_present: u32,
+    pub clock_epoch_s: i64,
 }
 
 fn hermetic_engine() -> Engine {
@@ -842,6 +896,9 @@ fn handle_options(handle: &ActiveModule) -> active_core::ParseOptions {
 /// defaults exactly like snapshot misses.
 fn handle_engine(handle: &ActiveModule) -> Engine {
     let mut engine = hermetic_engine();
+    // L-P63: the handle's declared instant (if any) supplies `clock.now`
+    // on every eval/check through this boundary; none means E056.
+    engine.clock = handle.clock;
     // L-P05: the per-module purity request travels into every eval and
     // check, so the C boundary refuses the same ambient inputs as the
     // CLI (E047).
@@ -1026,6 +1083,10 @@ pub unsafe extern "C" fn active_eval(
                 set_last(ACTIVE_ERR_UNIT_MISMATCH);
                 std::ptr::null_mut()
             }
+            Err(EvalError::ClockRequires { .. } | EvalError::ClockInvalid { .. }) => {
+                set_last(ACTIVE_ERR_CLOCK_REFUSED);
+                std::ptr::null_mut()
+            }
             // L-P23: a static/runtime match refusal is a source refusal,
             // pinned explicitly rather than left to the catch-all.
             Err(EvalError::Match { .. }) => {
@@ -1078,6 +1139,7 @@ fn error_code_for(code: &str) -> i32 {
         // L-P05: a pure refusal keeps its own class through check and
         // validate too (eval maps the error variant directly).
         "E047" => ACTIVE_ERR_PURE_REFUSED,
+        "E056" => ACTIVE_ERR_CLOCK_REFUSED,
         "E048" => ACTIVE_ERR_SANDBOX_REFUSED,
         "E049" => ACTIVE_ERR_CAPABILITY_DENIED,
         _ if code.starts_with('X') => ACTIVE_ERR_BUDGET_EXCEEDED,
@@ -1364,7 +1426,8 @@ pub unsafe extern "C" fn active_value_project(
 
 /// Coarse type code (F-015): 0 null, 1 bool, 2 int, 3 float, 4 string,
 /// 5 duration, 6 quantity, 7 array, 8 table, 9 secret, 10 blob
-/// (identity; additive tag, existing codes unchanged); u32::MAX on null.
+/// (identity; additive tag, existing codes unchanged), 11 instant
+/// (L-P63; additive tag); u32::MAX on null.
 #[no_mangle]
 /// # Safety
 ///
@@ -1392,6 +1455,9 @@ pub unsafe extern "C" fn active_value_type(value: *const ActiveValue) -> u32 {
             // Additive tag for the Blob identity (PROPOSAL §1.1):
             // existing tags are unchanged (frozen C ABI v1).
             Value::Blob { .. } => 10,
+            // L-P63: additive tag for the deterministic-time scalar;
+            // existing tags are unchanged.
+            Value::Instant(_) => 11,
         }
     })
 }
@@ -1662,6 +1728,14 @@ pub unsafe extern "C" fn active_eval_sandboxed(
                 set_last(ACTIVE_ERR_PARSE);
                 std::ptr::null_mut()
             }
+            // L-P63: a clockless closure whose document reads clock.now is
+            // E056-requires through the live diagnostic/error-code mapping
+            // (never BAD_ARGUMENT).
+            Err(active_core::EvalError::ClockRequires { .. })
+            | Err(active_core::EvalError::ClockInvalid { .. }) => {
+                set_last(ACTIVE_ERR_CLOCK_REFUSED);
+                std::ptr::null_mut()
+            }
             Err(_) => {
                 set_last(ACTIVE_ERR_PARSE);
                 std::ptr::null_mut()
@@ -1805,6 +1879,25 @@ pub unsafe extern "C" fn active_check_sandboxed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instant_value_tag_is_eleven() {
+        // L-P63 (C16): active_value_type maps Value::Instant to the
+        // additive tag 11; existing tags 0-10 are unchanged and a null
+        // handle keeps u32::MAX.
+        let value = active_core::convert::redact_value(
+            &active_core::secret::SecretProfile::default(),
+            &active_core::Value::Instant(1796688000),
+        );
+        let handle = Box::into_raw(Box::new(ActiveValue { value }));
+        // SAFETY: the handle is live for the call and freed exactly once.
+        unsafe {
+            assert_eq!(active_value_type(handle), 11);
+            assert_eq!(active_value_type(std::ptr::null()), u32::MAX);
+            drop(Box::from_raw(handle));
+        }
+        eprintln!("clock_gate_precedence_matrix#ffi-tag-11 ok");
+    }
 
     #[test]
     fn version_constant_is_one() {

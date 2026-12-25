@@ -47,6 +47,7 @@ pub fn value_type_name(value: &Value) -> &'static str {
         Value::Table(_) => "table",
         Value::Secret(_) => "secret",
         Value::Blob { .. } => "blob",
+        Value::Instant(_) => "instant",
     }
 }
 
@@ -66,6 +67,7 @@ pub fn same_value(a: &Value, b: &Value) -> bool {
         (Value::Float(x), Value::Float(y)) => x == y || (x.is_nan() && y.is_nan()),
         (Value::String(x), Value::String(y)) => x == y,
         (Value::DurationMs(x), Value::DurationMs(y)) => x == y,
+        (Value::Instant(x), Value::Instant(y)) => x == y,
         (Value::Quantity(x, ux), Value::Quantity(y, uy)) => {
             (x == y || (x.is_nan() && y.is_nan())) && ux == uy
         }

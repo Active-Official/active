@@ -828,10 +828,10 @@ fn schema_form_form2_only_decoder_hand_capped_refuses_contract() {
     // A decoder one generation behind the encoder's ceiling has that
     // lower ceiling. Emulate its version gate: the live decoder runs the
     // same ceiling check, so a version above the live ceiling must refuse.
-    // (FORM_VERSION is 4 after Item 9; a v4 form is above this test's
+    // (FORM_VERSION is 5 after Item 12; a v6 form is above this test's
     // emulated ceiling and below no live check.)
     let mut future = bytes.clone();
-    future[19..23].copy_from_slice(&5u32.to_le_bytes());
+    future[19..23].copy_from_slice(&6u32.to_le_bytes());
     assert!(
         module_from_schema_form(&future).is_err(),
         "a decoder refuses a form version above its ceiling"

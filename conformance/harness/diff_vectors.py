@@ -47,8 +47,55 @@ RAW_SECRET = "hunter2"
 # host capabilities the v1 shims do not expose (include loader, profile
 # override). The reference core suite covers them. Pins are recorded in
 # the log with reason, never as failures and never silently.
+def case_at(case: dict) -> int | None:
+    """L-P63: the manifest `at` field normalized to epoch seconds.
+
+    Accepts an integer epoch or an RFC-3339 uppercase-UTC string
+    (`YYYY-MM-DDTHH:MM:SSZ`). Anything else is a manifest error surfaced
+    by the caller as a failed case, never silently dropped.
+    """
+    value = case.get("at")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("at must be an integer epoch or an RFC-3339 string")
+    if isinstance(value, int):
+        if not (-62135596800 <= value <= 253402300799):
+            raise ValueError(f"at epoch {value} is outside the admitted window")
+        return value
+    if isinstance(value, str):
+        from datetime import datetime, timezone
+
+        # RFC-3339 uppercase UTC seconds only; a quoted epoch is refused.
+        try:
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            raise ValueError("at string must be RFC-3339 YYYY-MM-DDTHH:MM:SSZ")
+        if len(value) != 20:
+            raise ValueError("at string must be RFC-3339 YYYY-MM-DDTHH:MM:SSZ")
+        return int(dt.replace(tzinfo=timezone.utc).timestamp())
+    raise ValueError("at must be an integer epoch or an RFC-3339 string")
+
+
 def load_pins(manifest: dict) -> dict[str, str]:
-    return {p["id"]: p.get("reason", "") for p in manifest.get("pins", [])}
+    """Unscoped pins only (C19 pin scope).
+
+    The live unscoped shape (id + reason) is honoured here; an
+    oracle-scoped pin (`runner = "oracle"`) is honoured only by the
+    Python oracle and is RUN by this differential gate. Any other runner
+    value fails manifest load.
+    """
+    pins: dict[str, str] = {}
+    for pin in manifest.get("pins", []):
+        if not isinstance(pin, dict) or "id" not in pin:
+            raise ValueError("manifest [[pins]] entry must carry an id")
+        if "runner" in pin and pin["runner"] != "oracle":
+            raise ValueError(
+                f"manifest [[pins]] runner must be \"oracle\" when present, got {pin['runner']!r}"
+            )
+        if "runner" not in pin:
+            pins[pin["id"]] = pin.get("reason", "")
+    return pins
 
 
 def scrub(text: str) -> str:
@@ -128,6 +175,17 @@ def find_cdylib() -> Path | None:
     return None
 
 
+class ActiveOptions(ctypes.Structure):
+    """Mirror of the 24-byte ActiveOptions (L-P63)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("trusted", ctypes.c_uint32),
+        ("clock_present", ctypes.c_uint32),
+        ("clock_epoch_s", ctypes.c_int64),
+    ]
+
+
 class CAbi:
     """Frozen C ABI driver via ctypes (shipped cdylib, no new deps)."""
 
@@ -177,9 +235,17 @@ class CAbi:
         if lib.active_abi_version() != 1:
             raise RuntimeError("ABI major mismatch")
 
-    def run(self, source: bytes) -> tuple[list[str], list, bool, object, list[str]]:
+    def run(self, source: bytes, at: int | None = None) -> tuple[list[str], list, bool, object, list[str]]:
         lib = self.lib
-        mod = lib.active_module_parse(source, len(source), None)
+        options = None
+        if at is not None:
+            # L-P63: the 24-byte ActiveOptions carries the declared
+            # instant: struct_size u32 @0, trusted u32 @4, clock_present
+            # u32 @8, padding 12..16, clock_epoch_s i64 @16.
+            options = ActiveOptions(24, 0, 1, at)
+        mod = lib.active_module_parse(
+            source, len(source), ctypes.byref(options) if options is not None else None
+        )
         if not mod:
             # Frozen C ABI v1 surfaces parse detail as a NUMERIC thread code
             # only (active_last_error); there is no string-code path without
@@ -229,18 +295,18 @@ class CAbi:
             lib.active_module_free(mod)
 
 
-def run_python(source: bytes) -> tuple[list[str], list, bool, object, list]:
+def run_python(source: bytes, at: int | None = None) -> tuple[list[str], list, bool, object, list]:
     sys.path.insert(0, str(ROOT / "bindings" / "python"))
     from active import ActiveError, Module
 
     mod = Module()
     try:
-        diags = mod.check(source.decode("utf-8"))
+        diags = mod.check(source.decode("utf-8"), clock_epoch_s=at)
         codes = [d.code for d in diags]
         items = [list(d.span()) if d.span() else None for d in diags]
         sev = [d.severity for d in diags]
         try:
-            value = mod.eval(source.decode("utf-8"))
+            value = mod.eval(source.decode("utf-8"), clock_epoch_s=at)
             return codes, items, False, value, sev
         except ActiveError:
             return codes, items, True, None, sev
@@ -248,12 +314,14 @@ def run_python(source: bytes) -> tuple[list[str], list, bool, object, list]:
         mod.close()
 
 
-def run_node(src_file: Path) -> tuple[list[str], list, bool, object, list]:
+def run_node(src_file: Path, at: int | None = None) -> tuple[list[str], list, bool, object, list]:
     node = shutil.which("node")
     if node is None:
         raise RuntimeError("node not installed")
-    p = subprocess.run(
-        [node, str(ROOT / "bindings" / "js" / "diff_probe.js"), "-", str(src_file)],
+    argv = [node, str(ROOT / "bindings" / "js" / "diff_probe.js"), "-", str(src_file)]
+    if at is not None:
+        argv.append(str(at))
+    p = subprocess.run(argv,
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -344,7 +412,10 @@ def main() -> int:
         return 0
 
     abi = CAbi(lib_path)
-    pins = load_pins(manifest)
+    try:
+        pins = load_pins(manifest)
+    except ValueError as e:
+        return fail(f"manifest pins: {e}")
     checked = 0
     for case in cases:
         cid = case["id"]
@@ -364,9 +435,13 @@ def main() -> int:
         if not want_value_missing:
             want_value = json.loads(expected_file.read_text())
 
-        got_codes, got_spans, got_refused, got_value, got_sev = abi.run(source)
-        py_codes, py_spans, py_refused, py_value, py_sev = run_python(source)
-        js_codes, js_spans, js_refused, js_value, js_sev = run_node(src_file)
+        try:
+            at = case_at(case)
+        except ValueError as e:
+            return fail(f"{cid}: bad manifest at field: {e}")
+        got_codes, got_spans, got_refused, got_value, got_sev = abi.run(source, at)
+        py_codes, py_spans, py_refused, py_value, py_sev = run_python(source, at)
+        js_codes, js_spans, js_refused, js_value, js_sev = run_node(src_file, at)
 
         problems = []
         parse_null = (

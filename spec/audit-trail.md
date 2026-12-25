@@ -40,6 +40,13 @@ audit = {
 - `peer`: optional sender identity supplied by the transport (`--peer`). It
   is omitted for local runs; a receiver records it so a rejected peer
   document is attributable.
+- `evaluated_at` (L-P63): the caller-declared evaluation instant
+  (`--at`), normalized to RFC-3339 UTC seconds. Present iff a
+  well-formed `--at` was supplied to an audit-emitting run — on clean
+  and failed attempts alike (a parse, budget, or validation failure
+  still records it). A malformed `--at` records `failure_class =
+  "other"` and no `evaluated_at`. Omitted entirely when no `--at` was
+  supplied (no `null` placeholder), exactly as `peer` is omitted.
 - `nodes`: IR arena size (evaluation scale proxy).
 - `mode`: the resolved mode (`config` or `data`), recorded after
   includes and the root marker are resolved.
@@ -125,7 +132,8 @@ new audit code.
 
 Agents archive one audit file per consequential evaluation for
 replay and review: same source + budget + profile + mode + parse flags +
-environment + evaluator build + engine configuration ⇒ same content hash.
+environment + evaluator build + engine configuration + caller-declared
+instant (`--at`, recorded as `evaluated_at`) ⇒ same content hash.
 A replay with a different environment or evaluator build is not
 guaranteed to reproduce the hash. The fingerprint memo (PE.003) and the
 audit record agree by construction (same redaction, same canonical form).

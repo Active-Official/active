@@ -102,6 +102,11 @@ thread_local! {
     /// the sandbox built for the most recent parsed document.
     static SANDBOX: std::cell::RefCell<Option<(std::path::PathBuf, Option<Sandbox>)>> =
         const { std::cell::RefCell::new(None) };
+    /// L-P63: the raw --at flag value for eval/check/convert, so the
+    /// closure manifest comparison (2a) can run inside parse_maybe_sandboxed
+    /// before the positional document is read.
+    static REQUESTED_AT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn install_sandbox_manifest(path: &std::path::Path) {
@@ -149,18 +154,20 @@ fn parse_maybe_sandboxed(
     let Some(manifest) = manifest else {
         return parse_file(file, options);
     };
-    let closure = build_closure(&manifest, file).map_err(|error| {
-        vec![active_core::Diagnostic {
-            severity: active_core::Severity::Error,
-            code: "E048".into(),
-            message: error.to_string(),
-            path: None,
-            span: None,
-            repair: None,
-            confidence: 1.0,
-            file: None,
-        }]
-    })?;
+    let requested_at = REQUESTED_AT.with(|slot| slot.borrow().clone());
+    let closure =
+        load_closure_checked(&manifest, file, requested_at.as_deref()).map_err(|error| {
+            vec![active_core::Diagnostic {
+                severity: active_core::Severity::Error,
+                code: "E048".into(),
+                message: error.to_string(),
+                path: None,
+                span: None,
+                repair: None,
+                confidence: 1.0,
+                file: None,
+            }]
+        })?;
     let sandbox = Sandbox::new(closure).map_err(|error| {
         vec![active_core::Diagnostic {
             severity: active_core::Severity::Error,
@@ -552,6 +559,12 @@ enum Commands {
         /// documents declaring capabilities outside the profile
         #[arg(long)]
         sandbox: Option<String>,
+        /// Declare the deterministic evaluation instant (L-P63):
+        /// RFC-3339 uppercase UTC (`YYYY-MM-DDTHH:MM:SSZ`) or epoch
+        /// seconds in [-62135596800, 253402300799]. Supplies `clock.now`;
+        /// without it, a `clock.now` read is E056.
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
         /// Declare this host's reader version (`major.minor.patch`).
         /// A document whose schema `min_reader` is above it is refused
         /// with T007; without the flag the running library is the
@@ -596,6 +609,12 @@ enum Commands {
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
+        /// Declare the deterministic evaluation instant (L-P63):
+        /// RFC-3339 uppercase UTC (`YYYY-MM-DDTHH:MM:SSZ`) or epoch
+        /// seconds in [-62135596800, 253402300799]. Supplies `clock.now`;
+        /// without it, a `clock.now` read is E056.
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
         #[command(flatten)]
         budget: BudgetArgs,
     },
@@ -691,6 +710,12 @@ enum Commands {
         /// (spec/schema-evolution.md §1).
         #[arg(long)]
         reader_version: Option<String>,
+        /// Declare the deterministic evaluation instant (L-P63):
+        /// RFC-3339 uppercase UTC (`YYYY-MM-DDTHH:MM:SSZ`) or epoch
+        /// seconds in [-62135596800, 253402300799]. Supplies `clock.now`;
+        /// without it, a `clock.now` read is E056.
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
         #[command(flatten)]
         budget: BudgetArgs,
     },
@@ -4128,6 +4153,7 @@ fn write_audit_trail(
     materialise_blobs: bool,
     failure_class: Option<&str>,
     peer: Option<&str>,
+    evaluated_at: Option<&str>,
 ) -> anyhow::Result<()> {
     fn quote(s: &str) -> String {
         let mut out = String::with_capacity(s.len() + 2);
@@ -4211,6 +4237,11 @@ fn write_audit_trail(
     let peer_line = peer
         .map(|id| format!("  peer = {},\n", quote(id)))
         .unwrap_or_default();
+    // L-P63: the caller-declared instant the run evaluated at, recorded
+    // only when a well-formed `--at` was supplied.
+    let evaluated_line = evaluated_at
+        .map(|text| format!("  evaluated_at = {},\n", quote(text)))
+        .unwrap_or_default();
     // L-P03: the receipt records how every include was resolved (inline
     // pin, lockfile path/content, or unpinned), so a replay can prove the
     // include graph it ran.
@@ -4239,7 +4270,7 @@ fn write_audit_trail(
         format!("  include_resolutions = [{entries}],\n")
     };
     let doc = format!(
-        "audit = {{\n  tool = \"active\",\n  version = {},\n  source = {},\n  mode = \"{}\",\n{}{}{}{}{}  nodes = {},\n  diagnostics = [{}],\n  result = {},\n  outcome = \"{}\"\n}}\n",
+        "audit = {{\n  tool = \"active\",\n  version = {},\n  source = {},\n  mode = \"{}\",\n{}{}{}{}{}{}  nodes = {},\n  diagnostics = [{}],\n  result = {},\n  outcome = \"{}\"\n}}\n",
         quote(env!("CARGO_PKG_VERSION")),
         quote(&file.to_string_lossy()),
         match module.mode {
@@ -4250,6 +4281,7 @@ fn write_audit_trail(
         budget_line,
         class_line,
         peer_line,
+        evaluated_line,
         include_line,
         module.arena.len(),
         codes_list,
@@ -4276,6 +4308,8 @@ fn write_failed_parse_audit(
     materialise_blobs: bool,
     peer: Option<&str>,
     budget: &Budget,
+    evaluated_at: Option<&str>,
+    failure_class: &str,
 ) -> anyhow::Result<()> {
     fn quote(s: &str) -> String {
         let mut out = String::with_capacity(s.len() + 2);
@@ -4306,12 +4340,17 @@ fn write_failed_parse_audit(
     let peer_line = peer
         .map(|id| format!("  peer = {},\n", quote(id)))
         .unwrap_or_default();
+    // L-P63: a parse failure with a well-formed `--at` still records the
+    // instant the attempt was made at.
+    let evaluated_line = evaluated_at
+        .map(|text| format!("  evaluated_at = {},\n", quote(text)))
+        .unwrap_or_default();
     // Like `write_audit_trail`: a limit disabled by the `UNLIMITED`
     // sentinel is written as the documented `0` opt-out, so the
     // failed-parse document also re-parses and replays.
     let limit = |v: u64| if Budget::is_unlimited(v) { 0 } else { v };
     let doc = format!(
-        "audit = {{\n  tool = \"active\",\n  version = {},\n  source = {},\n  mode = \"unknown\",\n  budget = {{ nodes = {}, depth = {}, array_len = {}, keys = {}, wall_ms = {}, value_size = {}, total_size = {} }},\n  parse = {{ resilient = {}, allow_parent_escapes = {}, materialise_blobs = {} }},\n{}  nodes = 0,\n  diagnostics = [{}],\n  result = null,\n  failure_class = \"parse\",\n  outcome = \"failed\"\n}}\n",
+        "audit = {{\n  tool = \"active\",\n  version = {},\n  source = {},\n  mode = \"unknown\",\n  budget = {{ nodes = {}, depth = {}, array_len = {}, keys = {}, wall_ms = {}, value_size = {}, total_size = {} }},\n  parse = {{ resilient = {}, allow_parent_escapes = {}, materialise_blobs = {} }},\n{}{}  nodes = 0,\n  diagnostics = [{}],\n  result = null,\n  failure_class = {},\n  outcome = \"failed\"\n}}\n",
         quote(env!("CARGO_PKG_VERSION")),
         quote(&file.to_string_lossy()),
         limit(budget.max_nodes),
@@ -4325,7 +4364,9 @@ fn write_failed_parse_audit(
         allow_parent_escapes,
         materialise_blobs,
         peer_line,
+        evaluated_line,
         codes_list,
+        quote(failure_class),
     );
     // L-P35 review H1: the failed-parse audit publishes atomically too.
     Ok(atomic_write(path, doc.as_bytes())?)
@@ -4660,6 +4701,45 @@ fn explain_lines(diags: &[Diagnostic]) -> Vec<String> {
 
 /// True when the exit code must be non-zero: strict mode fails on any
 /// Warning-or-Error; resilient mode fails only on Error.
+/// L-P63: validate a `--at` flag value. Returns the epoch seconds, or
+/// an E056 diagnostic quoting the caller's text. The echo is the
+/// caller's flag text escaped as a JSON string without its surrounding
+/// double quotes, plus `'` -> `\'` (a flag is not secret-bearing, so
+/// it is quoted and never redacted).
+fn escape_at_flag(at: &str) -> String {
+    let quoted = serde_json::to_string(at).unwrap_or_else(|_| "\"\"".to_string());
+    let inner = quoted
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or("");
+    inner.replace('\'', "\\'")
+}
+
+fn clock_gate_value(at: &str) -> Result<i64, Box<active_core::Diagnostic>> {
+    match active_core::types::parse_instant_value(at) {
+        Ok(epoch) => Ok(epoch),
+        Err(e) => Err(Box::new(active_core::Diagnostic {
+            severity: active_core::Severity::Error,
+            code: "E056".to_string(),
+            message: format!(
+                "--at '{}' is not a valid instant: {}",
+                escape_at_flag(at),
+                e.reason()
+            ),
+            path: None,
+            span: None,
+            repair: None,
+            confidence: 1.0,
+            file: None,
+        })),
+    }
+}
+
+/// L-P63: the audit `evaluated_at` value for a well-formed `--at`.
+fn evaluated_at_text(epoch: i64) -> String {
+    active_core::types::format_instant_rfc3339(epoch)
+}
+
 fn had_failure(diags: &[Diagnostic], resilient: bool) -> bool {
     diags
         .iter()
@@ -6469,22 +6549,57 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
     publish(&mut prepared, path)
 }
 
-fn build_closure(
+/// L-P63: read and validate a closure manifest WITHOUT touching the
+/// positional document. Manifest validation wins over the document read:
+/// an invalid manifest is E048 before the document is opened.
+fn load_manifest_checked(
     manifest: &std::path::Path,
-    document: &std::path::Path,
-) -> anyhow::Result<InputClosure> {
+) -> anyhow::Result<(String, active_core::sandbox::ManifestSummary)> {
     if let Ok(metadata) = std::fs::metadata(manifest) {
         if metadata.len() > 24 * 1024 * 1024 {
             anyhow::bail!("closure manifest exceeds the 24 MiB transport cap");
         }
     }
     let manifest_text = std::fs::read_to_string(manifest)?;
-    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_text)
-        .map_err(|error| anyhow::anyhow!("invalid closure manifest: {error}"))?;
+    let summary = active_core::sandbox::InputClosure::validate_manifest_json(&manifest_text)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok((manifest_text, summary))
+}
+
+/// L-P63 (2a): compare a `--at` flag with the closure manifest `clock_s`.
+/// A well-formed `--at` equal to `clock_s` proceeds; a disagreeing or
+/// absent `clock_s` is E048 at (2a). A malformed `--at` is not compared
+/// and falls through to step (4) (E056 invalid after read+parse).
+fn closure_clock_compare(at: Option<&str>, clock_s: Option<i64>) -> anyhow::Result<()> {
+    if let Some(text) = at {
+        if let Ok(epoch) = active_core::types::parse_instant_value(text) {
+            match clock_s {
+                Some(declared) if declared == epoch => {}
+                Some(_) => {
+                    anyhow::bail!("closure manifest clock_s disagrees with --at")
+                }
+                None => anyhow::bail!("closure manifest declares no clock_s for --at"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// L-P63: validate the manifest, compare `--at`, then read the positional
+/// document only when the manifest carries no `document_b64`, then build
+/// the closure. `build_closure` keeps the no-`at` form for callers with no
+/// clock channel.
+fn load_closure_checked(
+    manifest: &std::path::Path,
+    document: &std::path::Path,
+    at: Option<&str>,
+) -> anyhow::Result<InputClosure> {
+    let (manifest_text, summary) = load_manifest_checked(manifest)?;
+    closure_clock_compare(at, summary.clock_s)?;
     // Only read the positional document when the closure does not carry
     // its own bytes; a self-contained manifest plus a nonexistent path
     // must still work and must not touch the host file (M-5).
-    let document_text = if manifest_json.get("document_b64").is_some() {
+    let document_text = if summary.has_document_b64 {
         None
     } else {
         Some(std::fs::read_to_string(document)?)
@@ -6505,17 +6620,32 @@ fn sandboxed_outcome(
     resilient: bool,
     pure: bool,
     redact: bool,
+    at: Option<&str>,
 ) -> anyhow::Result<(active_core::Value, Vec<active_core::Diagnostic>)> {
-    let closure =
-        build_closure(manifest, document).map_err(|error| anyhow::anyhow!("E048: {error}"))?;
+    let closure = load_closure_checked(manifest, document, at)
+        .map_err(|error| anyhow::anyhow!("E048: {error}"))?;
     let sandbox = Sandbox::new(closure).map_err(|error| anyhow::anyhow!("E048: {error}"))?;
     let options = with_parse_limits(ParseOptions {
         resilient,
         ..Default::default()
     });
-    let module = sandbox
-        .parse(options)
-        .map_err(|diagnostics| anyhow::anyhow!("{diagnostics:?}"))?;
+    let name = document.to_string_lossy().to_string();
+    let module = match sandbox.parse(options) {
+        Ok(module) => module,
+        Err(diagnostics) => {
+            for d in &diagnostics {
+                report(d, &name);
+            }
+            anyhow::bail!("parse failed");
+        }
+    };
+    // (4) malformed --at after parse, before evaluation.
+    if let Some(text) = at {
+        if let Err(diag) = clock_gate_value(text) {
+            report(&diag, &name);
+            std::process::exit(1);
+        }
+    }
     let mut engine = Engine::hermetic();
     engine.resilient = resilient;
     engine.pure = pure;
@@ -6541,12 +6671,16 @@ fn run_sandboxed_command(command: &Commands, manifest: &std::path::Path) -> anyh
             format,
             resilient,
             pure,
+            at,
             ..
         } => {
+            // (3) the format gate runs BEFORE manifest load, document
+            // read/parse, and malformed --at.
             if format != "json" {
                 anyhow::bail!("--sandbox-closure supports `eval --format json`");
             }
-            let (value, diagnostics) = sandboxed_outcome(manifest, file, *resilient, *pure, true)?;
+            let (value, diagnostics) =
+                sandboxed_outcome(manifest, file, *resilient, *pure, true, at.as_deref())?;
             for diagnostic in &diagnostics {
                 eprintln!(
                     "[{:?}] {}: {}",
@@ -6566,9 +6700,11 @@ fn run_sandboxed_command(command: &Commands, manifest: &std::path::Path) -> anyh
             file,
             resilient,
             pure,
+            at,
             ..
         } => {
-            let (_, diagnostics) = sandboxed_outcome(manifest, file, *resilient, *pure, false)?;
+            let (_, diagnostics) =
+                sandboxed_outcome(manifest, file, *resilient, *pure, false, at.as_deref())?;
             for diagnostic in &diagnostics {
                 eprintln!(
                     "[{:?}] {}: {}",
@@ -6596,7 +6732,8 @@ fn run_sandboxed_command(command: &Commands, manifest: &std::path::Path) -> anyh
                     vec![path.clone()]
                 };
                 for file in files {
-                    let (_, diagnostics) = sandboxed_outcome(manifest, &file, true, false, false)?;
+                    let (_, diagnostics) =
+                        sandboxed_outcome(manifest, &file, true, false, false, None)?;
                     let bad = diagnostics.iter().any(|d| {
                         d.severity == active_core::Severity::Error
                             || (*strict && d.severity == active_core::Severity::Warning)
@@ -6739,11 +6876,155 @@ fn required_authority(command: &Commands) -> Option<active_core::Capability> {
     }
 }
 
+/// L-P63: a narrow argv pre-scan for the exact adjacent `--at --` token
+/// pair on eval/check/convert before any earlier bare `--` separator.
+/// clap's allow_hyphen_values consumes a bare `--` as the value; the
+/// ruling pins `--at --` as missing-value exit 2. No other token is
+/// pre-judged (`--at=--` is a single token and stays E056 invalid).
+fn prescan_at_bare_double_dash() -> bool {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut index = 0usize;
+    let mut subcommand: Option<&str> = None;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--capability" || token == "--sandbox-closure" {
+            index += 2;
+            continue;
+        }
+        if token.starts_with("--capability=") || token.starts_with("--sandbox-closure=") {
+            index += 1;
+            continue;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        subcommand = Some(token);
+        index += 1;
+        break;
+    }
+    let Some(sub) = subcommand else {
+        return false;
+    };
+    if !matches!(sub, "eval" | "check" | "convert") {
+        return false;
+    }
+    let mut i = index;
+    while i < args.len() {
+        if args[i] == "--at" && i + 1 < args.len() && args[i + 1] == "--" {
+            return true;
+        }
+        if args[i] == "--" {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// L-P63 closure flag-drop scan, exact state machine: scan raw argv
+/// tokens after the subcommand in order; `--at` consumes exactly the next
+/// token as its value (even a dropped-flag spelling, except bare `--`,
+/// which is not consumed) and neither is judged; `--at=<v>` is never
+/// judged; every other token equal to a dropped flag or starting
+/// `<dropped>=` is rejected naming that flag, first in argv order. The
+/// exemption applies to --at on eval/check/convert only.
+fn closure_flag_drop_scan(inspect_command: bool) -> anyhow::Result<()> {
+    let dropped = [
+        "--profile",
+        "--trust-keys",
+        "--lockfile",
+        "--store",
+        "--cache",
+        "--trace",
+        "--materialise-blobs",
+        "--path",
+        "--peer",
+        "--audit-trail",
+        "--envelope",
+        "--envelope-trust",
+        "--sandbox",
+        "--reader-version",
+        "--pure",
+        "--budget-profile",
+        "--allow-parent-escapes",
+        "--max-nodes",
+        "--max-depth",
+        "--max-array-len",
+        "--max-keys",
+        "--max-wall-ms",
+        "--max-value-size",
+        "--max-total-value-size",
+    ];
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // Locate the subcommand token (skipping value-taking global flags).
+    let mut start = 0usize;
+    while start < args.len() {
+        let token = args[start].as_str();
+        if token == "--capability" || token == "--sandbox-closure" {
+            start += 2;
+            continue;
+        }
+        if token.starts_with("--capability=") || token.starts_with("--sandbox-closure=") {
+            start += 1;
+            continue;
+        }
+        if token.starts_with('-') {
+            start += 1;
+            continue;
+        }
+        break;
+    }
+    let subcommand = args.get(start).map(String::as_str).unwrap_or("");
+    let at_exempt = matches!(subcommand, "eval" | "check" | "convert");
+    let mut index = start + 1;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if at_exempt && token == "--at" {
+            if index + 1 < args.len() && args[index + 1] != "--" {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if at_exempt && token.starts_with("--at=") {
+            index += 1;
+            continue;
+        }
+        let flag = token.split('=').next().unwrap_or(token);
+        if flag == "--path" && inspect_command {
+            index += 1;
+            continue;
+        }
+        if dropped.contains(&flag) {
+            anyhow::bail!(
+                "--sandbox-closure does not silently drop `{flag}`; configure it in the closure/engine or remove it"
+            );
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     // Before any output: the first write after an early reader close must
     // kill the filter, not panic.
     #[cfg(unix)]
     restore_default_sigpipe();
+    // L-P63: `--at --` is missing-value exit 2 before clap runs.
+    if prescan_at_bare_double_dash() {
+        eprintln!(
+            "error: a value is required for '--at <AT>' but none was supplied\n\nFor more information, try '--help'."
+        );
+        std::process::exit(2);
+    }
     // The derived clap command tree is large; parse on a thread with a
     // generous stack so debug builds on Windows cannot overflow while
     // building help or parsing arguments.
@@ -6770,6 +7051,16 @@ fn main() -> anyhow::Result<()> {
         Some(n) => n,
     };
     let _ = PARSE_LIMITS.set((parse_bytes, parse_ms));
+    // L-P63: record the requested --at for the closure manifest compare
+    // (2a) that runs inside parse_maybe_sandboxed before the document read.
+    REQUESTED_AT.with(|slot| {
+        *slot.borrow_mut() = match &cli.command {
+            Commands::Eval { at, .. }
+            | Commands::Check { at, .. }
+            | Commands::Convert { at, .. } => at.clone(),
+            _ => None,
+        };
+    });
 
     // Parsing and evaluation are recursive; run the command on a worker
     // with a generous stack so the documented 64-level expression limit
@@ -7106,44 +7397,7 @@ fn main() -> anyhow::Result<()> {
             );
         }
         let inspect_command = matches!(cli.command, Commands::Inspect { .. });
-        for arg in std::env::args_os().skip(1) {
-            let arg = arg.to_string_lossy();
-            let flag = arg.split('=').next().unwrap_or(&arg);
-            if flag == "--path" && inspect_command {
-                continue;
-            }
-            if matches!(
-                flag,
-                "--profile"
-                    | "--trust-keys"
-                    | "--lockfile"
-                    | "--store"
-                    | "--cache"
-                    | "--trace"
-                    | "--materialise-blobs"
-                    | "--path"
-                    | "--peer"
-                    | "--audit-trail"
-                    | "--envelope"
-                    | "--envelope-trust"
-                    | "--sandbox"
-                    | "--reader-version"
-                    | "--pure"
-                    | "--budget-profile"
-                    | "--allow-parent-escapes"
-                    | "--max-nodes"
-                    | "--max-depth"
-                    | "--max-array-len"
-                    | "--max-keys"
-                    | "--max-wall-ms"
-                    | "--max-value-size"
-                    | "--max-total-value-size"
-            ) {
-                anyhow::bail!(
-                    "--sandbox-closure does not silently drop `{flag}`; configure it in the closure/engine or remove it"
-                );
-            }
-        }
+        closure_flag_drop_scan(inspect_command)?;
         match &cli.command {
             Commands::Eval { .. } | Commands::Check { .. } => {
                 return run_sandboxed_command(&cli.command, &manifest);
@@ -7200,6 +7454,7 @@ fn main() -> anyhow::Result<()> {
             envelope_trust,
             peer,
             sandbox,
+            at,
             budget,
             reader_version,
         } => {
@@ -7290,13 +7545,41 @@ fn main() -> anyhow::Result<()> {
                 };
             }
 
+            // H1 (B1): envelope-trust load moved to immediately after
+            // sandbox-profile resolution and BEFORE audit capture, eval
+            // only, exactly once; the loaded value is assigned to the
+            // engine later with no second load. Its failure is therefore
+            // pre-capture (exit 1, no audit record) and beats the document
+            // read E017, parse diagnostics, malformed --at E056, and the
+            // sandbox-capability gate.
+            let envelope_trust_keys = load_trust(&envelope_trust)?;
+            // AUDIT SETUP POINT: capture happens before the document read.
+            // L-P63 clock gate (B1): capture the caller-declared instant
+            // BEFORE reading the document, so even a parse failure or a
+            // malformed `--at` leaves the right audit evidence. A
+            // malformed value is E056 invalid; the engine's requires
+            // scan (no declared instant) is E056 requires.
+            let clock_diag: Option<active_core::Diagnostic> = match at.as_deref() {
+                Some(text) => clock_gate_value(text).err().map(|boxed| *boxed),
+                None => None,
+            };
+            let clock_epoch: Option<i64> = match at.as_deref() {
+                Some(text) => clock_gate_value(text).ok(),
+                None => None,
+            };
+            let evaluated_at: Option<String> =
+                clock_epoch.map(evaluated_at_text);
+            // L-P63/C18: the include store is published at step (iv),
+            // after the audit record and the format bail, never during
+            // parsing; an unsupported --format or an envelope build
+            // failure therefore leaves --store untouched.
             let module = match parse_input_or_diags_locked(
                 &file,
                 resilient,
                 allow_parent_escapes,
                 &trust,
                 include_lock,
-                store,
+                None,
             ) {
                 Ok(module) => module,
                 Err(diags) => {
@@ -7314,6 +7597,12 @@ fn main() -> anyhow::Result<()> {
                             materialise_blobs,
                             peer.as_deref(),
                             &budget,
+                            // L-P63: a parse failure with a well-formed
+                            // `--at` records evaluated_at; a malformed
+                            // one leaves no evaluated_at (the parse
+                            // error preempts the clock gate).
+                            evaluated_at.as_deref(),
+                            "parse",
                         )?;
                     }
                     if let Some(envelope_path) = envelope.as_ref() {
@@ -7341,6 +7630,49 @@ fn main() -> anyhow::Result<()> {
                 }
             };
 
+            // (4) Malformed --at: E056 invalid exit 1 immediately after
+            // parse, before the sandbox-capability gate, cache lookup, and
+            // engine construction. The record reuses the failed-parse
+            // writer parameterised to failure_class "other" with
+            // diagnostics [E056] (mode unknown, nodes 0, result null,
+            // evaluated_at absent), never a third writer.
+            if let Some(diag) = clock_diag.as_ref() {
+                if let Some(audit_path) = audit_trail.as_ref() {
+                    write_failed_parse_audit(
+                        audit_path,
+                        &file,
+                        std::slice::from_ref(diag),
+                        resilient,
+                        allow_parent_escapes,
+                        materialise_blobs,
+                        peer.as_deref(),
+                        &budget,
+                        None,
+                        "other",
+                    )?;
+                }
+                if let Some(envelope_path) = envelope.as_ref() {
+                    write_envelope_v2(
+                        envelope_path,
+                        EnvelopeV2 {
+                            budget_profile: budget_label,
+                            granted: producer_granted(&module),
+                            tainted: false,
+                            payload: serde_json::Value::Null,
+                            result: None,
+                            receipt: serde_json::json!({
+                                "outcome": "failed",
+                                "failure_class": "other",
+                                "diagnostics": ["E056"],
+                                "effects": "unknown",
+                            }),
+                            sender: peer.as_deref(),
+                        },
+                    )?;
+                }
+                report(diag, &name);
+                return Err(anyhow::anyhow!("evaluation failed"));
+            }
             // Sandbox gate (PROPOSAL §3.5): the budget preset was applied
             // before the parse; the host now refuses a document declaring
             // capabilities outside the profile's tool set — excess
@@ -7380,23 +7712,56 @@ fn main() -> anyhow::Result<()> {
             }
 
             let mut eng = engine(resilient, &profile, budget, reader_version.as_deref());
+            eng.clock = clock_epoch;
             eng.materialise_blobs = materialise_blobs;
-            eng.envelope_trust = load_trust(&envelope_trust)?;
+            eng.envelope_trust = envelope_trust_keys;
             // L-P05: the flag is enforced in the engine (pre-scan), not by
             // filtering here, so FFI/WASM hosts get the same refusals.
             eng.pure = pure;
-            let engine = eng;
             // The effective profile (override wins, else the document's
             // literal selector) is recorded in the audit so replay can
             // reproduce the same hash.
-            let effective_profile = engine.profile_override.clone().or_else(|| {
+            let effective_profile = eng.profile_override.clone().or_else(|| {
                 active_core::secret::active_profile_name(&module)
                     .filter(|name| module.profiles.contains_key(name))
             });
+            // L-P63 RULING CACHE, FOUR CASES: the uncharged Clock-presence
+            // predicate over the composed arena (includes, inactive
+            // profiles, schema defaults, @patch payloads, overlays, dead
+            // bindings, expanded comprehension bodies). Case A (no instant,
+            // Clock present): bypass the cache entirely. Case B (no instant,
+            // no Clock): pre-scan gates + ONE charged clockless scan, then
+            // key clock=null. Case C (instant, Clock present): key
+            // clock=<epoch>. Case D (instant, no Clock): uncharged presence
+            // test only, key clock=null.
+            let has_clock = module
+                .arena
+                .iter()
+                .any(|node| matches!(node, active_core::Node::Clock));
+            let cache_case_a = eng.clock.is_none() && has_clock;
+            let cache_case_b = eng.clock.is_none() && !has_clock;
             // L-P29: a run whose callers need the run itself, or whose
             // admission adds side effects outside the key, was already
-            // reported as uncached before parsing.
-            let cache_dir = cache.filter(|_| cache_compatible);
+            // reported as uncached before parsing. Case A bypasses too.
+            let cache_dir = cache.filter(|_| cache_compatible && !cache_case_a);
+            let cache_key_clock = if has_clock { eng.clock } else { None };
+            // Case B only: step-(5) pre-scan gates, then the ONE charged
+            // clockless scan before the lookup; a hit never bypasses them
+            // and X001 precedes the hit. On a miss the precharge rides
+            // into evaluate so the scan is never re-run or re-charged.
+            let preflight_error: Option<active_core::EvalError> =
+                if cache_dir.is_some() && cache_case_b {
+                    match eng.clock_preflight_scan(&module) {
+                        Ok(examined) => {
+                            eng.set_clock_precharge(examined);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                } else {
+                    None
+                };
+            let engine = eng;
             // L-P35 review H1: authority is part of the key. A narrowed
             // run must never read the entry a full-authority run filled
             // (the cache is consulted before evaluation).
@@ -7405,10 +7770,11 @@ fn main() -> anyhow::Result<()> {
                 .copied()
                 .unwrap_or_else(active_core::CapabilitySet::all);
             let cache_variant = format!(
-                "source={:?};path={:?};whole_document={whole_document};materialise={materialise_blobs};reader={:?};resilient={resilient};capability={budget_label};caps={}",
+                "source={:?};path={:?};whole_document={whole_document};materialise={materialise_blobs};reader={:?};resilient={resilient};capability={budget_label};profile={:?};caps={}",
                 file.as_path(),
                 path.as_deref(),
                 reader_version.as_deref(),
+                profile.as_deref(),
                 held.wire_names().join(","),
             );
             // The MAC key lives outside the cache directory: a listing
@@ -7426,6 +7792,7 @@ fn main() -> anyhow::Result<()> {
                             &engine.env,
                             &key,
                             engine.pure,
+                            cache_key_clock,
                         ),
                         owner,
                     ),
@@ -7437,6 +7804,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 (None, None)
             };
+            if preflight_error.is_none() {
             if let (Some(dir), Some(key)) = (cache_dir.as_ref(), cache_key.as_ref()) {
                 match active_core::cache::EvalCache::new(dir)
                     .with_owner(cache_owner)
@@ -7480,6 +7848,7 @@ fn main() -> anyhow::Result<()> {
                     Err(e) => eprintln!("warning: ignoring cache entry: {e}"),
                 }
             }
+            }
             active_core::trace::set_tracing(trace);
             // L-P40 §2.4: `eval --path P` walks the cone `P`; `--whole-document`
             // (or no `--path`) walks the whole document. Under a cone the
@@ -7504,8 +7873,9 @@ fn main() -> anyhow::Result<()> {
             // L-P45: an envelope carries the result's effect set, so only
             // that run records layers/merges; a plain eval pays nothing.
             let layered_run = envelope.is_some();
-            let evaluated = if layered_run {
-                engine
+            let evaluated = match preflight_error {
+                Some(error) => Err(error),
+                None if layered_run => engine
                     .evaluate_with_layers_merges_and_seeds_demanded(&module, &demand)
                     .map(|outcome| {
                         // (value, diagnostics, layers, merges, seeds)
@@ -7516,11 +7886,10 @@ fn main() -> anyhow::Result<()> {
                             Some(outcome.2),
                             Some(outcome.3),
                         )
-                    })
-            } else {
-                engine
+                    }),
+                None => engine
                     .evaluate_with_seeds_demanded(&module, &demand)
-                    .map(|outcome| (outcome.value, outcome.diagnostics, outcome.seeds, None, None))
+                    .map(|outcome| (outcome.value, outcome.diagnostics, outcome.seeds, None, None)),
             };
             let (value, diags, seeds, layers, merges) = match evaluated {
                 Ok(outcome) => {
@@ -7582,6 +7951,7 @@ fn main() -> anyhow::Result<()> {
                             materialise_blobs,
                             Some(class),
                             peer.as_deref(),
+                            evaluated_at.as_deref(),
                         )?;
                     }
                     if let Some(envelope_path) = envelope.as_ref() {
@@ -7685,6 +8055,34 @@ fn main() -> anyhow::Result<()> {
                 report(d, &name);
             }
 
+            // L-P63/C18 success-path side-effect TOTAL ORDER:
+            // (i) --path projection and format/output bytes precomputed;
+            // (ii) envelope build in memory; (iii) the audit record;
+            // (iv) store, envelope write, stdout/format output last.
+            // A failure in step (i) or the B003 materialise demand writes
+            // the fatal-writer audit record (exactly one); an unsupported
+            // --format writes the success/validation record and then bails
+            // with the envelope never built and store/--out untouched.
+            let write_fatal_audit = |audit_path: &std::path::Path,
+                                     audit_diags: &[active_core::Diagnostic],
+                                     class: &str|
+             -> anyhow::Result<()> {
+                write_audit_trail(
+                    audit_path,
+                    &file,
+                    &module,
+                    None,
+                    audit_diags,
+                    resilient,
+                    effective_profile.as_deref(),
+                    &engine.budget,
+                    allow_parent_escapes,
+                    materialise_blobs,
+                    Some(class),
+                    peer.as_deref(),
+                    evaluated_at.as_deref(),
+                )
+            };
             // Demanded cone selection (PROPOSAL §2.2): project AFTER the
             // budgeted evaluation, so safety stays whole-document while
             // agents fetch only what they need. The evaluated tree is
@@ -7694,22 +8092,54 @@ fn main() -> anyhow::Result<()> {
             // path-relative taint survives. Under `Cone(P)` the tree is
             // already cone-shaped, and `project(P)` selects the same
             // subtree the full tree would (invariant §2.1).
-            let profile = complete_profile(active_core::secret::SecretProfile::for_engine(
+            let profile = match complete_profile(active_core::secret::SecretProfile::for_engine(
                 &module, &engine, &seeds,
-            ))?;
+            )) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    if let Some(audit_path) = audit_trail.as_ref() {
+                        write_fatal_audit(audit_path, &[], "other")?;
+                    }
+                    return Err(error);
+                }
+            };
             let full_value = active_core::convert::redact_value(&profile, &value);
             let value = match path.as_deref() {
-                Some(p) => full_value
-                    .project(p)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                Some(p) => match full_value.project(p) {
+                    Ok(projected) => projected,
+                    Err(e) => {
+                        if let Some(audit_path) = audit_trail.as_ref() {
+                            write_fatal_audit(audit_path, &[], "other")?;
+                        }
+                        return Err(anyhow::anyhow!("{e}"));
+                    }
+                },
                 None => full_value.clone(),
             };
             // Explicit materialisation demand (spec/blob.md §5) runs on
             // the redacted cone: a tainted blob (node- or path-material)
             // is marked tainted there, so the demand fails closed with
-            // B003 instead of silently dropping the payload.
+            // B003 instead of silently dropping the payload. The failure
+            // is a post-capture fatal-writer audit record.
             if materialise_blobs {
                 if let Err(e) = active_core::convert::require_materialised(value.as_value()) {
+                    if let Some(audit_path) = audit_trail.as_ref() {
+                        let code_diag = active_core::Diagnostic {
+                            severity: active_core::Severity::Error,
+                            code: e.code().to_string(),
+                            message: format!("{e}"),
+                            path: None,
+                            span: None,
+                            repair: None,
+                            confidence: 1.0,
+                            file: None,
+                        };
+                        write_fatal_audit(
+                            audit_path,
+                            std::slice::from_ref(&code_diag),
+                            "validation",
+                        )?;
+                    }
                     if let Some(path) = envelope.as_ref() {
                         write_envelope_v2(
                             path,
@@ -7734,226 +8164,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            if let Some(envelope_path) = envelope.as_ref() {
-                // Config documents are not interchange envelopes
-                // (spec/agent-interchange-profile.md §2 rule 1), so a
-                // tool-result envelope is refused rather than produced
-                // for a table that is ordinary data (review M-07).
-                if module.mode != active_core::Mode::Data {
-                    anyhow::bail!(
-                        "--envelope requires a Data-mode document (`active_mode = \"data\"`)"
-                    );
-                }
-                // A material profile/schema selector must not be
-                // written in cleartext (review H-04); refuse emission
-                // instead.
-                for (label, selector) in [
-                    ("profile", effective_profile.as_deref()),
-                    (
-                        "schema_version",
-                        active_core::envelope::document_schema_version(&module).as_deref(),
-                    ),
-                ] {
-                    if selector.is_some_and(|text| {
-                        profile.is_material_text(text)
-                            || profile.redact_text(text).is_some()
-                    }) {
-                        anyhow::bail!(
-                            "refusing to emit envelope: {label} is material and would leak in cleartext"
-                        );
-                    }
-                }
-                // The emitted envelope wraps the full redacted value, or
-                // that document's own `envelope.payload` when it already
-                // is an interchange document. Taint is computed from the
-                // pre-redaction payload, so a plain secret never becomes
-                // `tainted: false` (review M1).
-                let projected = path.is_some();
-                let selected = value.as_value();
-                let original_payload = if projected {
-                    selected.clone()
-                } else {
-                    match selected {
-                        active_core::Value::Table(root) => match root.get("envelope") {
-                            Some(active_core::Value::Table(fields)) => fields
-                                .get("payload")
-                                .cloned()
-                                .unwrap_or_else(|| selected.clone()),
-                            _ => selected.clone(),
-                        },
-                        _ => selected.clone(),
-                    }
-                };
-                let computed_taint =
-                    active_core::envelope::payload_tainted(&original_payload);
-                let full_view = full_value.as_value();
-                let (payload, capability, claimed_tainted) = if projected {
-                    (selected.clone(), "agent".to_string(), computed_taint)
-                } else {
-                    match full_view {
-                        active_core::Value::Table(root) => match root.get("envelope") {
-                            Some(active_core::Value::Table(fields)) => (
-                                fields
-                                    .get("payload")
-                                    .cloned()
-                                    .unwrap_or(active_core::Value::Null),
-                                match fields.get("capability") {
-                                    Some(active_core::Value::String(name)) => name.clone(),
-                                    _ => "agent".to_string(),
-                                },
-                                matches!(
-                                    fields.get("tainted"),
-                                    Some(active_core::Value::Bool(true))
-                                ),
-                            ),
-                            _ => (full_view.clone(), "agent".to_string(), false),
-                        },
-                        _ => (full_view.clone(), "agent".to_string(), false),
-                    }
-                };
-                let mut tainted = claimed_tainted || computed_taint;
-                let _ = capability;
-                let bound = active_core::envelope::bound_content_hash(
-                    &payload,
-                    active_core::envelope::document_schema_version(&module).as_deref(),
-                    effective_profile.as_deref(),
-                    &engine.budget,
-                    module.mode,
-                    Some(budget_label),
-                    tainted,
-                );
-                let resolved = engine.budget.resolve();
-                let mut receipt = serde_json::Map::new();
-                receipt.insert("outcome".into(), serde_json::json!("clean"));
-                receipt.insert("result".into(), serde_json::json!(bound.clone()));
-                receipt.insert(
-                    "mode".into(),
-                    serde_json::json!(match module.mode {
-                        active_core::Mode::Config => "config",
-                        active_core::Mode::Data => "data",
-                    }),
-                );
-                if let Some(profile) = effective_profile.as_deref() {
-                    receipt.insert("profile".into(), serde_json::json!(profile));
-                }
-                if let Some(version) =
-                    active_core::envelope::document_schema_version(&module)
-                {
-                    receipt.insert("schema_version".into(), serde_json::json!(version));
-                }
-                receipt.insert(
-                    "budget".into(),
-                    serde_json::json!({
-                        "nodes": resolved.max_nodes,
-                        "depth": resolved.max_depth,
-                        "array_len": resolved.max_array_len,
-                        "keys": resolved.max_keys,
-                        "wall_ms": resolved.max_wall_ms,
-                        "value_size": resolved.max_value_size,
-                        "total_size": resolved.max_total_value_size,
-                    }),
-                );
-                receipt.insert(
-                    "diagnostics".into(),
-                    serde_json::json!(diags
-                        .iter()
-                        .map(|d| d.code.clone())
-                        .collect::<Vec<_>>()),
-                );
-                let mut payload_json =
-                    serde_json::from_str(&active_core::convert::value_to_pretty_json(
-                        &payload,
-                    ))
-                    .unwrap_or(serde_json::Value::Null);
-                let mut result = Some(bound.clone());
-                // Strict-mode warnings already make the process exit 1;
-                // the envelope must agree with the audit/exit verdict
-                // (review M2).
-                let envelope_failed = had_failure(&diags, resilient);
-                if envelope_failed {
-                    payload_json = serde_json::Value::Null;
-                    tainted = false;
-                    result = None;
-                    receipt.insert("outcome".into(), serde_json::json!("failed"));
-                    receipt.insert("failure_class".into(), serde_json::json!("other"));
-                    receipt.remove("result");
-                }
-                // L-P11: audit every closed table against the full document
-                // (never the demand cone): the promise is a property of the
-                // document, and a projected root has no schema root to walk.
-                if !envelope_failed {
-                    if let Some(member) = closed_tables_member(&module, full_value.as_value()) {
-                        receipt.insert("closed_tables".into(), member);
-                    }
-                }
-                // L-P45: the receipt is the provenance record; carry the
-                // result's effect set (unknown when the run could not
-                // record one, never absent).
-                // L-P64: the receipt carries the deterministic gas
-                // reading. Use the evaluator's full runtime profile (a
-                // static analysis would leak env-secret key text and
-                // unclamped lengths) and the expanded module the run
-                // actually walked. The envelope has no accountant report,
-                // so materialise is the static DP total (documented).
-                let gas_profile = active_core::secret::SecretProfile::for_engine(
-                    &module, &engine, &seeds,
-                );
-                let gas_deadline = std::time::Instant::now()
-                    + std::time::Duration::from_millis(engine.budget.resolve().max_wall_ms);
-                let gas_module = active_core::desugar::expand_if_needed(
-                    &module,
-                    &engine.budget,
-                    Some(gas_deadline),
-                )
-                .map(|expanded| expanded.into_owned())
-                .unwrap_or_else(|_| module.clone());
-                let gas = active_core::eval::cost::gas_model(
-                    &gas_module,
-                    &engine.budget,
-                    &active_core::Demand::All,
-                    &gas_profile,
-                    None,
-                );
-                receipt.insert("gas".into(), active_core::viz::gas_json(&gas, &gas_profile));
-                receipt.insert(
-                    "effects".into(),
-                    if envelope_failed {
-                        // The result was discarded; there is no result
-                        // effect set to claim.
-                        serde_json::Value::String("unknown".to_string())
-                    } else {
-                        match (layers.as_ref(), merges.as_ref()) {
-                            (Some(layers), Some(merges)) => active_core::effects::effect_map(
-                                &module,
-                                layers,
-                                Some(merges),
-                                Some(&gas_profile),
-                            )
-                            .union_json(),
-                            _ => serde_json::Value::String("unknown".to_string()),
-                        }
-                    },
-                );
-                write_envelope_v2(
-                    envelope_path,
-                    EnvelopeV2 {
-                        budget_profile: budget_label,
-                        granted: producer_granted(&module),
-                        tainted,
-                        payload: payload_json,
-                        result: result.as_deref(),
-                        receipt: serde_json::Value::Object(receipt),
-                        sender: peer.as_deref(),
-                    },
-                )?;
-            }
-
-            // L-P29: with the cache on, render every format once so a
-            // later hit serves any requested format without evaluating
-            // again. Only the requested format prints, and an output
-            // beyond the entry cap skips the cache before anything is
-            // cloned into an entry.
+            // (i) Format/output precompute. An unsupported --format (or a
+            // YAML/TOML render error) is a format bail AFTER the
+            // success/validation audit record; the envelope is never built
+            // and store/--out are untouched.
             let cache_enabled = cache_key.is_some();
+            let supported_format = matches!(format.as_str(), "json" | "yaml" | "toml");
             let json_text = (format == "json" || cache_enabled).then(|| {
                 if materialise_blobs {
                     value_to_pretty_json_materialised(&value)
@@ -7979,32 +8195,333 @@ fn main() -> anyhow::Result<()> {
                     value_to_toml_string(value.as_value())
                 }
             });
-            if format == "json" {
-                if let Some(text) = json_text.as_deref() {
-                    outln!("{text}");
+            let format_bail: Option<String> = if !supported_format {
+                Some(format!("unsupported format: {}", format))
+            } else {
+                match format.as_str() {
+                    "yaml" => yaml_render.as_ref().and_then(|rendered| {
+                        rendered
+                            .as_ref()
+                            .err()
+                            .map(|e| format!("yaml export failed: {e}"))
+                    }),
+                    "toml" => toml_render.as_ref().and_then(|rendered| {
+                        rendered
+                            .as_ref()
+                            .err()
+                            .map(|e| format!("toml export failed: {e}"))
+                    }),
+                    _ => None,
                 }
-            }
-            if let Some(rendered) = yaml_render.as_ref() {
-                match rendered {
-                    Ok(yaml) if format == "yaml" => outln!("{yaml}"),
-                    Err(e) if format == "yaml" => anyhow::bail!("yaml export failed: {e}"),
-                    _ => {}
-                }
-            }
-            if let Some(rendered) = toml_render.as_ref() {
-                match rendered {
-                    Ok((toml, export_diags)) if format == "toml" => {
-                        for d in export_diags {
-                            report(d, &name);
-                        }
-                        outln!("{toml}");
+            };
+
+            // (ii) Envelope build in memory (skipped when the format/output
+            // precompute already failed: a latent envelope-build failure is
+            // never judged on that arm). A build failure here is the one
+            // post-capture no-audit exception: zero records, no stdout.
+            let mut envelope_pending: Option<(std::path::PathBuf, String)> = None;
+            if let Some(envelope_path) = envelope.as_ref() {
+                if format_bail.is_none() {
+                    // Config documents are not interchange envelopes
+                    // (spec/agent-interchange-profile.md §2 rule 1), so a
+                    // tool-result envelope is refused rather than produced
+                    // for a table that is ordinary data (review M-07).
+                    if module.mode != active_core::Mode::Data {
+                        anyhow::bail!(
+                            "--envelope requires a Data-mode document (`active_mode = \"data\"`)"
+                        );
                     }
-                    Err(e) if format == "toml" => anyhow::bail!("toml export failed: {e}"),
-                    _ => {}
+                    // A material profile/schema selector must not be
+                    // written in cleartext (review H-04); refuse emission
+                    // instead.
+                    for (label, selector) in [
+                        ("profile", effective_profile.as_deref()),
+                        (
+                            "schema_version",
+                            active_core::envelope::document_schema_version(&module).as_deref(),
+                        ),
+                    ] {
+                        if selector.is_some_and(|text| {
+                            profile.is_material_text(text)
+                                || profile.redact_text(text).is_some()
+                        }) {
+                            anyhow::bail!(
+                                "refusing to emit envelope: {label} is material and would leak in cleartext"
+                            );
+                        }
+                    }
+                    // The emitted envelope wraps the full redacted value, or
+                    // that document's own `envelope.payload` when it already
+                    // is an interchange document. Taint is computed from the
+                    // pre-redaction payload, so a plain secret never becomes
+                    // `tainted: false` (review M1).
+                    let projected = path.is_some();
+                    let selected = value.as_value();
+                    let original_payload = if projected {
+                        selected.clone()
+                    } else {
+                        match selected {
+                            active_core::Value::Table(root) => match root.get("envelope") {
+                                Some(active_core::Value::Table(fields)) => fields
+                                    .get("payload")
+                                    .cloned()
+                                    .unwrap_or_else(|| selected.clone()),
+                                _ => selected.clone(),
+                            },
+                            _ => selected.clone(),
+                        }
+                    };
+                    let computed_taint =
+                        active_core::envelope::payload_tainted(&original_payload);
+                    let full_view = full_value.as_value();
+                    let (payload, capability, claimed_tainted) = if projected {
+                        (selected.clone(), "agent".to_string(), computed_taint)
+                    } else {
+                        match full_view {
+                            active_core::Value::Table(root) => match root.get("envelope") {
+                                Some(active_core::Value::Table(fields)) => (
+                                    fields
+                                        .get("payload")
+                                        .cloned()
+                                        .unwrap_or(active_core::Value::Null),
+                                    match fields.get("capability") {
+                                        Some(active_core::Value::String(name)) => name.clone(),
+                                        _ => "agent".to_string(),
+                                    },
+                                    matches!(
+                                        fields.get("tainted"),
+                                        Some(active_core::Value::Bool(true))
+                                    ),
+                                ),
+                                _ => (full_view.clone(), "agent".to_string(), false),
+                            },
+                            _ => (full_view.clone(), "agent".to_string(), false),
+                        }
+                    };
+                    let mut tainted = claimed_tainted || computed_taint;
+                    let _ = capability;
+                    let bound = active_core::envelope::bound_content_hash(
+                        &payload,
+                        active_core::envelope::document_schema_version(&module).as_deref(),
+                        effective_profile.as_deref(),
+                        &engine.budget,
+                        module.mode,
+                        Some(budget_label),
+                        tainted,
+                    );
+                    let resolved = engine.budget.resolve();
+                    let mut receipt = serde_json::Map::new();
+                    receipt.insert("outcome".into(), serde_json::json!("clean"));
+                    receipt.insert("result".into(), serde_json::json!(bound.clone()));
+                    receipt.insert(
+                        "mode".into(),
+                        serde_json::json!(match module.mode {
+                            active_core::Mode::Config => "config",
+                            active_core::Mode::Data => "data",
+                        }),
+                    );
+                    if let Some(profile) = effective_profile.as_deref() {
+                        receipt.insert("profile".into(), serde_json::json!(profile));
+                    }
+                    if let Some(version) =
+                        active_core::envelope::document_schema_version(&module)
+                    {
+                        receipt.insert("schema_version".into(), serde_json::json!(version));
+                    }
+                    receipt.insert(
+                        "budget".into(),
+                        serde_json::json!({
+                            "nodes": resolved.max_nodes,
+                            "depth": resolved.max_depth,
+                            "array_len": resolved.max_array_len,
+                            "keys": resolved.max_keys,
+                            "wall_ms": resolved.max_wall_ms,
+                            "value_size": resolved.max_value_size,
+                            "total_size": resolved.max_total_value_size,
+                        }),
+                    );
+                    receipt.insert(
+                        "diagnostics".into(),
+                        serde_json::json!(diags
+                            .iter()
+                            .map(|d| d.code.clone())
+                            .collect::<Vec<_>>()),
+                    );
+                    let mut payload_json =
+                        serde_json::from_str(&active_core::convert::value_to_pretty_json(
+                            &payload,
+                        ))
+                        .unwrap_or(serde_json::Value::Null);
+                    let mut result = Some(bound.clone());
+                    // Strict-mode warnings already make the process exit 1;
+                    // the envelope must agree with the audit/exit verdict
+                    // (review M2).
+                    let envelope_failed = had_failure(&diags, resilient);
+                    if envelope_failed {
+                        payload_json = serde_json::Value::Null;
+                        tainted = false;
+                        result = None;
+                        receipt.insert("outcome".into(), serde_json::json!("failed"));
+                        receipt.insert("failure_class".into(), serde_json::json!("other"));
+                        receipt.remove("result");
+                    }
+                    // L-P11: audit every closed table against the full
+                    // document (never the demand cone): the promise is a
+                    // property of the document, and a projected root has no
+                    // schema root to walk.
+                    if !envelope_failed {
+                        if let Some(member) =
+                            closed_tables_member(&module, full_value.as_value())
+                        {
+                            receipt.insert("closed_tables".into(), member);
+                        }
+                    }
+                    // L-P45/L-P64: the receipt carries the result's effect
+                    // set and the deterministic gas reading.
+                    let gas_profile = active_core::secret::SecretProfile::for_engine(
+                        &module, &engine, &seeds,
+                    );
+                    let gas_deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(engine.budget.resolve().max_wall_ms);
+                    let gas_module = active_core::desugar::expand_if_needed(
+                        &module,
+                        &engine.budget,
+                        Some(gas_deadline),
+                    )
+                    .map(|expanded| expanded.into_owned())
+                    .unwrap_or_else(|_| module.clone());
+                    let gas = active_core::eval::cost::gas_model(
+                        &gas_module,
+                        &engine.budget,
+                        &active_core::Demand::All,
+                        &gas_profile,
+                        None,
+                    );
+                    receipt.insert("gas".into(), active_core::viz::gas_json(&gas, &gas_profile));
+                    receipt.insert(
+                        "effects".into(),
+                        if envelope_failed {
+                            // The result was discarded; there is no result
+                            // effect set to claim.
+                            serde_json::Value::String("unknown".to_string())
+                        } else {
+                            match (layers.as_ref(), merges.as_ref()) {
+                                (Some(layers), Some(merges)) => {
+                                    active_core::effects::effect_map(
+                                        &module,
+                                        layers,
+                                        Some(merges),
+                                        Some(&gas_profile),
+                                    )
+                                    .union_json()
+                                }
+                                _ => serde_json::Value::String("unknown".to_string()),
+                            }
+                        },
+                    );
+                    let text = render_envelope_v2(EnvelopeV2 {
+                        budget_profile: budget_label,
+                        granted: producer_granted(&module),
+                        tainted,
+                        payload: payload_json,
+                        result: result.as_deref(),
+                        receipt: serde_json::Value::Object(receipt),
+                        sender: peer.as_deref(),
+                    })?;
+                    envelope_pending = Some((envelope_path.clone(), text));
                 }
             }
-            if !matches!(format.as_str(), "json" | "yaml" | "toml") {
-                anyhow::bail!("unsupported format: {}", format);
+
+            // (iii) The audit record: success/validation (or the
+            // unsupported-format record) before any store/envelope
+            // write/stdout side effect. Audit re-evaluation inherits the
+            // captured instant; its failure writes zero records.
+            if let Some(audit_path) = audit_trail.as_ref() {
+                // Canonical audit form: when the document builds blobs
+                // and the run did not materialise them, hash a
+                // materialised view so a payload-resident secret is
+                // detected. An audit forces `Demand::All` above, so
+                // `full_value` is a whole-document view and `diags` are
+                // the whole document's; the audit is a whole-document
+                // receipt (L-P40 section 2.4), and `debug --replay` walks
+                // `All`, so its hash must be the whole document's, not a
+                // cone's. Payloads are stripped afterwards, so the result
+                // does not depend on `--materialise-blobs` and replay can
+                // reproduce it with one fixed policy.
+                let canonical = if materialise_blobs || !module_has_blobs(&module) {
+                    full_value.clone()
+                } else {
+                    let mut canonical_engine = engine.clone();
+                    canonical_engine.materialise_blobs = true;
+                    canonical_engine.taint_probe = true;
+                    // A second pass must not fail on the caller's wall
+                    // clock after the first succeeded; counts and sizes
+                    // still bind.
+                    canonical_engine.budget =
+                        active_core::eval::canonical_budget(&canonical_engine.budget);
+                    let (canonical_value, _, canonical_seeds) = canonical_engine
+                        .evaluate_with_seeds(&module)
+                        .map_err(|e| anyhow::anyhow!("audit evaluation failed: {e}"))?;
+                    let canonical_profile = complete_profile(
+                        active_core::secret::SecretProfile::for_engine(
+                            &module,
+                            &canonical_engine,
+                            &canonical_seeds,
+                        ),
+                    )?;
+                    active_core::convert::redact_value(&canonical_profile, &canonical_value)
+                };
+                let audited = strip_blob_payloads(canonical.as_value());
+                write_audit_trail(
+                    audit_path,
+                    &file,
+                    &module,
+                    Some(&audited),
+                    &diags,
+                    resilient,
+                    effective_profile.as_deref(),
+                    &engine.budget,
+                    allow_parent_escapes,
+                    materialise_blobs,
+                    None,
+                    peer.as_deref(),
+                    evaluated_at.as_deref(),
+                )?;
+            }
+            if let Some(message) = format_bail {
+                anyhow::bail!("{message}");
+            }
+
+            // (iv) Store, envelope write, stdout/format output last.
+            // L-P63/C18: --store publishes each resolved include's bytes
+            // here (after the format bail and the audit record). The
+            // bytes must still hash to the pin the parse recorded.
+            if let Some(store_dir) = store.as_ref() {
+                let store_handle = active_core::store::Store::new(store_dir);
+                let mut seen = std::collections::HashSet::new();
+                for (pin, _kind) in &module.include_resolutions {
+                    if !seen.insert(pin.sha256.clone()) {
+                        continue;
+                    }
+                    if store_handle.contains(&pin.sha256) {
+                        continue;
+                    }
+                    let result = std::fs::read(&pin.stamp)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| {
+                            let hash = active_core::provenance::sha256_hex(&bytes);
+                            if !hash.eq_ignore_ascii_case(&pin.sha256) {
+                                return Err(format!(
+                                    "include `{}` changed after parsing",
+                                    pin.as_written
+                                ));
+                            }
+                            store_handle.put(&bytes).map(|_| ())
+                        });
+                    if let Err(error) = result {
+                        eprintln!("[Info] W018: include store write failed: {error}");
+                    }
+                }
             }
             if let (Some(dir), Some(key)) = (cache_dir.as_ref(), cache_key.as_ref()) {
                 let yaml_text = yaml_render
@@ -8116,56 +8633,26 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            if let Some(audit_path) = audit_trail {
-                // Canonical audit form: when the document builds blobs
-                // and the run did not materialise them, hash a
-                // materialised view so a payload-resident secret is
-                // detected. An audit forces `Demand::All` above, so
-                // `full_value` is a whole-document view and `diags` are
-                // the whole document's; the audit is a whole-document
-                // receipt (L-P40 section 2.4), and `debug --replay` walks
-                // `All`, so its hash must be the whole document's, not a
-                // cone's. Payloads are stripped afterwards, so the result
-                // does not depend on `--materialise-blobs` and replay can
-                // reproduce it with one fixed policy.
-                let canonical = if materialise_blobs || !module_has_blobs(&module) {
-                    full_value.clone()
-                } else {
-                    let mut canonical_engine = engine.clone();
-                    canonical_engine.materialise_blobs = true;
-                    canonical_engine.taint_probe = true;
-                    // A second pass must not fail on the caller's wall
-                    // clock after the first succeeded; counts and sizes
-                    // still bind.
-                    canonical_engine.budget =
-                        active_core::eval::canonical_budget(&canonical_engine.budget);
-                    let (canonical_value, _, canonical_seeds) = canonical_engine
-                        .evaluate_with_seeds(&module)
-                        .map_err(|e| anyhow::anyhow!("audit evaluation failed: {e}"))?;
-                    let canonical_profile = complete_profile(
-                        active_core::secret::SecretProfile::for_engine(
-                            &module,
-                            &canonical_engine,
-                            &canonical_seeds,
-                        ),
-                    )?;
-                    active_core::convert::redact_value(&canonical_profile, &canonical_value)
-                };
-                let audited = strip_blob_payloads(canonical.as_value());
-                write_audit_trail(
-                    &audit_path,
-                    &file,
-                    &module,
-                    Some(&audited),
-                    &diags,
-                    resilient,
-                    effective_profile.as_deref(),
-                    &engine.budget,
-                    allow_parent_escapes,
-                    materialise_blobs,
-                    None,
-                    peer.as_deref(),
-                )?;
+            if let Some((path, text)) = envelope_pending {
+                atomic_write(&path, text.as_bytes())?;
+            }
+            if format == "json" {
+                if let Some(text) = json_text.as_deref() {
+                    outln!("{text}");
+                }
+            }
+            if format == "yaml" {
+                if let Some(Ok(yaml)) = yaml_render.as_ref() {
+                    outln!("{yaml}");
+                }
+            }
+            if format == "toml" {
+                if let Some(Ok((toml, export_diags))) = toml_render.as_ref() {
+                    for d in export_diags {
+                        report(d, &name);
+                    }
+                    outln!("{toml}");
+                }
             }
             if had_failure(&diags, resilient) {
                 std::process::exit(1);
@@ -8179,6 +8666,7 @@ fn main() -> anyhow::Result<()> {
             trust_keys,
             profile,
             trace,
+            at,
             budget,
             reader_version,
         } => {
@@ -8186,7 +8674,19 @@ fn main() -> anyhow::Result<()> {
             let trust = load_trust(&trust_keys)?;
             match parse_input(&file, resilient, allow_parent_escapes, &trust) {
                 Ok(module) => {
+                    // L-P63 clock gate: a malformed `--at` is E056
+                    // invalid before evaluation; a well-formed one
+                    // supplies `clock.now`.
+                    if let Some(text) = at.as_deref() {
+                        if let Err(diag) = clock_gate_value(text) {
+                            report(&diag, &name);
+                            std::process::exit(1);
+                        }
+                    }
                     let mut engine = engine(resilient, &profile, budget.resolve()?, reader_version.as_deref());
+                    engine.clock = at
+                        .as_deref()
+                        .and_then(|text| clock_gate_value(text).ok());
                     engine.pure = pure;
                     active_core::trace::set_tracing(trace);
                     match engine.evaluate(&module) {
@@ -8520,13 +9020,25 @@ fn main() -> anyhow::Result<()> {
             allow_parent_escapes,
             trust_keys,
             profile,
+            at,
             budget,
             reader_version,
         } => {
             let name = file.to_string_lossy().to_string();
             let trust = load_trust(&trust_keys)?;
             let module = parse_input(&file, resilient, allow_parent_escapes, &trust)?;
-            let engine = engine(resilient, &profile, budget.resolve()?, reader_version.as_deref());
+            // L-P63 clock gate: a malformed `--at` is E056 invalid
+            // before evaluation; a well-formed one supplies `clock.now`.
+            if let Some(text) = at.as_deref() {
+                if let Err(diag) = clock_gate_value(text) {
+                    report(&diag, &name);
+                    std::process::exit(1);
+                }
+            }
+            let mut engine = engine(resilient, &profile, budget.resolve()?, reader_version.as_deref());
+            engine.clock = at
+                .as_deref()
+                .and_then(|text| clock_gate_value(text).ok());
             let (value, diags, seeds) = engine
                 .evaluate_with_seeds(&module)
                 .inspect_err(|e| report_eval_error(e, &name))?;

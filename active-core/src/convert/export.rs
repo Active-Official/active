@@ -115,7 +115,7 @@ fn toml_kind(v: &Value) -> u8 {
         Value::String(_) | Value::Secret(_) => 4,
         // Durations and quantities export as reserved wrapper tables, and
         // blobs as identity tables: one TOML kind.
-        Value::DurationMs(_) | Value::Quantity(_, _) | Value::Blob { .. } => 6,
+        Value::DurationMs(_) | Value::Quantity(_, _) | Value::Blob { .. } | Value::Instant(_) => 6,
         Value::Array(_) => 5,
         Value::Table(_) => 6,
     }
@@ -168,6 +168,13 @@ fn build_toml_value(
             inner.insert("value".to_string(), toml::Value::Float(*n));
             let mut map = toml::map::Map::new();
             map.insert("$active.quantity".to_string(), toml::Value::Table(inner));
+            Some(toml::Value::Table(map))
+        }
+        Value::Instant(epoch) => {
+            let mut inner = toml::map::Map::new();
+            inner.insert("epoch_s".to_string(), toml::Value::Integer(*epoch));
+            let mut map = toml::map::Map::new();
+            map.insert("$active.instant".to_string(), toml::Value::Table(inner));
             Some(toml::Value::Table(map))
         }
         Value::Secret(_) => Some(toml::Value::String("***SECRET***".to_string())),

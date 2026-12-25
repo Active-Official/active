@@ -1782,6 +1782,7 @@ impl<'a> Formatter<'a> {
                     | Node::Binary { .. }
                     | Node::Unary { .. }
                     | Node::Quantity { .. }
+                    | Node::Clock
             )
         )
     }
@@ -1823,8 +1824,11 @@ impl<'a> Formatter<'a> {
             Some(Node::Literal(v)) => {
                 // A materialized secret or blob has no source form: the
                 // placeholder would parse as an ordinary string, dropping
-                // its taint. Print it for display, but never write it.
-                if matches!(v, Value::Secret(_) | Value::Blob { .. }) {
+                // its taint. An Instant has no source literal either (the
+                // wrapper is wire form, never source); printing a table
+                // would change its meaning. Print placeholders for display,
+                // but never write them.
+                if matches!(v, Value::Secret(_) | Value::Blob { .. } | Value::Instant(_)) {
                     self.failure.set(Some(FormatError::UnrenderableReference));
                 }
                 render_literal(v)
@@ -1836,6 +1840,9 @@ impl<'a> Formatter<'a> {
                 }
                 None => format!("env.{name}"),
             },
+            // L-P63: the deterministic clock primary has a canonical
+            // source form; the formatter never evaluates it.
+            Some(Node::Clock) => "clock.now".to_string(),
             Some(Node::Secret { locator }) => {
                 // `secret.env("NAME")` with a name that cannot be a
                 // bare identifier has no `env.NAME` spelling. Keep the
@@ -2172,6 +2179,10 @@ fn render_literal(v: &Value) -> String {
             format!("\"{}\"", escape_interp_literal(s))
         }
         Value::DurationMs(ms) => format!("{ms}ms"),
+        // L-P63: an Instant has no source literal; the caller has already
+        // marked the module unrenderable, so this display placeholder is
+        // never written (the $active.instant wrapper is wire form only).
+        Value::Instant(_) => "null".into(),
         Value::Quantity(n, unit) => unit.format_amount(*n),
         Value::Array(a) => {
             let parts: Vec<String> = a.iter().map(render_literal).collect();
@@ -2281,5 +2292,25 @@ mod convergence_tests {
         let (_, failure) = stabilize_with_limit(&module, Style::Indent, 0);
         assert_eq!(failure, Some(FormatError::DidNotConverge));
         assert!(try_format(&module, Style::Indent).is_ok());
+    }
+
+    #[test]
+    fn instant_literal_is_unrenderable_but_clock_now_formats() {
+        // A host-built Value::Instant literal has no source literal; the
+        // formatter must refuse rather than emit a table or wrapper.
+        let mut module = crate::parse("x = 1\n", "fmt-instant").expect("parse");
+        for node in &mut module.arena {
+            if matches!(node, crate::ir::Node::Literal(crate::ir::Value::Int(1))) {
+                *node = crate::ir::Node::Literal(crate::ir::Value::Instant(100));
+            }
+        }
+        assert_eq!(
+            try_format(&module, Style::Indent),
+            Err(FormatError::UnrenderableReference)
+        );
+        // clock.now is a Clock node and keeps its canonical source form.
+        let clock = crate::parse("a = clock.now\n", "fmt-clock").expect("parse");
+        let out = try_format(&clock, Style::Indent).expect("clock.now formats");
+        assert!(out.contains("a = clock.now"), "{out}");
     }
 }

@@ -5108,6 +5108,10 @@ fn encode_value(value: &Value) -> serde_json::Value {
             Json::String("duration-ms".into()),
             Json::String(value.to_string()),
         ]),
+        Value::Instant(value) => Json::Array(vec![
+            Json::String("instant".into()),
+            Json::String(value.to_string()),
+        ]),
         Value::Quantity(number, unit) => Json::Array(vec![
             Json::String("quantity".into()),
             Json::String(format!("{:016x}", number.to_bits())),
@@ -5217,6 +5221,15 @@ fn enc_len(
                 .saturating_add(json_string_len("string"))
                 .saturating_add(1)
                 .saturating_add(json_string_len(value))
+                .saturating_add(1);
+            tokens.token(len);
+            counter.charge(len)
+        }
+        Value::Instant(value) => {
+            let len = 1u64
+                .saturating_add(json_string_len("instant"))
+                .saturating_add(1)
+                .saturating_add(json_string_len(&value.to_string()))
                 .saturating_add(1);
             tokens.token(len);
             counter.charge(len)

@@ -1825,6 +1825,7 @@ fn rebuild(work: &Module, key: CopyKey, ctx: &CopyCtx, clause: &Clause) -> Resul
     };
     let rebuilt = match node {
         Node::Literal(value) => Node::Literal(value.clone()),
+        Node::Clock => Node::Clock,
         Node::Ident(name) => Node::Ident(name.clone()),
         Node::Env { name, default } => Node::Env {
             name: name.clone(),

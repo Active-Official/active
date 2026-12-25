@@ -179,6 +179,20 @@ pub enum EvalError {
         span: Option<Span>,
         file: Option<String>,
     },
+    /// L-P63: a `clock.now` read with no pinned instant (E056-requires).
+    /// Carries only the first Clock node's span/file; no other Clock node
+    /// is reported.
+    #[error(
+        "clock.now requires a declared instant: pass --at (or a clock_s in the closure manifest)"
+    )]
+    ClockRequires {
+        span: Option<Span>,
+        file: Option<String>,
+    },
+    /// L-P63: the caller pinned an instant outside the admitted window
+    /// (E056 invalid). Judged at every evaluate entry, never clamped.
+    #[error("clock instant {epoch} is outside [-62135596800, 253402300799]")]
+    ClockInvalid { epoch: i64 },
     /// L-P23: an exhaustive-match refusal (E055). The message is fully
     /// constructed and redacted at the static/runtime decision point; no
     /// evaluated value is ever rendered.
@@ -429,6 +443,7 @@ impl EvalError {
             EvalError::CapabilityDenied { .. } => "E049",
             EvalError::SandboxRefused { .. } => "E048",
             EvalError::PureRefused { .. } => "E047",
+            EvalError::ClockRequires { .. } | EvalError::ClockInvalid { .. } => "E056",
             EvalError::SecretLeak { .. } => "S004",
             EvalError::BlobError { code, .. } => code,
             EvalError::ExpansionRefused { code, .. } => code,
@@ -467,6 +482,7 @@ impl EvalError {
             | EvalError::ProfileError { span, .. } => span.as_ref(),
             EvalError::PureRefused { span, .. }
             | EvalError::SandboxRefused { span, .. }
+            | EvalError::ClockRequires { span, .. }
             | EvalError::CapabilityDenied { span, .. } => span.as_ref(),
             EvalError::BlobError { span, .. } => span.as_ref(),
             EvalError::ExpansionRefused { span, .. } => span.as_ref(),
@@ -490,6 +506,7 @@ impl EvalError {
             | EvalError::ProfileError { file, .. } => file.as_deref(),
             EvalError::BlobError { file, .. } => file.as_deref(),
             EvalError::PureRefused { file, .. } => file.as_deref(),
+            EvalError::ClockRequires { file, .. } => file.as_deref(),
             EvalError::SandboxRefused { file, .. } => file.as_deref(),
             EvalError::SecretLeak { file } => file.as_deref(),
             EvalError::ExpansionRefused { file, .. } => file.as_deref(),
@@ -743,6 +760,17 @@ pub struct Engine {
     /// record verifies the taint claim against the on-disk document's
     /// own recomputation at its pinned step (6).
     pub verify_envelope_taint: bool,
+    /// L-P63: the caller-pinned deterministic instant (epoch seconds).
+    /// `None` is clockless: a document reading `clock.now` refuses
+    /// E056-requires at the charged requires scan. A library caller may
+    /// assign any value; every evaluate entry validates the window first
+    /// (out-of-window is E056 invalid, never clamped).
+    pub clock: Option<i64>,
+    /// L-P63 cache Case B carrier (internal): the CLI pre-lookup
+    /// clockless scan already charged `clock_precharge` nodes inside
+    /// `evaluate_walk_with`, so the in-walk scan must not charge twice.
+    pub(crate) clock_scan_precharged: bool,
+    pub(crate) clock_precharge: u64,
 }
 
 impl Default for Engine {
@@ -2549,6 +2577,10 @@ fn fp_value(hasher: &mut FpHasher, value: &Value) {
             5u8.hash(hasher);
             millis.hash(hasher);
         }
+        Value::Instant(epoch) => {
+            12u8.hash(hasher);
+            epoch.hash(hasher);
+        }
         Value::Quantity(amount, unit) => {
             6u8.hash(hasher);
             amount.to_bits().hash(hasher);
@@ -3947,6 +3979,9 @@ impl Engine {
             sandbox_guard: None,
             env_read_log: None,
             verify_envelope_taint: true,
+            clock: None,
+            clock_scan_precharged: false,
+            clock_precharge: 0,
         }
     }
 
@@ -3986,6 +4021,145 @@ impl Engine {
     pub fn with_pure(mut self, pure: bool) -> Self {
         self.pure = pure;
         self
+    }
+
+    /// L-P63 pre-lookup preflight for the eval cache (Case B: no instant
+    /// and no Clock node). Runs the step-(5) pre-scan gates in their
+    /// pinned order (pure E047, capability E049, sandbox E048, reader
+    /// T007, envelope gate, desugar E061) and then the ONE charged
+    /// clockless requires scan over the expanded module. Returns the
+    /// examined-node count; the caller sets `clock_scan_precharged` and
+    /// `clock_precharge` so evaluate never re-runs or re-charges the scan.
+    /// Any gate refusal precedes the scan and charges nothing.
+    pub fn clock_preflight_scan(&self, module: &Module) -> Result<u64, EvalError> {
+        if let Some(epoch) = self.clock {
+            if !crate::types::instant_in_window(epoch) {
+                return Err(EvalError::ClockInvalid { epoch });
+            }
+        }
+        if self.pure {
+            if let Some(refusal) = self.pure_refusal(module) {
+                return Err(refusal);
+            }
+        }
+        let granted = if module.mode == crate::ir::Mode::Data {
+            match crate::envelope::declared_capabilities(module)? {
+                Some(declared) => {
+                    if let Some(missing) = declared.first_missing(self.capabilities) {
+                        return Err(EvalError::CapabilityDenied {
+                            capability: missing.as_str(),
+                            span: None,
+                        });
+                    }
+                    declared
+                }
+                None => self.capabilities,
+            }
+        } else {
+            self.capabilities
+        };
+        if !granted.contains(crate::authority::Capability::Evaluate) {
+            return Err(EvalError::CapabilityDenied {
+                capability: crate::authority::Capability::Evaluate.as_str(),
+                span: None,
+            });
+        }
+        if !granted.contains(crate::authority::Capability::ReadSecrets) {
+            for (index, node) in module.arena.iter().enumerate() {
+                if matches!(node, Node::Env { .. } | Node::Secret { .. }) {
+                    return Err(EvalError::CapabilityDenied {
+                        capability: crate::authority::Capability::ReadSecrets.as_str(),
+                        span: module
+                            .node_spans
+                            .get(&crate::ir::NodeId(index as u32))
+                            .cloned(),
+                    });
+                }
+            }
+        }
+        if let Some(guard) = &self.sandbox_guard {
+            if self.env_fallback.is_some() {
+                return Err(EvalError::SandboxRefused {
+                    message: "sandbox refused an environment fallback".into(),
+                    span: None,
+                    file: None,
+                });
+            }
+            if self.env.len() != guard.env_values.len()
+                || self
+                    .env
+                    .iter()
+                    .any(|(name, value)| guard.env_values.get(name) != Some(value))
+            {
+                return Err(EvalError::SandboxRefused {
+                    message: "sandbox refused an env value outside the closure".into(),
+                    span: None,
+                    file: None,
+                });
+            }
+            if self.profile_override != guard.profile {
+                return Err(EvalError::SandboxRefused {
+                    message: "sandbox refused a profile outside the closure".into(),
+                    span: None,
+                    file: None,
+                });
+            }
+            for (index, node) in module.arena.iter().enumerate() {
+                if let Node::Env { name, .. } = node {
+                    if !guard.env_names.contains(&canonical_env_name(name)) {
+                        let id = crate::ir::NodeId(index as u32);
+                        let escaped: String = name.chars().flat_map(char::escape_default).collect();
+                        return Err(EvalError::SandboxRefused {
+                            message: format!(
+                                "sandbox refused an undeclared environment read `{escaped}`"
+                            ),
+                            span: module.node_spans.get(&id).cloned(),
+                            file: module.node_files.get(&id).cloned(),
+                        });
+                    }
+                }
+            }
+        }
+        let budget = self.budget.resolve();
+        let deadline = budget.wall_deadline();
+        let reader = self
+            .reader_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        check_reader_floor(module, &reader)?;
+        if let Some(gate) = &self.envelope_gate {
+            gate.check(module)?;
+        }
+        let expanded = crate::desugar::expand_if_needed(module, &budget, deadline)?;
+        let module: &Module = expanded.as_ref();
+        let limit = budget.max_nodes;
+        let mut examined: u64 = 0;
+        for (index, node) in module.arena.iter().enumerate() {
+            examined = examined.saturating_add(1);
+            if limit != UNLIMITED && examined > limit {
+                return Err(EvalError::BudgetExceeded {
+                    kind: BudgetKind::Nodes,
+                    limit,
+                    warnings: Vec::new(),
+                    span: module.node_spans.get(&NodeId(index as u32)).cloned(),
+                    file: module.node_files.get(&NodeId(index as u32)).cloned(),
+                });
+            }
+            if matches!(node, Node::Clock) {
+                return Err(EvalError::ClockRequires {
+                    span: module.node_spans.get(&NodeId(index as u32)).cloned(),
+                    file: module.node_files.get(&NodeId(index as u32)).cloned(),
+                });
+            }
+        }
+        Ok(examined)
+    }
+
+    /// L-P63: record a pre-lookup Case-B scan so the next evaluate does not
+    /// re-run or re-charge the clockless requires scan.
+    pub fn set_clock_precharge(&mut self, examined: u64) {
+        self.clock_scan_precharged = true;
+        self.clock_precharge = examined;
     }
 
     pub fn evaluate(&self, module: &Module) -> Result<(Value, Vec<Diagnostic>), EvalError> {
@@ -4135,6 +4309,13 @@ impl Engine {
         module: &Module,
         demand: &Demand,
     ) -> Result<(Closure, Demand, Option<Diagnostic>), EvalError> {
+        // L-P63 (C20): the clock window is judged before demand work,
+        // exactly as at the walk head.
+        if let Some(epoch) = self.clock {
+            if !crate::types::instant_in_window(epoch) {
+                return Err(EvalError::ClockInvalid { epoch });
+            }
+        }
         // L-P12: a comprehension expands inside the walk, after this
         // closure was sized against the authored arena. A cone's closure
         // bit-vector would then be too small for the materialised node ids,
@@ -4256,6 +4437,25 @@ impl Engine {
         overlay: &crate::overlay::Overlay,
     ) -> crate::overlay::OverlayApplyOutcome {
         use crate::overlay::{OverlayApplyError, OverlayApplyOutcome};
+        // RULING C20: the clock range is judged first at every evaluate
+        // entry, before demand closure construction or any budget work.
+        // The base clock is judged before the overlay clock.
+        for epoch in [base_engine.clock, overlay_engine.clock]
+            .into_iter()
+            .flatten()
+        {
+            if !crate::types::instant_in_window(epoch) {
+                return OverlayApplyOutcome {
+                    result: None,
+                    report: None,
+                    profile: None,
+                    truncated: false,
+                    diagnostics: Vec::new(),
+                    error: Some(OverlayApplyError::Eval(EvalError::ClockInvalid { epoch })),
+                    error_fallback: Some(base_module.source_name.clone()),
+                };
+            }
+        }
         let budget = base_engine.budget.resolve();
         let deadline = budget.wall_deadline();
         let wall_limit = if budget.max_wall_ms == 0 {
@@ -4772,6 +4972,17 @@ impl Engine {
             raw_diagnostics,
             capture: _,
         } = channels;
+        // L-P63 (C20): the clock range rule judges the caller's pinned
+        // instant FIRST at every evaluate entry, before desugar, the
+        // pure/capability/sandbox/reader/envelope gates, budget preflight,
+        // and the requires scan, whether or not the document reads the
+        // clock. Out-of-window is E056 invalid, never clamped and never
+        // ignored for a clockless document.
+        if let Some(epoch) = self.clock {
+            if !crate::types::instant_in_window(epoch) {
+                return Err(EvalError::ClockInvalid { epoch });
+            }
+        }
         // L-P05: purity is a structural pre-scan, so every entry point
         // (value, seeds, tree-only) refuses the same ambient inputs and
         // dead code in an unselected profile cannot hide one.
@@ -4900,6 +5111,40 @@ impl Engine {
         // never clones (the pass scans once and returns early).
         let expanded = crate::desugar::expand_if_needed(module, &budget, deadline)?;
         let module: &Module = expanded.as_ref();
+        // L-P63 scan reservation, seeded into the accountant below.
+        let mut clock_scan_reserved: u64 = 0;
+        // L-P63 step (5): the no-instant requires scan. It runs after
+        // desugar and BEFORE toposort/static budgets, so the scan's node
+        // charge is the gate that refuses an over-budget clockless
+        // document (X001); a Clock reached within budget with no instant
+        // is E056-requires at the lowest-NodeId Clock. Pre-scan gates
+        // (pure/capability/sandbox/reader/envelope/desugar) have already
+        // refused their own shapes above with no scan charge. The
+        // uncharged presence test and instant-present runs never charge.
+        if self.clock.is_none() && !self.clock_scan_precharged {
+            let limit = budget.max_nodes;
+            let mut examined: u64 = 0;
+            for (index, node) in module.arena.iter().enumerate() {
+                examined = examined.saturating_add(1);
+                if limit != UNLIMITED && examined > limit {
+                    return Err(EvalError::BudgetExceeded {
+                        kind: BudgetKind::Nodes,
+                        limit,
+                        warnings: Vec::new(),
+                        span: module.node_spans.get(&NodeId(index as u32)).cloned(),
+                        file: module.node_files.get(&NodeId(index as u32)).cloned(),
+                    });
+                }
+                if matches!(node, Node::Clock) {
+                    return Err(EvalError::ClockRequires {
+                        span: module.node_spans.get(&NodeId(index as u32)).cloned(),
+                        file: module.node_files.get(&NodeId(index as u32)).cloned(),
+                    });
+                }
+            }
+        } else if self.clock.is_none() && self.clock_scan_precharged {
+            clock_scan_reserved = self.clock_precharge;
+        }
         // L-P46 work-done contract: `nodes_total` is the arena the walk
         // analyses, which may be the desugared module (comprehensions).
         if let Some(memo) = memo.as_deref_mut() {
@@ -5149,6 +5394,14 @@ impl Engine {
         } else {
             (seed_total, Vec::new())
         };
+        // L-P63: only the Case-B precharge (a clockless run served from
+        // a clocked cache entry) rides the seed; the plain clockless
+        // scan above is metered against the node budget (X001) and
+        // seeds nothing, so `ChargeReport::total` stays the demand DP
+        // seed plus dynamic growth exactly as the report contract
+        // defines it.
+        let seed_total = seed_total.saturating_add(clock_scan_reserved);
+        let seed_report = seed_report.saturating_add(clock_scan_reserved);
         let mut account = Accountant {
             spent: seed_total,
             reported: seed_report,
@@ -5978,6 +6231,15 @@ impl Engine {
                 // Semantic tags are tool treatment only: transparent to the value.
                 Node::Semantic { inner, .. } => values.get(inner).cloned().unwrap_or(Value::Null),
 
+                // L-P63: the pinned instant. The requires scan has
+                // already refused a clockless run, so `clock` is Some on
+                // every reachable path here; the None arm is defensive
+                // and returns Null rather than inventing a wall-clock read.
+                Node::Clock => match self.clock {
+                    Some(epoch) => Value::Instant(epoch),
+                    None => Value::Null,
+                },
+
                 // Schema nodes carry types, not values: they evaluate to
                 // Null and never export (extracted from value fields at
                 // parse). Their constraint arguments evaluate normally;
@@ -6012,6 +6274,9 @@ impl Engine {
                                         Value::Float(f) => out.push_str(&f.to_string()),
                                         Value::Bool(b) => out.push_str(&b.to_string()),
                                         Value::DurationMs(ms) => out.push_str(&format!("{}ms", ms)),
+                                        Value::Instant(epoch) => out.push_str(
+                                            &crate::types::format_instant_rfc3339(*epoch),
+                                        ),
                                         Value::Quantity(n, unit) => {
                                             out.push_str(&unit.format_amount(*n))
                                         }
@@ -7881,6 +8146,7 @@ pub(crate) fn value_kind_name(v: &Value) -> String {
         Value::Table(_) => "table".into(),
         Value::Secret(_) => "secret".into(),
         Value::Blob { .. } => "blob".into(),
+        Value::Instant(_) => "instant".into(),
     }
 }
 
@@ -8574,6 +8840,59 @@ pub(crate) fn eval_binary(op: BinOp, lhs: &Value, rhs: &Value) -> Result<Value, 
         (Gt, Value::DurationMs(a), Value::DurationMs(b)) => Ok(Value::Bool(a > b)),
         (Ge, Value::DurationMs(a), Value::DurationMs(b)) => Ok(Value::Bool(a >= b)),
 
+        // L-P63 Instant arithmetic: Instant-Instant is a non-negative
+        // DurationMs; Instant +/- Duration requires a whole-second
+        // duration landing in-window; ordering is by epoch. Every other
+        // Instant combination falls through to the T001 path below.
+        (Sub, Value::Instant(a), Value::Instant(b)) => match a.checked_sub(*b) {
+            Some(diff) if diff >= 0 => match u64::try_from(diff)
+                .ok()
+                .and_then(|secs| secs.checked_mul(1000))
+            {
+                Some(ms) => Ok(Value::DurationMs(ms)),
+                None => Err("instant difference overflows the duration range".to_string()),
+            },
+            _ => Err("instant subtraction produced a negative duration".to_string()),
+        },
+        (Add, Value::Instant(a), Value::DurationMs(ms))
+        | (Sub, Value::Instant(a), Value::DurationMs(ms)) => {
+            let instant_add_duration = |epoch: i64, delta_ms: u64, subtract: bool| {
+                if !delta_ms.is_multiple_of(1000) {
+                    return Err("instant arithmetic requires a whole-second duration".to_string());
+                }
+                // u64::MAX / 1000 fits i64, but never rely on a wrapping
+                // cast: a conversion failure is an out-of-window result.
+                let delta = match i64::try_from(delta_ms / 1000) {
+                    Ok(delta) => delta,
+                    Err(_) => {
+                        return Err(
+                            "instant result is outside the admitted instant window".to_string()
+                        );
+                    }
+                };
+                let result = if subtract {
+                    epoch.checked_sub(delta)
+                } else {
+                    epoch.checked_add(delta)
+                };
+                match result {
+                    Some(value) if crate::types::instant_in_window(value) => {
+                        Ok(Value::Instant(value))
+                    }
+                    _ => Err("instant result is outside the admitted instant window".to_string()),
+                }
+            };
+            if matches!(op, Add) {
+                instant_add_duration(*a, *ms, false)
+            } else {
+                instant_add_duration(*a, *ms, true)
+            }
+        }
+        (Lt, Value::Instant(a), Value::Instant(b)) => Ok(Value::Bool(a < b)),
+        (Le, Value::Instant(a), Value::Instant(b)) => Ok(Value::Bool(a <= b)),
+        (Gt, Value::Instant(a), Value::Instant(b)) => Ok(Value::Bool(a > b)),
+        (Ge, Value::Instant(a), Value::Instant(b)) => Ok(Value::Bool(a >= b)),
+
         // Same-suffix quantity arithmetic (percent, rates, custom):
         // same-dimension add/sub/compare, scalar mul/div, same-dimension
         // division yields a bare ratio. Cross-suffix operations fall through
@@ -8677,6 +8996,7 @@ const NEGATIVE_DURATION_DIVISION: &str =
 fn dimension_label(v: &Value) -> String {
     match v {
         Value::DurationMs(_) => "time (duration)".to_string(),
+        Value::Instant(_) => "instant".to_string(),
         Value::Quantity(_, unit) => format!("quantity:{}", unit.suffix()),
         Value::Int(_) | Value::Float(_) => "scalar (number)".to_string(),
         other => value_kind_name(other),
@@ -8897,6 +9217,7 @@ fn value_eq(a: &Value, b: &Value) -> bool {
             (Value::Float(x), Value::Float(y)) if x == y => {}
             (Value::String(x), Value::String(y)) if x == y => {}
             (Value::DurationMs(x), Value::DurationMs(y)) if x == y => {}
+            (Value::Instant(x), Value::Instant(y)) if x == y => {}
             (Value::Quantity(x, ux), Value::Quantity(y, uy)) if x == y && ux == uy => {}
             (Value::Array(x), Value::Array(y)) => {
                 if x.len() != y.len() {

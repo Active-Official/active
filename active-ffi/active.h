@@ -71,6 +71,12 @@ extern "C" {
 #define ACTIVE_ERR_CAPABILITY_DENIED 17
 
 /**
+ * L-P63: a `clock.now` read had no caller-declared instant, or the
+ * declared instant was outside the admitted window (E056).
+ */
+#define ACTIVE_ERR_CLOCK_REFUSED 18
+
+/**
  * Owned diagnostic set from check/eval (F-013). Empty means clean.
  */
 typedef struct ActiveDiagnosticSet ActiveDiagnosticSet;
@@ -115,10 +121,17 @@ typedef void (*ActiveBufferFreeFn)(void*);
  * C layout of the parse options struct (docs/FFI.md section 2, LANG-G-008).
  * Field zero is the size word; `trusted` is 0 (tighten-only, default) or 1
  * (trusted mode). Any other value fails closed with `BAD_ARGUMENT`.
+ * L-P63 widens the struct from 8 to 24 bytes (align 8): `clock_present`
+ * (0 or 1) at offset 8, four padding bytes 12..16, and `clock_epoch_s`
+ * (i64) at offset 16 carry the caller-declared evaluation instant. The
+ * size word accepts 8 (legacy layout, bytes past 8 never read) or 24
+ * (both clock fields read); any other value is `BAD_ARGUMENT`.
  */
 typedef struct ActiveOptions {
   uint32_t struct_size;
   uint32_t trusted;
+  uint32_t clock_present;
+  int64_t clock_epoch_s;
 } ActiveOptions;
 
 /**
@@ -448,7 +461,8 @@ char *active_value_project(const struct ActiveValue *value, const char *path, ui
 /**
  * Coarse type code (F-015): 0 null, 1 bool, 2 int, 3 float, 4 string,
  * 5 duration, 6 quantity, 7 array, 8 table, 9 secret, 10 blob
- * (identity; additive tag, existing codes unchanged); u32::MAX on null.
+ * (identity; additive tag, existing codes unchanged), 11 instant
+ * (L-P63; additive tag); u32::MAX on null.
  * # Safety
  *
  * The value must be a live handle; null yields `u32::MAX` without

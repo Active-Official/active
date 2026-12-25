@@ -10,9 +10,109 @@ const assert = require("assert");
 const ROOT = __dirname + "/..";
 const SHIM = require("./js/active-shim.js");
 
+// L-P63: the full TOML integer grammar (decimal with underscores and an
+// optional sign, 0x/0o/0b prefixes without a sign). Returns null when the
+// token is not a TOML integer.
+function parseTomlInteger(raw) {
+	let text = raw.trim();
+	if (text === "") return null;
+	let negative = false;
+	let signed = false;
+	if (text[0] === "+" || text[0] === "-") {
+		signed = true;
+		negative = text[0] === "-";
+		text = text.slice(1);
+	}
+	let base = 10;
+	let digits = text;
+	let prefixed = false;
+	if (/^0[xX]/.test(text)) {
+		base = 16;
+		digits = text.slice(2);
+		prefixed = true;
+	} else if (/^0[oO]/.test(text)) {
+		base = 8;
+		digits = text.slice(2);
+		prefixed = true;
+	} else if (/^0[bB]/.test(text)) {
+		base = 2;
+		digits = text.slice(2);
+		prefixed = true;
+	}
+	// TOML: 0x/0o/0b forms take no sign at all.
+	if (prefixed && signed) return null;
+	if (digits.length === 0) return null;
+	if (digits.startsWith("_") || digits.endsWith("_") || digits.includes("__")) {
+		return null;
+	}
+	const clean = digits.replace(/_/g, "");
+	if (clean.length === 0) return null;
+	const pattern =
+		base === 16
+			? /^[0-9A-Fa-f]+$/
+			: base === 8
+				? /^[0-7]+$/
+				: base === 2
+					? /^[01]+$/
+					: /^[0-9]+$/;
+	if (!pattern.test(clean)) return null;
+	if (base === 10 && clean.length > 1 && clean[0] === "0") return null;
+	let value;
+	try {
+		if (base === 16) value = BigInt("0x" + clean);
+		else if (base === 8) value = BigInt("0o" + clean);
+		else if (base === 2) value = BigInt("0b" + clean);
+		else value = BigInt(clean);
+	} catch (e) {
+		return null;
+	}
+	if (negative) value = -value;
+	const min = -62135596800n;
+	const max = 253402300799n;
+	if (value < min || value > max) return { outOfWindow: true };
+	return { value: Number(value) };
+}
+
+const CLOCK_MIN = -62135596800;
+const CLOCK_MAX = 253402300799;
+
+function parseRfc3339(text) {
+	// Strict uppercase UTC seconds: YYYY-MM-DDTHH:MM:SSZ, leap-aware.
+	if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(text)) return null;
+	const year = Number(text.slice(0, 4));
+	if (year < 1 || year > 9999) return null;
+	const month = Number(text.slice(5, 7));
+	const day = Number(text.slice(8, 10));
+	const hour = Number(text.slice(11, 13));
+	const minute = Number(text.slice(14, 16));
+	const second = Number(text.slice(17, 19));
+	if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+		return null;
+	}
+	const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+	const maxDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][
+		month - 1
+	];
+	if (day < 1 || day > maxDay) return null;
+	// setUTCFullYear does not remap years 0-99 the way Date.UTC does, so
+	// 0001-01-01T00:00:00Z (the window minimum) is admitted, not rejected.
+	const date = new Date(0);
+	date.setUTCFullYear(year, month - 1, day);
+	date.setUTCHours(hour, minute, second, 0);
+	if (
+		date.getUTCFullYear() !== year ||
+		date.getUTCMonth() !== month - 1 ||
+		date.getUTCDate() !== day
+	) {
+		return null;
+	}
+	return date.getTime() / 1000;
+}
+
 function parseManifest(text) {
 	const cases = [];
 	const pins = {};
+	const pinEntries = [];
 	let cur = null;
 	let section = null;
 	for (const line of text.split("\n")) {
@@ -30,15 +130,102 @@ function parseManifest(text) {
 			} else if (t === "[[pins]]") {
 				cur = {};
 				section = "pin";
+				pinEntries.push(cur);
 			}
 			continue;
 		}
-		const m = t.match(/^(\w+)\s*=\s*"(.*)"$/);
-		if (m && cur) cur[m[1]] = m[2];
-		if (section === "pin" && cur && cur.id && cur.reason)
-			pins[cur.id] = cur.reason;
+		if (!cur || !t || t.startsWith("#")) continue;
+		const eq = t.indexOf("=");
+		if (eq < 0) continue;
+		const key = t.slice(0, eq).trim();
+		const rawValue = t.slice(eq + 1).trim();
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+		let value;
+		if (rawValue.startsWith('"') && rawValue.endsWith('"')) {
+			try {
+				value = JSON.parse(rawValue);
+			} catch (e) {
+				value = rawValue.slice(1, -1);
+			}
+		} else {
+			const parsed = parseTomlInteger(rawValue);
+			if (parsed && parsed.outOfWindow) {
+				if (key === "at" && section === "case") {
+					throw new Error(
+						`manifest at epoch for case '${cur.id || "?"}' is outside the admitted window`,
+					);
+				}
+				throw new Error(
+					`manifest integer for '${key}' is outside the admitted window`,
+				);
+			}
+			if (parsed) {
+				value = parsed.value;
+			} else {
+				if (key === "at" && section === "case") {
+					throw new Error(
+						`manifest at for case '${cur.id || "?"}' must be an RFC-3339 string or a TOML integer`,
+					);
+				}
+				value = rawValue;
+			}
+		}
+		if (section === "case" && key === "at") {
+			if (Object.hasOwn(cur, "at")) {
+				throw new Error("manifest duplicate at key in one case");
+			}
+			if (typeof value === "string") {
+				const epoch = parseRfc3339(value);
+				if (epoch === null) {
+					throw new Error(
+						`manifest at string for case '${cur.id || "?"}' must be RFC-3339 YYYY-MM-DDTHH:MM:SSZ`,
+					);
+				}
+				if (epoch < CLOCK_MIN || epoch > CLOCK_MAX) {
+					throw new Error(
+						`manifest at for case '${cur.id || "?"}' is outside the admitted window`,
+					);
+				}
+				cur.at = epoch;
+			} else if (typeof value === "number") {
+				if (value < CLOCK_MIN || value > CLOCK_MAX) {
+					throw new Error(
+						`manifest at for case '${cur.id || "?"}' is outside the admitted window`,
+					);
+				}
+				cur.at = value;
+			} else {
+				throw new Error(
+					`manifest at for case '${cur.id || "?"}' must be an RFC-3339 string or a TOML integer`,
+				);
+			}
+			continue;
+		}
+		if (section === "pin") {
+			cur[key] = value;
+		} else {
+			cur[key] = value;
+		}
+		if (section === "pin" && cur.id && cur.reason) {
+			pins[cur.id] = cur;
+		}
 	}
-	return { cases, pins };
+	// Every [[pins]] entry is validated, including one missing an id or
+	// reason (it must not smuggle a bogus runner past the load gate).
+	for (const pin of pinEntries) {
+		if (pin.runner !== undefined && pin.runner !== "oracle") {
+			throw new Error(
+				`manifest [[pins]] runner must be "oracle" when present, got ${JSON.stringify(pin.runner)}`,
+			);
+		}
+	}
+	// Scoped pins (runner = "oracle") are honoured only by the Python
+	// oracle; this runner honours unscoped pins only.
+	const unscoped = {};
+	for (const [id, pin] of Object.entries(pins)) {
+		if (pin.runner === undefined) unscoped[id] = pin.reason;
+	}
+	return { cases, pins: unscoped };
 }
 
 // A green wasm run must execute at least one case and account for every
@@ -208,6 +395,30 @@ function selfCheck() {
 		"pinned",
 		"a pin after a bundle still binds its case",
 	);
+	// L-P63 at/pin grammar: year 0001 is the window minimum, a signed
+	// prefixed integer is not a TOML integer, and a bogus runner is
+	// rejected even when the pin carries no reason.
+	const yearOne = parseManifest(
+		'[[cases]]\nid = "a"\nfile = "a.active"\nkind = "clean"\nat = "0001-01-01T00:00:00Z"\n',
+	);
+	assert.strictEqual(
+		yearOne.cases[0].at,
+		-62135596800,
+		"year 0001 is the window minimum",
+	);
+	assert.throws(
+		() =>
+			parseManifest(
+				'[[cases]]\nid = "a"\nfile = "a.active"\nkind = "clean"\nat = +0x10\n',
+			),
+		/must be an RFC-3339 string or a TOML integer/,
+		"a signed prefixed integer is not a TOML integer",
+	);
+	assert.throws(
+		() => parseManifest('[[pins]]\nid = "a"\nrunner = "bogus"\n'),
+		/runner must be "oracle"/,
+		"a bogus runner fails even without a reason",
+	);
 	assert.strictEqual(
 		tallyVerdict(0, 3, 3),
 		false,
@@ -226,9 +437,15 @@ async function main() {
 	const wasmPath =
 		process.argv[2] ||
 		ROOT + "/target/wasm32-unknown-unknown/release/active_wasm.wasm";
-	const manifest = parseManifest(
-		fs.readFileSync(ROOT + "/conformance/manifest.toml", "utf8"),
-	);
+	let manifest;
+	try {
+		manifest = parseManifest(
+			fs.readFileSync(ROOT + "/conformance/manifest.toml", "utf8"),
+		);
+	} catch (e) {
+		console.error("WASM-CONF-FAIL: manifest: " + e.message);
+		process.exit(1);
+	}
 	const bytes = fs.readFileSync(wasmPath);
 	const api = await SHIM.load(
 		bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
@@ -262,7 +479,14 @@ async function main() {
 			continue;
 		}
 		const src = fs.readFileSync(path.join(ROOT, "conformance", c.file), "utf8");
-		const r = api.evaluate(src);
+		// L-P63: a manifest `at` (epoch integer or RFC-3339 string)
+		// declares the evaluation instant for this case.
+		let r;
+		if (c.at !== undefined) {
+			r = api.evaluateWithOptions(src, { clockEpochS: c.at });
+		} else {
+			r = api.evaluate(src);
+		}
 		const expectedPath = path.join(
 			ROOT,
 			"conformance/expected",

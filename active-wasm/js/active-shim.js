@@ -93,10 +93,12 @@
 			return new TextEncoder().encode(input);
 		}
 
-		function evaluateWith(input, exportName, budgetJson) {
+		function evaluateWith(input, exportName, budgetJson, optionsJson) {
 			const src = encodeInput(input);
 			const budgetBytes =
 				budgetJson === undefined ? null : encodeInput(String(budgetJson));
+			const optionsBytes =
+				optionsJson === undefined ? null : encodeInput(String(optionsJson));
 			const sp = ex.active_alloc(src.length);
 			// A request over the 64 MiB transport cap returns null; without
 			// this check `mem().set` would clobber the zero page and the
@@ -106,6 +108,7 @@
 			}
 			let slot = 0;
 			let bp = 0;
+			let op = 0;
 			let out = 0;
 			let n = 0;
 			try {
@@ -120,6 +123,13 @@
 					}
 					mem().set(budgetBytes, bp);
 				}
+				if (optionsBytes) {
+					op = ex.active_alloc(optionsBytes.length);
+					if (!op) {
+						throw new Error("active-wasm: options allocation failed");
+					}
+					mem().set(optionsBytes, op);
+				}
 				slot = ex.active_alloc(4);
 				if (!slot) {
 					throw new Error("active-wasm: envelope length allocation failed");
@@ -128,9 +138,11 @@
 				if (typeof run !== "function") {
 					throw new Error(`active-wasm: module does not export ${exportName}`);
 				}
-				out = budgetBytes
-					? run(sp, src.length, bp, budgetBytes.length, slot)
-					: run(sp, src.length, slot);
+				out = optionsBytes
+					? run(sp, src.length, op, optionsBytes.length, slot)
+					: budgetBytes
+						? run(sp, src.length, bp, budgetBytes.length, slot)
+						: run(sp, src.length, slot);
 				if (!out) {
 					throw new Error("active-wasm: evaluation returned no envelope");
 				}
@@ -161,6 +173,7 @@
 			} finally {
 				if (out) ex.active_free(out, n);
 				if (slot) ex.active_free(slot, 4);
+				if (op) ex.active_free(op, optionsBytes.length);
 				if (bp) ex.active_free(bp, budgetBytes.length);
 				ex.active_free(sp, src.length);
 			}
@@ -171,12 +184,93 @@
 		}
 
 		/**
+		 * L-P63: evaluate with the options object `{clockEpochS, budget}`.
+		 * Own enumerable string keys must be a subset of
+		 * `{clockEpochS, budget}`; any other own enumerable key throws
+		 * TypeError before allocation (inherited, non-enumerable, and
+		 * symbol keys are ignored, matching Module overload row (6)).
+		 * `clockEpochS` is the caller-declared instant in epoch seconds (a
+		 * safe integer in [-62135596800, 253402300799]); `undefined` means
+		 * absent (no clock, accepted exactly as omitting the key); `null`
+		 * throws TypeError before allocation. A module built before the
+		 * export throws instead of silently dropping the clock.
+		 */
+		function evaluateWithOptions(input, options) {
+			if (typeof ex.active_eval_json_options !== "function") {
+				throw new Error(
+					"active-wasm: deterministic clock requires a module built with L-P63 (active_eval_json_options)",
+				);
+			}
+			const opts = options === undefined || options === null ? {} : options;
+			if (typeof opts !== "object" || Array.isArray(opts)) {
+				throw new TypeError("active-wasm: options must be an object");
+			}
+			// BUD RULING: own enumerable string keys must be a subset of
+			// {clockEpochS, budget}; any other own enumerable key is
+			// TypeError before allocation (inherited, non-enumerable, and
+			// symbol keys are ignored, matching Module overload row (6)).
+			for (const key of Object.keys(opts)) {
+				if (key !== "clockEpochS" && key !== "budget") {
+					throw new TypeError(
+						`active-wasm: unknown options key \`${key}\` (only clockEpochS and budget are admitted)`,
+					);
+				}
+			}
+			const core = {};
+			// Recognition and values judge own enumerable string keys only:
+			// inherited and non-enumerable properties are ignored and never
+			// honoured, matching the Module overload table.
+			const ownEnumerable = (key) =>
+				Object.prototype.propertyIsEnumerable.call(opts, key);
+			const clock = ownEnumerable("clockEpochS") ? opts.clockEpochS : undefined;
+			if (clock !== undefined) {
+				if (
+					typeof clock !== "number" ||
+					!Number.isSafeInteger(clock) ||
+					clock < -62135596800 ||
+					clock > 253402300799
+				) {
+					throw new TypeError(
+						"active-wasm: clockEpochS must be a safe integer in [-62135596800, 253402300799]",
+					);
+				}
+				core.clock_epoch_s = clock;
+			}
+			const budget = ownEnumerable("budget") ? opts.budget : undefined;
+			if (budget !== undefined) {
+				core.budget = budget;
+			}
+			const payload = JSON.stringify(core);
+			return evaluateWith(
+				input,
+				"active_eval_json_options",
+				undefined,
+				payload,
+			);
+		}
+
+		/**
 		 * Evaluate with a host budget object (or a JSON string). The
 		 * module refuses an unknown field, a negative value, or a
 		 * non-integer with a BAD_ARGUMENT envelope; a module built before
 		 * the export throws instead of silently using the defaults.
+		 * L-P63: an own `clockEpochS` key (even `clockEpochS: undefined`)
+		 * throws TypeError before allocation. A string budget is passed
+		 * through raw, never JS-parsed, and reaches the core BAD_ARGUMENT
+		 * path unchanged.
 		 */
 		function evaluateWithBudget(input, budget) {
+			// L-P63: the budget surface takes no clock; a clockEpochS key
+			// is refused here instead of being forwarded or dropped.
+			if (
+				budget !== null &&
+				budget !== undefined &&
+				Object.hasOwn(budget, "clockEpochS")
+			) {
+				throw new TypeError(
+					"active-wasm: evaluateWithBudget takes no clockEpochS; use evaluateWithOptions",
+				);
+			}
 			const payload =
 				typeof budget === "string" ? budget : JSON.stringify(budget);
 			return evaluateWith(input, "active_eval_json_budget", payload);
@@ -308,6 +402,7 @@
 
 		const api = Object.freeze({
 			evaluate,
+			evaluateWithOptions,
 			evaluateWithBudget,
 			evaluatePure,
 			evaluateSandboxed,

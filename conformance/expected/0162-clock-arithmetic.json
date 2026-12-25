@@ -1,0 +1,22 @@
+{
+  "t0": {
+    "$active.instant": {
+      "epoch_s": 1796688000
+    }
+  },
+  "t1": {
+    "$active.instant": {
+      "epoch_s": 1796688060
+    }
+  },
+  "t2": {
+    "$active.instant": {
+      "epoch_s": 1796688030
+    }
+  },
+  "diff": {
+    "$active.duration": {
+      "ms": 60000
+    }
+  }
+}

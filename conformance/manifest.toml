@@ -1108,6 +1108,36 @@ file = "cases/0150-match-secret-scrutinee.active"
 kind = "refused"
 
 
+[[cases]]
+id = "0161-clock-read"
+file = "cases/0161-clock-read.active"
+kind = "clean"
+at = "2026-12-08T00:00:00Z"
+
+[[cases]]
+id = "0162-clock-arithmetic"
+file = "cases/0162-clock-arithmetic.active"
+kind = "clean"
+at = "2026-12-08T00:00:00Z"
+
+[[cases]]
+id = "0163-clock-errors"
+file = "cases/0163-clock-errors.active"
+kind = "refused"
+
+[[cases]]
+id = "0164-clock-schema"
+file = "cases/0164-clock-schema.active"
+kind = "refused"
+at = "2026-12-08T00:00:00Z"
+
+[[cases]]
+id = "0165-clock-out-of-window"
+file = "cases/0165-clock-out-of-window.active"
+kind = "refused"
+at = "9999-12-31T23:59:59Z"
+
+
 [[bundles]]
 id = "0151-merge-three"
 surface = "crdt"
@@ -1177,3 +1207,31 @@ surface = "state"
 file = "state/0160-rollback-state.statecase"
 kind = "clean"
 harness = "state"
+
+# L-P63: the Python oracle is not an at runner in Item 12, so the four
+# at-cases carry oracle-scoped pins; 0163 has no at and is scoped-pinned
+# because the oracle does not parse clock.now to E056-requires.
+[[pins]]
+id = "0161-clock-read"
+reason = "python oracle is not an at runner in Item 12"
+runner = "oracle"
+
+[[pins]]
+id = "0162-clock-arithmetic"
+reason = "python oracle is not an at runner in Item 12"
+runner = "oracle"
+
+[[pins]]
+id = "0163-clock-errors"
+reason = "python oracle does not parse clock.now to E056-requires"
+runner = "oracle"
+
+[[pins]]
+id = "0164-clock-schema"
+reason = "python oracle is not an at runner in Item 12"
+runner = "oracle"
+
+[[pins]]
+id = "0165-clock-out-of-window"
+reason = "python oracle is not an at runner in Item 12"
+runner = "oracle"

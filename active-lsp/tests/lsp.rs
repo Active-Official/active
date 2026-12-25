@@ -24,6 +24,329 @@ fn no_lookup() -> impl Fn(&str) -> Option<String> {
 // Hover.
 // ------------------------------------------------------------------
 
+// L-P63: the LSP declares no clock channel (no initialize option, no
+// later request field is honoured). Gate 0 recorded the live behaviours
+// SEPARATELY: (a) initialize/initializationOptions carrying a clock
+// member is IGNORED (the live initialize parses InitializeParams with
+// serde defaults, so unknown fields are dropped, never refused); (b) a
+// later request or notification carrying a clock member is IGNORED by
+// each method's live unknown-field behaviour. Neither is honoured,
+// stored, or forwarded to an engine, and a clock.now document is
+// E056-requires either way. Pinned by these two named tests.
+#[test]
+fn lsp_clock_member_initialize_gate0_behaviour() {
+    let (_uri, path) = temp_fixture("lspclockinit.active", "a = clock.now\n");
+    let file_uri = lsp_types::Url::from_file_path(&path).expect("file uri");
+    let uri = file_uri.to_string();
+    let mut server = Framed::spawn();
+    // Arm (a): a clock member at params.clock and inside
+    // params.initializationOptions is ignored (accepted, never refused).
+    let init = server.request(
+        "initialize",
+        serde_json::json!({
+            "processId": null,
+            "capabilities": {},
+            "clock": 1796688000,
+            "initializationOptions": {
+                "clock": 1796688000,
+                "clock_s": 1796688000,
+            },
+        }),
+    );
+    assert!(
+        init.get("result").is_some() && init.get("error").is_none(),
+        "initialize ignores the clock member: {init}"
+    );
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#params-clock ignored");
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#initialization-options-clock ignored");
+    server.notify("initialized", serde_json::json!({"clock": 1796688000}));
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({
+            "clock": 1796688000,
+            "textDocument": {
+                "uri": uri,
+                "languageId": "active",
+                "version": 1,
+                "text": "a = clock.now\n",
+                "clock": 1796688000,
+            },
+        }),
+    );
+    // A clock.now document is E056-requires either way.
+    let published = server.recv_notification("textDocument/publishDiagnostics");
+    let diags = published["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert!(
+        diags.iter().any(|d| d["code"] == "E056"),
+        "clock.now publishes E056: {published}"
+    );
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#clock-now-e056 ok");
+    // C21 LSP arms (folded sub-cases of this host): completion offers
+    // Instant as a schema type and `now` after `clock.`; hover kind is
+    // Instant with no value epoch; E056 unknown-member surfaces verbatim.
+    let schema_doc = open_untitled("clockschema", "schema = { t = Ins }\nt = 1\n");
+    let labels: Vec<String> = analysis::completion_at(&schema_doc, 0, 18)
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert!(labels.iter().any(|label| label == "Instant"), "{labels:?}");
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#completion-schema-instant ok");
+    let clock_doc = open_untitled("clockmember", "a = clock.n\n");
+    let labels: Vec<String> = analysis::completion_at(&clock_doc, 0, 11)
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert!(labels.iter().any(|label| label == "now"), "{labels:?}");
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#completion-clock-now ok");
+    let unknown = open_untitled("clockunknown", "a = clock.foo\n");
+    let diags = analysis::diagnostics_for(&unknown);
+    assert!(
+        diags.iter().any(|d| {
+            matches!(&d.code, Some(lsp_types::NumberOrString::String(code)) if code == "E056")
+                && d.message
+                    .contains("unknown clock member 'foo' (only 'now' is admitted)")
+        }),
+        "{diags:?}"
+    );
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#diagnostic-e056-unknown-member ok");
+    let schema_hover_doc = open_untitled("clockschemahover", "schema = { t = Instant }\nt = 1\n");
+    let hover = analysis::hover_at(&schema_hover_doc, 0, 12).expect("hover on schema field");
+    let lsp_types::HoverContents::Markup(content) = hover.contents else {
+        panic!("markup expected");
+    };
+    assert!(content.value.contains("Instant"), "{}", content.value);
+    eprintln!("lsp_clock_member_initialize_gate0_behaviour#hover-instant-kind ok");
+    server.shutdown();
+}
+
+#[test]
+fn lsp_clock_member_later_request_gate0_behaviour() {
+    // The table covers every enumerated method; each method's
+    // ignored-or-refused outcome is recorded and asserted separately
+    // (one method's outcome is never inferred from another's).
+    let (_uri, path) = temp_fixture("lspclocklater.active", "port = 8080\n");
+    let file_uri = lsp_types::Url::from_file_path(&path).expect("file uri");
+    let uri = file_uri.to_string();
+    let mut server = Framed::spawn();
+    let init = server.request(
+        "initialize",
+        serde_json::json!({"processId": null, "capabilities": {}}),
+    );
+    assert!(init.get("result").is_some(), "{init}");
+    server.notify("initialized", serde_json::json!({}));
+
+    // Notifications: didOpen/didChange/didSave/didClose with the clock
+    // member at params top level and inside params.textDocument. Each
+    // is ignored; a follow-up request proves the server is still alive.
+    let alive = |server: &mut Framed, label: &str| {
+        let reply = server.request("active/capability", serde_json::json!({}));
+        assert!(
+            reply.get("result").is_some() && reply.get("error").is_none(),
+            "{label}: server must stay alive after an ignored clock member: {reply}"
+        );
+    };
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({
+            "clock": 1796688000,
+            "textDocument": {
+                "uri": uri,
+                "languageId": "active",
+                "version": 1,
+                "text": "port = 8080\n",
+                "clock": 1796688000,
+            },
+        }),
+    );
+    let _ = server.recv_notification("textDocument/publishDiagnostics");
+    alive(&mut server, "textDocument/didOpen");
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#textDocument/didOpen ignored");
+
+    server.notify(
+        "textDocument/didChange",
+        serde_json::json!({
+            "clock": 1796688000,
+            "textDocument": {"uri": uri, "version": 2, "clock": 1796688000},
+            "contentChanges": [{"text": "port = 8081\n"}],
+        }),
+    );
+    let _ = server.recv_notification("textDocument/publishDiagnostics");
+    alive(&mut server, "textDocument/didChange");
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#textDocument/didChange ignored");
+
+    server.notify(
+        "textDocument/didSave",
+        serde_json::json!({
+            "clock": 1796688000,
+            "textDocument": {"uri": uri, "clock": 1796688000},
+            "text": "port = 8081\n",
+        }),
+    );
+    alive(&mut server, "textDocument/didSave");
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#textDocument/didSave ignored");
+
+    server.notify(
+        "textDocument/didClose",
+        serde_json::json!({
+            "clock": 1796688000,
+            "textDocument": {"uri": uri, "clock": 1796688000},
+        }),
+    );
+    alive(&mut server, "textDocument/didClose");
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#textDocument/didClose ignored");
+
+    // Re-open the document for the request table.
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "active",
+                "version": 3,
+                "text": "port = 8080\n",
+            },
+        }),
+    );
+    let _ = server.recv_notification("textDocument/publishDiagnostics");
+
+    let position = serde_json::json!({"line": 0, "character": 1});
+    let range = serde_json::json!({
+        "start": {"line": 0, "character": 0},
+        "end": {"line": 1, "character": 0},
+    });
+    let doc_ref = serde_json::json!({"uri": uri});
+    let requests: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "textDocument/hover",
+            serde_json::json!({"textDocument": doc_ref, "position": position}),
+        ),
+        (
+            "textDocument/definition",
+            serde_json::json!({"textDocument": doc_ref, "position": position}),
+        ),
+        (
+            "textDocument/references",
+            serde_json::json!({
+                "textDocument": doc_ref,
+                "position": position,
+                "context": {"includeDeclaration": true},
+            }),
+        ),
+        (
+            "textDocument/rename",
+            serde_json::json!({
+                "textDocument": doc_ref,
+                "position": position,
+                "newName": "renamed",
+            }),
+        ),
+        (
+            "textDocument/semanticTokens/full",
+            serde_json::json!({"textDocument": doc_ref}),
+        ),
+        (
+            "textDocument/completion",
+            serde_json::json!({"textDocument": doc_ref, "position": position}),
+        ),
+        (
+            "textDocument/inlayHint",
+            serde_json::json!({"textDocument": doc_ref, "range": range}),
+        ),
+        (
+            "textDocument/codeAction",
+            serde_json::json!({
+                "textDocument": doc_ref,
+                "range": range,
+                "context": {"diagnostics": []},
+            }),
+        ),
+        (
+            "textDocument/formatting",
+            serde_json::json!({
+                "textDocument": doc_ref,
+                "options": {"tabSize": 2, "insertSpaces": true},
+            }),
+        ),
+        (
+            "textDocument/rangeFormatting",
+            serde_json::json!({
+                "textDocument": doc_ref,
+                "range": range,
+                "options": {"tabSize": 2, "insertSpaces": true},
+            }),
+        ),
+        (
+            "textDocument/documentSymbol",
+            serde_json::json!({"textDocument": doc_ref}),
+        ),
+        ("workspace/symbol", serde_json::json!({"query": ""})),
+        ("active/graph", serde_json::json!({"textDocument": doc_ref})),
+        (
+            "active/impact",
+            serde_json::json!({"textDocument": doc_ref, "position": position}),
+        ),
+        (
+            "active/why",
+            serde_json::json!({"textDocument": doc_ref, "position": position}),
+        ),
+        ("active/capability", serde_json::json!({})),
+        (
+            "active/analysis",
+            serde_json::json!({"textDocument": doc_ref}),
+        ),
+        (
+            "active/explain",
+            serde_json::json!({"textDocument": doc_ref}),
+        ),
+        (
+            "active/debug/steps",
+            serde_json::json!({"textDocument": doc_ref}),
+        ),
+    ];
+    for (method, mut params) in requests {
+        params["clock"] = serde_json::json!(1796688000);
+        let reply = server.request(method, params);
+        assert!(
+            reply.get("result").is_some() && reply.get("error").is_none(),
+            "{method}: clock member must be ignored: {reply}"
+        );
+        eprintln!("lsp_clock_member_later_request_gate0_behaviour#{method} ignored");
+    }
+    // An unknown method keeps its live unsupported-method refusal.
+    let reply = server.request(
+        "workspace/unknownMethod",
+        serde_json::json!({"clock": 1796688000}),
+    );
+    assert_eq!(reply["error"]["code"], -32601, "{reply}");
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#unknown-method refused(-32601)");
+    // The shutdown request carries the clock at params top level; it is
+    // ignored and the shutdown reply is the normal null result.
+    let id = server.next_id;
+    server.next_id += 1;
+    server.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "shutdown",
+            "params": {"clock": 1796688000},
+        })
+        .to_string(),
+    );
+    let reply = server.recv();
+    assert_eq!(reply.get("id"), Some(&serde_json::json!(id)), "{reply}");
+    assert!(
+        reply.get("error").is_none(),
+        "shutdown ignores the clock member: {reply}"
+    );
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#shutdown ignored");
+    // exit carries the clock too; the lifecycle completes normally.
+    server.notify("exit", serde_json::json!({"clock": 1796688000}));
+    let _ = server.child.wait();
+    eprintln!("lsp_clock_member_later_request_gate0_behaviour#exit ignored");
+}
+
 #[test]
 fn hover_shows_type_value_origin_and_intent() {
     let doc = open_untitled(

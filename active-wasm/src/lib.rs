@@ -383,6 +383,16 @@ fn eval_inner_full(
     caps: Option<&str>,
     budget: Option<active_core::Budget>,
 ) -> String {
+    eval_inner_clock(source, pure, caps, budget, None)
+}
+
+fn eval_inner_clock(
+    source: &str,
+    pure: bool,
+    caps: Option<&str>,
+    budget: Option<active_core::Budget>,
+    clock: Option<i64>,
+) -> String {
     let module = match parse(source, "wasm") {
         Ok(m) => m,
         Err(diags) => {
@@ -397,6 +407,10 @@ fn eval_inner_full(
     // which aborts on wasm32-unknown-unknown. Hosts resolve env before
     // calling in (same rule as the FFI boundary).
     let mut engine = Engine::hermetic().with_pure(pure);
+    // L-P63: the caller-declared instant from `active_eval_json_options`
+    // (already window-validated by the options parser); none means a
+    // `clock.now` read is E056.
+    engine.clock = clock;
     if let Some(budget) = budget {
         // Already resolved by `budget_from_json`; the engine's own
         // resolution is idempotent, but assigning the resolved value keeps
@@ -1074,6 +1088,329 @@ mod abi_guard_tests {
 
         active_free(src, text.len());
     }
+    // ---- L-P63 (C15): active_eval_json_options contract ----
+    fn call_options_raw(
+        source: &[u8],
+        options: Option<&[u8]>,
+        out_len: *mut usize,
+    ) -> (*mut u8, usize) {
+        let src = active_alloc(source.len().max(1));
+        assert!(!src.is_null());
+        if !source.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(source.as_ptr(), src, source.len());
+            }
+        }
+        let opt_ptr = match options {
+            Some(bytes) => {
+                let p = active_alloc(bytes.len().max(1));
+                assert!(!p.is_null());
+                if !bytes.is_empty() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                    }
+                }
+                p
+            }
+            None => std::ptr::null_mut(),
+        };
+        let out = unsafe {
+            active_eval_json_options(
+                src,
+                source.len(),
+                opt_ptr,
+                options.map(<[u8]>::len).unwrap_or(0),
+                out_len,
+            )
+        };
+        let len = if out.is_null() || out_len.is_null() {
+            0
+        } else {
+            unsafe { *out_len }
+        };
+        // Free the inputs after the call; the envelope (if any) stays live.
+        active_free(src, source.len().max(1));
+        if !opt_ptr.is_null() {
+            active_free(opt_ptr, options.map(<[u8]>::len).unwrap_or(1).max(1));
+        }
+        (out, len)
+    }
+
+    fn call_options(source: &str, options: Option<&str>) -> serde_json::Value {
+        let slot = out_slot();
+        let (out, len) = call_options_raw(source.as_bytes(), options.map(str::as_bytes), slot);
+        assert!(!out.is_null(), "options call must return an envelope");
+        let text = read_envelope(out, len);
+        active_free(out, len);
+        free_out_slot(slot);
+        serde_json::from_str(&text).expect("envelope is JSON")
+    }
+
+    fn bad_argument(envelope: &serde_json::Value, needle: &str) {
+        assert_eq!(envelope["ok"], serde_json::json!(false), "{envelope}");
+        let diagnostics = envelope["diagnostics"]
+            .as_str()
+            .expect("diagnostics string");
+        assert!(
+            diagnostics.contains("[BAD_ARGUMENT]") && diagnostics.contains(needle),
+            "{envelope}"
+        );
+        let item_message = envelope["items"][0]["message"]
+            .as_str()
+            .expect("item message");
+        assert!(item_message.contains(needle), "{envelope}");
+    }
+
+    #[test]
+    fn wasm_options_export_contract() {
+        // clock_epoch_s in window supplies clock.now.
+        let ok = call_options("a = clock.now\n", Some(r#"{"clock_epoch_s":1796688000}"#));
+        assert_eq!(ok["ok"], serde_json::json!(true), "{ok}");
+        assert_eq!(ok["json"]["a"]["$active.instant"]["epoch_s"], 1796688000);
+        eprintln!("clock_gate_precedence_matrix#wasm-options-clock ok");
+        // clock_epoch_s null = no clock; clock.now refuses E056.
+        let none = call_options("a = clock.now\n", Some(r#"{"clock_epoch_s":null}"#));
+        assert_eq!(none["ok"], serde_json::json!(false), "{none}");
+        assert!(
+            none["diagnostics"].as_str().unwrap().contains("E056"),
+            "{none}"
+        );
+        eprintln!("clock_gate_precedence_matrix#wasm-options-null-clock ok");
+        // Empty options (len 0, null ptr) = no clock, default budget.
+        let slot = out_slot();
+        let (out, len) = call_options_raw(b"a = 1\n", None, slot);
+        assert!(!out.is_null());
+        let text = read_envelope(out, len);
+        let empty: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(empty["ok"], serde_json::json!(true), "{empty}");
+        active_free(out, len);
+        free_out_slot(slot);
+        eprintln!("clock_gate_precedence_matrix#wasm-options-empty ok");
+        // options_len > 0 with a null pointer.
+        let slot = out_slot();
+        let src = active_alloc(6);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"a = 1\n".as_ptr(), src, 6);
+        }
+        let out = unsafe { active_eval_json_options(src, 6, std::ptr::null(), 5, slot) };
+        assert!(!out.is_null());
+        let text = read_envelope(out, unsafe { *slot });
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert!(
+            text.contains("ABI") && text.contains("null options pointer"),
+            "{parsed}"
+        );
+        active_free(out, unsafe { *slot });
+        free_out_slot(slot);
+        active_free(src, 6);
+        eprintln!("clock_gate_precedence_matrix#wasm-options-null-ptr ok");
+        // Null source, null/misaligned out_len slot.
+        let slot = out_slot();
+        let out =
+            unsafe { active_eval_json_options(std::ptr::null(), 0, std::ptr::null(), 0, slot) };
+        assert!(!out.is_null());
+        let text = read_envelope(out, unsafe { *slot });
+        assert!(
+            text.contains("ABI") && text.contains("null pointer argument"),
+            "{text}"
+        );
+        active_free(out, unsafe { *slot });
+        free_out_slot(slot);
+        let src = active_alloc(6);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"a = 1\n".as_ptr(), src, 6);
+        }
+        assert!(unsafe {
+            active_eval_json_options(src, 6, std::ptr::null(), 0, std::ptr::null_mut())
+        }
+        .is_null());
+        let raw_slot = active_alloc(std::mem::size_of::<usize>() + 1);
+        assert!(unsafe {
+            active_eval_json_options(src, 6, std::ptr::null(), 0, raw_slot.add(1).cast::<usize>())
+        }
+        .is_null());
+        active_free(raw_slot, std::mem::size_of::<usize>() + 1);
+        active_free(src, 6);
+        eprintln!("clock_gate_precedence_matrix#wasm-options-slot-and-source ok");
+        // Unknown / duplicate / decoded-duplicate keys, with quote/backslash escaping.
+        let unknown = call_options("a = 1\n", Some(r#"{"bogus":1}"#));
+        bad_argument(&unknown, "unknown options field `bogus`");
+        eprintln!("clock_gate_precedence_matrix#wasm-options-unknown-key ok");
+        let duplicate = call_options("a = 1\n", Some(r#"{"clock_epoch_s":1,"clock_epoch_s":2}"#));
+        bad_argument(&duplicate, "duplicate options field `clock_epoch_s`");
+        let decoded_dup = call_options(
+            "a = 1\n",
+            Some(r#"{"clock_epoch_s":1,"clock_\u0065poch_s":2}"#),
+        );
+        bad_argument(&decoded_dup, "duplicate options field `clock_epoch_s`");
+        eprintln!("clock_gate_precedence_matrix#wasm-options-duplicate-key ok");
+        // Unknown and duplicate keys containing a quote and a backslash:
+        // one parseable JSON envelope, decoded message exact, and the raw
+        // diagnostics field escaped (no unescaped quote inside it).
+        let tricky_key = "bog\"us\\key";
+        let tricky_unknown_raw = r#"{"bog\"us\\key":1}"#;
+        let slot = out_slot();
+        let (out, len) = call_options_raw(b"a = 1\n", Some(tricky_unknown_raw.as_bytes()), slot);
+        assert!(!out.is_null());
+        let raw_text = read_envelope(out, len);
+        active_free(out, len);
+        free_out_slot(slot);
+        let tricky_unknown: serde_json::Value =
+            serde_json::from_str(&raw_text).expect("quote-key envelope is JSON");
+        let expected_msg = format!("unknown options field `{tricky_key}`");
+        assert_eq!(tricky_unknown["ok"], serde_json::json!(false), "{raw_text}");
+        assert_eq!(
+            tricky_unknown["diagnostics"],
+            serde_json::json!(format!("[BAD_ARGUMENT] {expected_msg}")),
+            "{raw_text}"
+        );
+        assert_eq!(
+            tricky_unknown["items"][0]["message"],
+            serde_json::json!(expected_msg),
+            "{raw_text}"
+        );
+        assert!(
+            raw_text.contains(r#"bog\"us\\key"#),
+            "raw envelope must escape the key: {raw_text}"
+        );
+        let tricky_dup_raw = r#"{"bog\"us\\key":1,"bog\"us\\key":2}"#;
+        let dup = call_options("a = 1\n", Some(tricky_dup_raw));
+        let dup_msg = format!("duplicate options field `{tricky_key}`");
+        bad_argument(&dup, &dup_msg);
+        assert_eq!(
+            dup["items"][0]["message"],
+            serde_json::json!(dup_msg),
+            "{dup}"
+        );
+        eprintln!("clock_gate_precedence_matrix#wasm-options-quote-key ok");
+        let budget_dup = call_options(
+            "a = 1\n",
+            Some(r#"{"budget":{"max_nodes":1,"max_nodes":2}}"#),
+        );
+        bad_argument(&budget_dup, "duplicate budget field `max_nodes`");
+        let budget_unknown = call_options("a = 1\n", Some(r#"{"budget":{"clock_epoch_s":1}}"#));
+        bad_argument(&budget_unknown, "unknown budget field `clock_epoch_s`");
+        let budget_null = call_options("a = 1\n", Some(r#"{"budget":null}"#));
+        assert_eq!(budget_null["ok"], serde_json::json!(true), "{budget_null}");
+        eprintln!("clock_gate_precedence_matrix#wasm-options-budget ok");
+        // clock_epoch_s grammar: string/float/bool/out-of-window/-0 take the
+        // clock message; a leading-zero token is malformed JSON.
+        let clock_msg = "clock_epoch_s must be an integer in [-62135596800, 253402300799] or null";
+        for raw in [
+            r#"{"clock_epoch_s":"100"}"#,
+            r#"{"clock_epoch_s":1.5}"#,
+            r#"{"clock_epoch_s":true}"#,
+            r#"{"clock_epoch_s":253402300800}"#,
+            r#"{"clock_epoch_s":-62135596801}"#,
+            r#"{"clock_epoch_s":-0}"#,
+        ] {
+            let out = call_options("a = 1\n", Some(raw));
+            bad_argument(&out, clock_msg);
+        }
+        let leading = call_options("a = 1\n", Some(r#"{"clock_epoch_s":01}"#));
+        assert!(
+            leading["diagnostics"]
+                .as_str()
+                .unwrap()
+                .contains("[BAD_ARGUMENT] options is not valid JSON"),
+            "{leading}"
+        );
+        eprintln!("clock_gate_precedence_matrix#wasm-options-clock-grammar ok");
+        let non_object = call_options("a = 1\n", Some("[]"));
+        bad_argument(&non_object, "options must be a JSON object");
+        eprintln!("clock_gate_precedence_matrix#wasm-options-non-object ok");
+        // Existing exports gain no clock: active_eval_json refuses clock.now.
+        let env: serde_json::Value =
+            serde_json::from_str(&eval_inner("a = clock.now\n", false)).expect("envelope");
+        assert_eq!(env["ok"], serde_json::json!(false), "{env}");
+        assert!(
+            env["diagnostics"].as_str().unwrap().contains("E056"),
+            "{env}"
+        );
+        eprintln!("clock_gate_precedence_matrix#wasm-existing-export-no-clock ok");
+        // Source UTF-8 is judged before options UTF-8.
+        let slot = out_slot();
+        let bad_src = active_alloc(2);
+        unsafe {
+            *bad_src = 0xFF;
+            *bad_src.add(1) = 0xFE;
+        }
+        let bad_opt = active_alloc(2);
+        unsafe {
+            *bad_opt = 0xFF;
+            *bad_opt.add(1) = 0xFE;
+        }
+        let out = unsafe { active_eval_json_options(bad_src, 2, bad_opt, 2, slot) };
+        assert!(!out.is_null());
+        let text = read_envelope(out, unsafe { *slot });
+        assert!(
+            text.contains("source is not valid UTF-8")
+                && !text.contains("options is not valid UTF-8"),
+            "{text}"
+        );
+        active_free(out, unsafe { *slot });
+        free_out_slot(slot);
+        active_free(bad_src, 2);
+        active_free(bad_opt, 2);
+        eprintln!("clock_gate_precedence_matrix#wasm-options-utf8-order ok");
+    }
+
+    fn call_sandboxed(manifest: &str) -> serde_json::Value {
+        let src = active_alloc(manifest.len().max(1));
+        assert!(!src.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(manifest.as_ptr(), src, manifest.len());
+        }
+        let slot = out_slot();
+        let out = unsafe { active_eval_sandboxed_json(src, manifest.len(), slot) };
+        assert!(!out.is_null(), "sandboxed call must return an envelope");
+        let text = read_envelope(out, unsafe { *slot });
+        active_free(out, unsafe { *slot });
+        free_out_slot(slot);
+        active_free(src, manifest.len().max(1));
+        serde_json::from_str(&text).expect("envelope is JSON")
+    }
+
+    #[test]
+    fn wasm_sandboxed_clock_contract() {
+        // L-P63: the sandboxed export's sole clock channel is the closure
+        // manifest clock_s (version 2); a clock_s defect is a manifest
+        // failure (PARSE envelope), never BAD_ARGUMENT or E048.
+        let doc_b64 = "YSA9IGNsb2NrLm5vdwo=";
+        let with_clock = call_sandboxed(&format!(
+            "{{\"version\":2,\"document_b64\":\"{doc_b64}\",\"clock_s\":1000}}"
+        ));
+        assert_eq!(with_clock["ok"], serde_json::json!(true), "{with_clock}");
+        assert_eq!(
+            with_clock["json"]["a"]["$active.instant"]["epoch_s"], 1000,
+            "{with_clock}"
+        );
+        eprintln!("clock_sandbox_closure_at_agree_disagree_absent#wasm-sandboxed-with-clock-s ok");
+        let without_clock =
+            call_sandboxed(&format!("{{\"version\":2,\"document_b64\":\"{doc_b64}\"}}"));
+        assert_eq!(
+            without_clock["ok"],
+            serde_json::json!(false),
+            "{without_clock}"
+        );
+        let diags = without_clock["diagnostics"].as_str().expect("diagnostics");
+        assert!(diags.contains("E056"), "{without_clock}");
+        eprintln!(
+            "clock_sandbox_closure_at_agree_disagree_absent#wasm-sandboxed-without-clock-s ok"
+        );
+        let bad_clock = call_sandboxed(&format!(
+            "{{\"version\":2,\"document_b64\":\"{doc_b64}\",\"clock_s\":253402300800}}"
+        ));
+        assert_eq!(bad_clock["ok"], serde_json::json!(false), "{bad_clock}");
+        let diags = bad_clock["diagnostics"].as_str().expect("diagnostics");
+        assert!(
+            diags.contains("PARSE") && !diags.contains("E048") && !diags.contains("BAD_ARGUMENT"),
+            "bad clock_s is a manifest failure: {bad_clock}"
+        );
+        eprintln!(
+            "clock_sandbox_closure_at_agree_disagree_absent#wasm-sandboxed-bad-clock-parse ok"
+        );
+    }
 }
 
 /// L-P28: evaluate a §7.2a closure manifest passed as UTF-8 bytes.
@@ -1186,5 +1523,307 @@ unsafe fn eval_json_caps_impl(
     let len = bytes.len();
     let (ptr, _) = retain(bytes);
     unsafe { *out_len = len };
+    ptr
+}
+
+/// Parsed `active_eval_json_options` object (L-P63): the deterministic
+/// clock (`clock_epoch_s`) and an optional `budget` object.
+struct EvalOptions {
+    budget: Option<active_core::Budget>,
+    clock: Option<i64>,
+}
+
+const CLOCK_OPTION_MESSAGE: &str =
+    "clock_epoch_s must be an integer in [-62135596800, 253402300799] or null";
+
+fn json_skip_ws(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\n' | b'\r') {
+        index += 1;
+    }
+    index
+}
+
+/// End index (exclusive) of the JSON string starting at `start` (which
+/// must point at the opening quote). Valid JSON is assumed: the text was
+/// already parsed by serde_json.
+fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'"' => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// End index (exclusive) of the JSON value starting at `start`.
+fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let index = json_skip_ws(bytes, start);
+    if index >= bytes.len() {
+        return None;
+    }
+    match bytes[index] {
+        b'"' => json_string_end(bytes, index),
+        b'{' => {
+            let mut cursor = json_skip_ws(bytes, index + 1);
+            if cursor < bytes.len() && bytes[cursor] == b'}' {
+                return Some(cursor + 1);
+            }
+            loop {
+                cursor = json_skip_ws(bytes, cursor);
+                if cursor >= bytes.len() || bytes[cursor] != b'"' {
+                    return None;
+                }
+                cursor = json_string_end(bytes, cursor)?;
+                cursor = json_skip_ws(bytes, cursor);
+                if cursor >= bytes.len() || bytes[cursor] != b':' {
+                    return None;
+                }
+                cursor = json_value_end(bytes, cursor + 1)?;
+                cursor = json_skip_ws(bytes, cursor);
+                if cursor >= bytes.len() {
+                    return None;
+                }
+                match bytes[cursor] {
+                    b',' => cursor += 1,
+                    b'}' => return Some(cursor + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut cursor = json_skip_ws(bytes, index + 1);
+            if cursor < bytes.len() && bytes[cursor] == b']' {
+                return Some(cursor + 1);
+            }
+            loop {
+                cursor = json_value_end(bytes, cursor)?;
+                cursor = json_skip_ws(bytes, cursor);
+                if cursor >= bytes.len() {
+                    return None;
+                }
+                match bytes[cursor] {
+                    b',' => cursor += 1,
+                    b']' => return Some(cursor + 1),
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let mut cursor = index;
+            while cursor < bytes.len()
+                && !matches!(
+                    bytes[cursor],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
+                )
+            {
+                cursor += 1;
+            }
+            (cursor > index).then_some(cursor)
+        }
+    }
+}
+
+/// Top-level `(decoded key, raw value text)` pairs of a JSON object.
+/// Keys are compared after JSON unescaping, so `"a"` and `"\u0061"` are
+/// the same key.
+fn json_object_entries(text: &str) -> Option<Vec<(String, &str)>> {
+    let bytes = text.as_bytes();
+    let mut cursor = json_skip_ws(bytes, 0);
+    if cursor >= bytes.len() || bytes[cursor] != b'{' {
+        return None;
+    }
+    cursor = json_skip_ws(bytes, cursor + 1);
+    let mut entries = Vec::new();
+    if cursor < bytes.len() && bytes[cursor] == b'}' {
+        return Some(entries);
+    }
+    loop {
+        cursor = json_skip_ws(bytes, cursor);
+        if cursor >= bytes.len() || bytes[cursor] != b'"' {
+            return None;
+        }
+        let key_end = json_string_end(bytes, cursor)?;
+        let key: String = serde_json::from_str(&text[cursor..key_end]).ok()?;
+        cursor = json_skip_ws(bytes, key_end);
+        if cursor >= bytes.len() || bytes[cursor] != b':' {
+            return None;
+        }
+        let value_start = json_skip_ws(bytes, cursor + 1);
+        let value_end = json_value_end(bytes, value_start)?;
+        entries.push((key, &text[value_start..value_end]));
+        cursor = json_skip_ws(bytes, value_end);
+        if cursor >= bytes.len() {
+            return None;
+        }
+        match bytes[cursor] {
+            b',' => cursor += 1,
+            b'}' => return Some(entries),
+            _ => return None,
+        }
+    }
+}
+
+fn first_duplicate_key(entries: &[(String, &str)]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    for (key, _) in entries {
+        if !seen.insert(key.as_str()) {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+/// The raw JSON integer token grammar `0|-?[1-9][0-9]*` (so `-0` and
+/// leading zeros never match; a leading-zero token is rejected earlier as
+/// malformed JSON).
+fn is_json_integer_token(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes == b"0" {
+        return true;
+    }
+    let digits = if bytes[0] == b'-' { &bytes[1..] } else { bytes };
+    !digits.is_empty() && digits[0] != b'0' && digits.iter().all(|b| b.is_ascii_digit())
+}
+
+/// Parse the options object accepted by [`active_eval_json_options`].
+///
+/// The object admits exactly the optional keys `clock_epoch_s` (a JSON
+/// integer token in [-62135596800, 253402300799], or null) and `budget`
+/// (the existing budget object, or null). Unknown keys, duplicate keys at
+/// the top level or inside budget (compared after JSON unescaping), a
+/// non-object, malformed JSON, and any other `clock_epoch_s` shape are
+/// BAD_ARGUMENT messages.
+fn options_from_json(text: &str) -> Result<EvalOptions, String> {
+    // Malformed JSON (including a leading-zero integer, which JSON
+    // forbids) reports the serde error; `-0` is valid JSON and is judged
+    // by the clock token grammar below.
+    serde_json::from_str::<serde_json::Value>(text)
+        .map_err(|e| format!("options is not valid JSON: {e}"))?;
+    let Some(entries) = json_object_entries(text) else {
+        return Err("options must be a JSON object".to_string());
+    };
+    if let Some(key) = first_duplicate_key(&entries) {
+        return Err(format!("duplicate options field `{key}`"));
+    }
+    for (key, _) in &entries {
+        if !matches!(key.as_str(), "clock_epoch_s" | "budget") {
+            return Err(format!("unknown options field `{key}`"));
+        }
+    }
+    let mut options = EvalOptions {
+        budget: None,
+        clock: None,
+    };
+    for (key, raw) in entries {
+        if key == "budget" {
+            if raw == "null" {
+                continue;
+            }
+            if raw.starts_with('{') {
+                if let Some(budget_entries) = json_object_entries(raw) {
+                    if let Some(duplicate) = first_duplicate_key(&budget_entries) {
+                        return Err(format!("duplicate budget field `{duplicate}`"));
+                    }
+                }
+            }
+            options.budget = Some(budget_from_json(raw)?);
+        } else if key == "clock_epoch_s" {
+            if raw == "null" {
+                continue;
+            }
+            if !is_json_integer_token(raw) {
+                return Err(CLOCK_OPTION_MESSAGE.to_string());
+            }
+            let Ok(epoch) = raw.parse::<i64>() else {
+                return Err(CLOCK_OPTION_MESSAGE.to_string());
+            };
+            if !active_core::types::instant_in_window(epoch) {
+                return Err(CLOCK_OPTION_MESSAGE.to_string());
+            }
+            options.clock = Some(epoch);
+        }
+    }
+    Ok(options)
+}
+
+/// L-P63: evaluate UTF-8 source with a JSON options object carrying the
+/// deterministic clock (`clock_epoch_s`, epoch seconds) and/or a budget.
+/// The envelope shape is identical to [`active_eval_json`]; a malformed
+/// options object returns a `BAD_ARGUMENT` envelope instead of evaluating.
+/// Without `clock_epoch_s`, a `clock.now` read is E056.
+///
+/// # Safety
+///
+/// Same obligations as [`active_eval_json`] for `src_ptr` and `out_len`;
+/// when `options_len` is non-zero, those many bytes at `options_ptr`
+/// must be live in the registry. An empty options object (`options_len
+/// == 0`) means no clock and the default budget, and `options_ptr` is
+/// never dereferenced.
+#[no_mangle]
+pub unsafe extern "C" fn active_eval_json_options(
+    src_ptr: *const u8,
+    src_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if !out_len_writable(out_len) {
+        return std::ptr::null_mut();
+    }
+    let envelope = match catch_unwind(AssertUnwindSafe(|| {
+        if src_ptr.is_null() {
+            return envelope_err("ABI", "null pointer argument", "null");
+        }
+        if let Some(message) = source_bounds_error(src_ptr, src_len) {
+            return envelope_err("ABI", message, "null");
+        }
+        let options_bytes: Option<&[u8]> = if options_len == 0 {
+            None
+        } else {
+            if options_ptr.is_null() {
+                return envelope_err("ABI", "null options pointer", "null");
+            }
+            if let Some(message) = source_bounds_error(options_ptr, options_len) {
+                return envelope_err("ABI", message, "null");
+            }
+            // SAFETY: the registry proves `options_len` bytes are live.
+            Some(unsafe { slice::from_raw_parts(options_ptr, options_len) })
+        };
+        // SAFETY: the registry proves `src_len` bytes are live at `src_ptr`.
+        let bytes = unsafe { slice::from_raw_parts(src_ptr, src_len) };
+        let Ok(source) = str::from_utf8(bytes) else {
+            return envelope_err("UTF8", "source is not valid UTF-8", "null");
+        };
+        let parsed = match options_bytes {
+            None => EvalOptions {
+                budget: None,
+                clock: None,
+            },
+            Some(raw) => match str::from_utf8(raw) {
+                Ok(text) => match options_from_json(text) {
+                    Ok(parsed) => parsed,
+                    Err(message) => return envelope_err("BAD_ARGUMENT", &message, "null"),
+                },
+                Err(_) => return envelope_err("UTF8", "options is not valid UTF-8", "null"),
+            },
+        };
+        eval_inner_clock(source, false, None, parsed.budget, parsed.clock)
+    })) {
+        Ok(env) => env,
+        Err(_) => envelope_err("PANIC", "evaluation panicked; input rejected", "null"),
+    };
+    let bytes = envelope.into_bytes();
+    let len = bytes.len();
+    let (ptr, _) = retain(bytes);
+    // SAFETY: out_len was checked writable in a live registry buffer.
+    unsafe {
+        *out_len = len;
+    }
     ptr
 }

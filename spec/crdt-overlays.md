@@ -157,7 +157,7 @@ is ordinary state.
 A `value` is a closed expression: a literal, array/table of closed
 values, an admitted secret locator, or an operator over those. No free
 identifiers, `let`, document key, include, profile, or ambient scope is
-allowed. The closed-value inventory over the 20 `Node` variants is:
+allowed. The closed-value inventory over the 21 `Node` variants is:
 
 - Accepted: `Literal`, `Array`, `Table`, `Unary`, `Binary`, an admitted
   secret locator, and a duration-normalizing `Quantity` (`5s` and
@@ -166,8 +166,8 @@ allowed. The closed-value inventory over the 20 `Node` variants is:
   `Interpolate`, `Comprehension`, `ContentAddressed`, `Semantic`, a
   `Quantity` whose unit does not normalize to a duration, `Ident`,
   `ApplyConstraint`, `PatchDirective`, `SchemaField`, `SchemaTable`,
-  `SchemaArray`, `Ref`, `Secret` outside an admitted locator, and `Match`
-  (non-closed at any depth).
+  `SchemaArray`, `Ref`, `Secret` outside an admitted locator, `Match`,
+  and `Clock` (L-P63: `clock.now` is non-closed at any depth).
 
 The only admitted secret locator nodes are `Node::Secret` whose locator
 is exactly `Node::Env { name, default: None }`, written
@@ -290,7 +290,7 @@ escaped form.
   refused E058 non-source-value wherever the renderer is reached for
   gset/report.
 - `Env` is refused E058 contextual-value, with or without a default.
-- The renderer is an exhaustive match over the 20 `Node` variants with
+- The renderer is an exhaustive match over the 21 `Node` variants with
   no wildcard arm. `Ident` is renderer-accepted and rendered bare for
   direct `canonical_value_source` unit fixtures only when its name
   matches `[A-Za-z_][A-Za-z0-9_]*` and is not a lexer keyword; any other
@@ -337,7 +337,7 @@ such fixture is accepted as an overlay.
 ### 3.3 Evaluated scalar rendering
 
 `canonical_evaluated_scalar_source(&Value) -> Result<String, E058>` is a
-separate exhaustive match over the 11 `Value` variants with no wildcard,
+separate exhaustive match over the 12 `Value` variants with no wildcard,
 used only for benign gset candidates (a material-derived candidate is
 never passed to it):
 
@@ -349,8 +349,9 @@ never passed to it):
   string E058 non-source-value; `DurationMs(ms)` -> `<ms>ms`.
 - Refused E058: `Secret` (secret-gset; its material is never rendered,
   hashed into an identity, or compared), `Array`, `Table`, `Quantity`,
-  `Blob` (non-scalar/non-source-value at any nesting; a table/array
-  element is refused whole).
+  `Blob`, and `Instant` (L-P63: the `$active.instant` wrapper is wire
+  form, never source; non-scalar/non-source-value at any nesting; a
+  table/array element is refused whole).
 
 Identity for benign dedup/sort is exact equality of that rendering's
 UTF-8 bytes: `Int(1)`, `Float(1.0)`, `String("1")`, and `DurationMs(1)`

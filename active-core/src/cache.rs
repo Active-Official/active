@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bump when the entry shape or key derivation changes; older entries
 /// miss.
-pub const CACHE_VERSION: u32 = 4;
+pub const CACHE_VERSION: u32 = 5;
 /// Largest entry the cache will read or write.
 pub const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 /// Environment override for the per-user MAC key file.
@@ -295,6 +295,7 @@ pub fn eval_key(
     env: &HashMap<String, String>,
     key: &[u8; KEY_BYTES],
     pure: bool,
+    clock: Option<i64>,
 ) -> Option<String> {
     if module.source_sha256.is_empty() {
         return None;
@@ -338,6 +339,10 @@ pub fn eval_key(
         // never read (or overwrite) the entry a default evaluation
         // filled for the same inputs.
         "pure": pure,
+        // L-P63: the declared instant is an evaluation input; a clocked
+        // run and a clockless run never share an entry, and two
+        // different instants never do.
+        "clock": clock,
     });
     let canonical = crate::envelope::canonical_json(&object);
     Some(
@@ -658,6 +663,7 @@ mod tests {
             &HashMap::new(),
             &KEY,
             false,
+            None,
         )
         .expect("source-backed module")
     }
@@ -686,6 +692,7 @@ mod tests {
             &HashMap::new(),
             &[9u8; KEY_BYTES],
             false,
+            None,
         )
         .expect("key");
         assert_ne!(base, other_key, "the MAC key is part of the identity");
@@ -703,6 +710,7 @@ mod tests {
             &HashMap::new(),
             &KEY,
             false,
+            None,
         )
         .is_none());
     }
@@ -727,9 +735,31 @@ mod tests {
         let empty = key(&module, None, &budget, Mode::Config, "");
         let mut env = HashMap::new();
         env.insert("ACTIVE_CACHE_HOST".to_string(), "a".to_string());
-        let a = eval_key(&module, None, &budget, Mode::Config, "", &env, &KEY, false).expect("key");
+        let a = eval_key(
+            &module,
+            None,
+            &budget,
+            Mode::Config,
+            "",
+            &env,
+            &KEY,
+            false,
+            None,
+        )
+        .expect("key");
         env.insert("ACTIVE_CACHE_HOST".to_string(), "b".to_string());
-        let b = eval_key(&module, None, &budget, Mode::Config, "", &env, &KEY, false).expect("key");
+        let b = eval_key(
+            &module,
+            None,
+            &budget,
+            Mode::Config,
+            "",
+            &env,
+            &KEY,
+            false,
+            None,
+        )
+        .expect("key");
         assert_ne!(empty, a);
         assert_ne!(a, b);
         // A secret locator's value seeds the redactor, so it changes the
@@ -737,7 +767,18 @@ mod tests {
         env.insert("ACTIVE_CACHE_SECRET".to_string(), "x".to_string());
         assert_ne!(
             b,
-            eval_key(&module, None, &budget, Mode::Config, "", &env, &KEY, false).expect("key")
+            eval_key(
+                &module,
+                None,
+                &budget,
+                Mode::Config,
+                "",
+                &env,
+                &KEY,
+                false,
+                None
+            )
+            .expect("key")
         );
     }
 

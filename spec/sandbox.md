@@ -2,10 +2,12 @@
 
 **Status:** normative. A sandboxed evaluation is a pure function of an
 explicit `InputClosure`; it reads no ambient environment, filesystem,
-network, or host fallback. The ambient clock is not a value input: the
-only clock use is the caller's wall-clock budget (§4), so a run can be
-refused with **X002** under load even though the value it would produce
-is fixed. The closure refusal code is **E048**.
+network, or host fallback. The ambient (host wall) clock is not a value
+input — the only such use is the caller's wall-clock budget (§4), so a
+run can be refused with **X002** under load even though the value it
+would produce is fixed — except the caller-declared `clock.now` instant
+(L-P63), which is a value input carried by the closure (`clock`). The
+closure refusal code is **E048**.
 
 ## 1. The closure
 
@@ -15,6 +17,7 @@ InputClosure {
   includes:      root-relative identity -> exact UTF-8 bytes + SHA-256
   env:           folded name -> Some(value) | None (declared absent)
   profile_override: host selection | None
+  clock:         caller-declared instant (epoch seconds) | None  (L-P63)
 }
 ```
 
@@ -43,9 +46,10 @@ InputClosure {
 - The closure id is a **keyed** BLAKE3 (a per-process 256-bit key from OS
   randomness, never logged; a clock/pid/address derivation is the fallback
   when OS randomness is unavailable) over the domain
-  `active-sandbox-closure/v2`, a `0x00`, then length-prefixed document,
+  `active-sandbox-closure/v3`, a `0x00`, then length-prefixed document,
   source name, sorted include keys + digests, sorted env names +
-  presence/value, and profile presence/name. Keying closes the offline
+  presence/value, profile presence/name, and clock presence + epoch
+  seconds (little-endian `i64` when present; L-P63). Keying closes the offline
   oracle: the id commits to raw env values, so an unkeyed hash would let a
   low-entropy secret be confirmed offline from a logged id (SOLID-031).
   Ids are stable within one process (the proof/memo token, and a host may
@@ -89,7 +93,8 @@ The CLI, FFI, WASM, and LSP all accept one JSON object:
 
 ```
 {
-  "version": 1,                       // required, exactly 1
+  "version": 1,                       // required, exactly 1 or 2 (2 admits clock_s)
+  "clock_s": 1796688000,              // optional integer epoch seconds; version 2 only (L-P63)
   "document_b64": "<base64>",         // optional if the surface supplies the document
   "source_name": "main.active",       // optional; diagnostic identity only
   "includes": [                        // optional array

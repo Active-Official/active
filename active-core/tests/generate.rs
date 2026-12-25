@@ -1250,3 +1250,372 @@ fn a_benign_object_default_is_unchanged() {
         "{schema}"
     );
 }
+
+// ------------------------------------------------------------------
+// L-P63: Instant wrapper encoding across all nine generate targets.
+// Each host prints its folded sub-cases as `<host>#<slug>` under
+// `--nocapture`, asserts the exact plain and nested fragments, and pins
+// the surface's non-Instant output to its pre-item golden hash.
+// ------------------------------------------------------------------
+
+fn instant_module() -> active_core::Module {
+    parse(
+        "schema = { t = Instant, u = Instant(min = 1000, max = 2000) }\n",
+        "gen-instant",
+    )
+    .expect("schema must parse")
+}
+
+fn instant_nested_module() -> active_core::Module {
+    parse(
+        "schema = { arr = Array<Instant>, row = Table { when = Instant, rows = Array<Instant> } }\n",
+        "gen-instant-nested",
+    )
+    .expect("schema must parse")
+}
+
+fn instant_terraform_module() -> active_core::Module {
+    parse(
+        "schema = { t = Instant, arr = Array<Instant> }\n",
+        "gen-instant-tf",
+    )
+    .expect("schema must parse")
+}
+
+fn instant_json_object(lo: i64, hi: i64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "$active.instant": {
+                "type": "object",
+                "properties": {
+                    "epoch_s": {
+                        "type": "integer",
+                        "minimum": lo,
+                        "maximum": hi
+                    }
+                },
+                "required": ["epoch_s"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["$active.instant"],
+        "additionalProperties": false
+    })
+}
+
+fn instant_json_array(lo: i64, hi: i64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "items": instant_json_object(lo, hi)
+    })
+}
+
+fn gen_base_module() -> active_core::Module {
+    parse(SCHEMA_DOC, "generate").expect("base schema must parse")
+}
+
+fn gen_terraform_base_module() -> active_core::Module {
+    parse(
+        "schema = { port = Int(min = 1, max = 65535), host = String(default = \"localhost\"), timeout = Duration, mode = Enum(\"a\", \"b\"), tags = Array<String> }\nport = 8080\n",
+        "generate-tf",
+    )
+    .expect("tf base schema must parse")
+}
+
+const INSTANT_MIN: i64 = -62135596800;
+const INSTANT_MAX: i64 = 253402300799;
+
+#[test]
+fn gen_instant_json_schema_wrapper_encoding() {
+    let schema = schema_to_json_schema(&instant_module()).expect("generate");
+    let props = schema["properties"].as_object().expect("properties");
+    assert_eq!(
+        props["t"],
+        instant_json_object(INSTANT_MIN, INSTANT_MAX),
+        "gen_instant_json_schema_wrapper_encoding#plain-window"
+    );
+    eprintln!("gen_instant_json_schema_wrapper_encoding#plain-window ok");
+    assert_eq!(
+        props["u"],
+        instant_json_object(1000, 2000),
+        "gen_instant_json_schema_wrapper_encoding#plain-bounds"
+    );
+    eprintln!("gen_instant_json_schema_wrapper_encoding#plain-bounds ok");
+    let nested = schema_to_json_schema(&instant_nested_module()).expect("generate nested");
+    let nprops = nested["properties"].as_object().expect("properties");
+    assert_eq!(
+        nprops["arr"],
+        instant_json_array(INSTANT_MIN, INSTANT_MAX),
+        "gen_instant_json_schema_wrapper_encoding#nested-array"
+    );
+    assert_eq!(
+        nprops["row"],
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "when": instant_json_object(INSTANT_MIN, INSTANT_MAX),
+                "rows": instant_json_array(INSTANT_MIN, INSTANT_MAX)
+            },
+            "required": ["when", "rows"]
+        }),
+        "gen_instant_json_schema_wrapper_encoding#nested-row"
+    );
+    eprintln!("gen_instant_json_schema_wrapper_encoding#nested-array ok");
+    let base = schema_to_json_schema(&gen_base_module()).expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", serde_json::to_string_pretty(&base).expect("pretty")).as_bytes()
+        ),
+        "2d404949d426c8921ab5d4e685dd9d624b434ca63704f212d9e63432e80abe7c",
+        "gen_instant_json_schema_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_json_schema_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_openapi_wrapper_encoding() {
+    let schema = schema_to_openapi(&instant_module(), "Config").expect("generate");
+    let props = schema["components"]["schemas"]["Config"]["properties"]
+        .as_object()
+        .expect("properties");
+    assert_eq!(
+        props["t"],
+        instant_json_object(INSTANT_MIN, INSTANT_MAX),
+        "gen_instant_openapi_wrapper_encoding#plain-window"
+    );
+    assert_eq!(
+        props["u"],
+        instant_json_object(1000, 2000),
+        "gen_instant_openapi_wrapper_encoding#plain-bounds"
+    );
+    eprintln!("gen_instant_openapi_wrapper_encoding#plain ok");
+    let nested = schema_to_openapi(&instant_nested_module(), "Config").expect("generate nested");
+    let nprops = nested["components"]["schemas"]["Config"]["properties"]
+        .as_object()
+        .expect("properties");
+    assert_eq!(
+        nprops["arr"],
+        instant_json_array(INSTANT_MIN, INSTANT_MAX),
+        "gen_instant_openapi_wrapper_encoding#nested-array"
+    );
+    assert_eq!(
+        nprops["row"]["properties"]["when"],
+        instant_json_object(INSTANT_MIN, INSTANT_MAX)
+    );
+    assert_eq!(
+        nprops["row"]["properties"]["rows"],
+        instant_json_array(INSTANT_MIN, INSTANT_MAX)
+    );
+    eprintln!("gen_instant_openapi_wrapper_encoding#nested-array ok");
+    let base = schema_to_openapi(&gen_base_module(), "Config").expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", serde_json::to_string_pretty(&base).expect("pretty")).as_bytes()
+        ),
+        "4d6dcec69642cf858ca8123cc1dc4314031151d9d8bc48b60de3d877b184afd1",
+        "gen_instant_openapi_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_openapi_wrapper_encoding#non-instant-golden ok");
+}
+
+fn assert_ts_zod_halves(out: &str, host: &str, nested: bool) {
+    let needles: &[(&str, &str)] = if nested {
+        &[
+            (
+                "nested-ts-arr",
+                "arr: { \"$active.instant\": { epoch_s: number } }[];",
+            ),
+            (
+                "nested-ts-rows",
+                "rows: { \"$active.instant\": { epoch_s: number } }[];",
+            ),
+            (
+                "nested-zod-arr",
+                "arr: z.array(z.object({ \"$active.instant\": z.object({ epoch_s: z.number().int().min(-62135596800).max(253402300799) }).strict() }).strict()),",
+            ),
+            (
+                "nested-zod-rows",
+                "rows: z.array(z.object({ \"$active.instant\": z.object({ epoch_s: z.number().int().min(-62135596800).max(253402300799) }).strict() }).strict()),",
+            ),
+        ]
+    } else {
+        &[
+            ("plain-ts", "t: { \"$active.instant\": { epoch_s: number } };"),
+            ("plain-ts-u", "u: { \"$active.instant\": { epoch_s: number } };"),
+            (
+                "plain-zod-window",
+                "t: z.object({ \"$active.instant\": z.object({ epoch_s: z.number().int().min(-62135596800).max(253402300799) }).strict() }).strict(),",
+            ),
+            (
+                "plain-zod-bounds",
+                "u: z.object({ \"$active.instant\": z.object({ epoch_s: z.number().int().min(1000).max(2000) }).strict() }).strict(),",
+            ),
+        ]
+    };
+    for (slug, needle) in needles {
+        assert!(out.contains(needle), "{host}#{slug}: {out}");
+        eprintln!("{host}#{slug} ok");
+    }
+}
+
+#[test]
+fn gen_instant_typescript_wrapper_encoding() {
+    let plain = schema_to_typescript(&instant_module(), "Config").expect("generate");
+    assert_ts_zod_halves(&plain, "gen_instant_typescript_wrapper_encoding", false);
+    let nested = schema_to_typescript(&instant_nested_module(), "Config").expect("generate nested");
+    assert_ts_zod_halves(&nested, "gen_instant_typescript_wrapper_encoding", true);
+    let base = schema_to_typescript(&gen_base_module(), "Config").expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "c2cebd556c12961619366bfdee900b17d193846a628fb29a51620a380b0d9194",
+        "gen_instant_typescript_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_typescript_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_pulumi_wrapper_encoding() {
+    let plain =
+        active_core::convert::schema_to_pulumi(&instant_module(), "Config").expect("generate");
+    assert_ts_zod_halves(&plain, "gen_instant_pulumi_wrapper_encoding", false);
+    let nested = active_core::convert::schema_to_pulumi(&instant_nested_module(), "Config")
+        .expect("generate nested");
+    assert_ts_zod_halves(&nested, "gen_instant_pulumi_wrapper_encoding", true);
+    let base = active_core::convert::schema_to_pulumi(&gen_base_module(), "Config")
+        .expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "8ce3c01a330e2282ad633d1dbce2bd00fcf1089c88ca94443d440bfe904fd583",
+        "gen_instant_pulumi_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_pulumi_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_cdk_wrapper_encoding() {
+    let plain = active_core::convert::schema_to_cdk(&instant_module(), "Config").expect("generate");
+    assert_ts_zod_halves(&plain, "gen_instant_cdk_wrapper_encoding", false);
+    let nested = active_core::convert::schema_to_cdk(&instant_nested_module(), "Config")
+        .expect("generate nested");
+    assert_ts_zod_halves(&nested, "gen_instant_cdk_wrapper_encoding", true);
+    let base =
+        active_core::convert::schema_to_cdk(&gen_base_module(), "Config").expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "17cbdb46a4d74c3bfa4deb13f11fa8073bfadfabd0a5ec6de836ab470ee15bef",
+        "gen_instant_cdk_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_cdk_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_go_wrapper_encoding() {
+    let plain = schema_to_go(&instant_module(), "Config").expect("generate");
+    assert!(
+        plain.contains("struct { Instant struct { EpochS int64 `json:\"epoch_s\"` } `json:\"$active.instant\"` }"),
+        "gen_instant_go_wrapper_encoding#plain: {plain}"
+    );
+    eprintln!("gen_instant_go_wrapper_encoding#plain ok");
+    let nested = schema_to_go(&instant_nested_module(), "Config").expect("generate nested");
+    assert!(
+        nested.contains("[]struct { Instant struct { EpochS int64 `json:\"epoch_s\"` } `json:\"$active.instant\"` }"),
+        "gen_instant_go_wrapper_encoding#nested-array: {nested}"
+    );
+    assert!(
+        nested.contains("type ConfigRow struct"),
+        "gen_instant_go_wrapper_encoding#nested-row: {nested}"
+    );
+    eprintln!("gen_instant_go_wrapper_encoding#nested-array ok");
+    let base = schema_to_go(&gen_base_module(), "Config").expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "229473fe0c586830fa446f40749a001d0c38a55f994ab20090d373c1ee291606",
+        "gen_instant_go_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_go_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_rust_wrapper_encoding() {
+    let plain = schema_to_rust(&instant_module(), "Config").expect("generate");
+    assert!(
+        plain.contains("std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, i64>>"),
+        "gen_instant_rust_wrapper_encoding#plain: {plain}"
+    );
+    eprintln!("gen_instant_rust_wrapper_encoding#plain ok");
+    let nested = schema_to_rust(&instant_nested_module(), "Config").expect("generate nested");
+    assert!(
+        nested.contains("Vec<std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, i64>>>"),
+        "gen_instant_rust_wrapper_encoding#nested-array: {nested}"
+    );
+    eprintln!("gen_instant_rust_wrapper_encoding#nested-array ok");
+    let base = schema_to_rust(&gen_base_module(), "Config").expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "b668bd23b594869b9b9b6da73b3030cef82cd41fb35e03d9405e7c2dd035bfcc",
+        "gen_instant_rust_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_rust_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_python_wrapper_encoding() {
+    let plain = schema_to_python(&instant_module(), "Config").expect("generate");
+    assert!(
+        plain.contains("typing.Mapping[str, typing.Mapping[str, int]]"),
+        "gen_instant_python_wrapper_encoding#plain: {plain}"
+    );
+    eprintln!("gen_instant_python_wrapper_encoding#plain ok");
+    let nested = schema_to_python(&instant_nested_module(), "Config").expect("generate nested");
+    assert!(
+        nested.contains("list[typing.Mapping[str, typing.Mapping[str, int]]]"),
+        "gen_instant_python_wrapper_encoding#nested-array: {nested}"
+    );
+    eprintln!("gen_instant_python_wrapper_encoding#nested-array ok");
+    let base = schema_to_python(&gen_base_module(), "Config").expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "da33863c0e97ab4f4fba7107712399e1d0c77196f838c36f4add81a42bac2432",
+        "gen_instant_python_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_python_wrapper_encoding#non-instant-golden ok");
+}
+
+#[test]
+fn gen_instant_terraform_wrapper_encoding() {
+    let plain = active_core::convert::schema_to_terraform(&instant_terraform_module(), "Config")
+        .expect("generate");
+    assert!(
+        plain.contains("object({ \"$active.instant\" = object({ epoch_s = number }) })"),
+        "gen_instant_terraform_wrapper_encoding#plain: {plain}"
+    );
+    eprintln!("gen_instant_terraform_wrapper_encoding#plain ok");
+    assert!(
+        plain.contains("list(object({ \"$active.instant\" = object({ epoch_s = number }) }))"),
+        "gen_instant_terraform_wrapper_encoding#nested-array: {plain}"
+    );
+    eprintln!("gen_instant_terraform_wrapper_encoding#nested-array ok");
+    let base = active_core::convert::schema_to_terraform(&gen_terraform_base_module(), "Config")
+        .expect("generate base");
+    assert_eq!(
+        active_core::provenance::sha256_hex(
+            format!("{}\n", base.trim_end_matches('\n')).as_bytes()
+        ),
+        "a64cb421fba6fe69f3792036bc93ebc1af534b9a3aff4527f6208e0e41ed2479",
+        "gen_instant_terraform_wrapper_encoding#non-instant-golden"
+    );
+    eprintln!("gen_instant_terraform_wrapper_encoding#non-instant-golden ok");
+}

@@ -431,7 +431,9 @@ fn node_is_material(node: Option<&Node>, profile: &crate::secret::SecretProfile)
 /// The node's OWN class, before the child maximum (§3.1).
 fn own_class(node: &Node) -> CostClass {
     match node {
-        Node::Literal(_) | Node::Quantity { .. } | Node::Ident(_) => CostClass::Literal,
+        Node::Literal(_) | Node::Quantity { .. } | Node::Ident(_) | Node::Clock => {
+            CostClass::Literal
+        }
         Node::Ref(_)
         | Node::Table { .. }
         | Node::Array { .. }

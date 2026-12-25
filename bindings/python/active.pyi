@@ -46,12 +46,22 @@ class Module:
     def close(self) -> None: ...
     def wall_supported(self) -> bool: ...
     def check(
-        self, source: str, budget: dict | None = None
+        self,
+        source: str,
+        budget: dict | None = None,
+        *,
+        clock_epoch_s: int | None = None,
     ) -> list[Diagnostic]: ...
     def validate(
-        self, source: str, budget: dict | None = None
+        self,
+        source: str,
+        budget: dict | None = None,
+        *,
+        clock_epoch_s: int | None = None,
     ) -> list[Diagnostic]: ...
-    def eval(self, source: str) -> dict: ...
+    def eval(
+        self, source: str, *, clock_epoch_s: int | None = None
+    ) -> dict: ...
     def eval_resilient(
-        self, source: str
+        self, source: str, *, clock_epoch_s: int | None = None
     ) -> tuple[dict | None, list[Diagnostic]]: ...

@@ -1,0 +1,15 @@
+{
+  "t": {
+    "$active.instant": {
+      "epoch_s": 1796688000
+    }
+  },
+  "arr": [
+    {
+      "$active.instant": {
+        "epoch_s": 1796688000
+      }
+    },
+    42
+  ]
+}

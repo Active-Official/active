@@ -394,13 +394,18 @@ fn long_interpolation_chain_trips_depth_without_overflow() {
 fn a_cycle_is_detected_before_static_budgets() {
     // G16 (Bud's adjudication): the spec says cycle detection runs
     // FIRST, before any value or static shape budget. A cyclic document
-    // that also exceeds every static budget must report S001, never X001.
-    // Negative control: before the fix, check_static_budgets ran first
-    // and this returned X001.
-    let module = parse("a = b\nb = a\n", "cycle-first").expect("parse");
+    // that also exceeds a static shape budget must report S001, never
+    // that budget's X-code.
+    //
+    // L-P63 note: the no-instant requires scan runs after desugar and
+    // before toposort/static budgets and charges max_nodes per examined
+    // node, so this test uses the array-length static budget (the scan
+    // does not charge it) with max_nodes unlimited; the scan then passes
+    // and toposort's S001 still wins over check_static_budgets' X004.
+    let module = parse("a = b\nb = a\nc = [1, 2, 3]\n", "cycle-first").expect("parse");
     let mut engine = Engine::new();
     engine.budget = active_core::Budget::unlimited();
-    engine.budget.max_nodes = 1;
+    engine.budget.max_array_len = 2;
     let err = engine.evaluate(&module).expect_err("a cycle is fatal");
-    assert_eq!(err.code(), "S001", "cycle must win over X001: {err:?}");
+    assert_eq!(err.code(), "S001", "cycle must win over X004: {err:?}");
 }

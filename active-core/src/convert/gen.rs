@@ -393,6 +393,10 @@ fn zod_default_expr(field: &SchemaField, value: &JsonValue) -> Option<String> {
         ActiveType::Bytes | ActiveType::Int | ActiveType::Float => {
             value.as_f64().map(|_| value.to_string())
         }
+        ActiveType::Instant => value
+            .get("$active.instant")
+            .and_then(|inner| inner.get("epoch_s"))
+            .map(|epoch| format!("{{ \"$active.instant\": {{ epoch_s: {epoch} }} }}")),
         ActiveType::String | ActiveType::Enum(_) => value
             .as_str()
             .map(|s| JsonValue::String(s.to_string()).to_string()),
@@ -446,6 +450,7 @@ fn trigger_condition(module: &Module, id: NodeId) -> TriggerCondition {
             ActiveType::Float => Some(json!({"enum": [0.0]})),
             ActiveType::String | ActiveType::Enum(_) => Some(json!({"enum": [""]})),
             ActiveType::Duration => Some(json!({"enum": [{ "$active.duration": { "ms": 0 } }]})),
+            ActiveType::Instant => Some(json!({"enum": [{ "$active.instant": { "epoch_s": 0 } }]})),
             ActiveType::Table { .. } => Some(json!({"enum": [{}]})),
             // L-P25: enablement is a runtime-type rule, so an Any (or
             // disjunction) trigger is disabled by any zero magnitude. A
@@ -499,6 +504,9 @@ fn zod_disabled_expr(module: &Module, id: NodeId, access: &str) -> Option<String
             ActiveType::String | ActiveType::Enum(_) => format!("{access} === \"\""),
             ActiveType::Duration => format!(
                 "{access} && typeof {access} === \"object\" && {access}[\"$active.duration\"]?.ms === 0"
+            ),
+            ActiveType::Instant => format!(
+                "{access} && typeof {access} === \"object\" && {access}[\"$active.instant\"]?.epoch_s === 0"
             ),
             ActiveType::Table { .. } => format!(
                 "{access} && typeof {access} === \"object\" && !Array.isArray({access}) \
@@ -946,6 +954,7 @@ fn literal_number(module: &Module, id: Option<NodeId>) -> Option<JsonValue> {
         StaticBound::Int(n) => Some(JsonValue::from(n)),
         StaticBound::Float(f) => Some(JsonValue::from(f)),
         StaticBound::DurationMs(ms) => Some(JsonValue::from(ms)),
+        StaticBound::Instant(epoch) => Some(JsonValue::from(epoch)),
         StaticBound::Incomparable => None,
     }
 }
@@ -954,6 +963,7 @@ fn literal_number(module: &Module, id: Option<NodeId>) -> Option<JsonValue> {
 /// produces for it (LANG-B-005). Whether the field's comparison can order
 /// it is decided per field type below.
 enum StaticBound {
+    Instant(i64),
     Int(i64),
     Float(f64),
     DurationMs(u64),
@@ -979,6 +989,7 @@ fn static_bound_depth(module: &Module, slot: Option<NodeId>, depth: usize) -> Op
     }
     Some(match module.get(slot?)? {
         Node::Ref(to) => return static_bound_depth(module, Some(*to), depth + 1),
+        Node::Literal(crate::ir::Value::Instant(epoch)) => StaticBound::Instant(*epoch),
         Node::Literal(crate::ir::Value::Int(n)) => StaticBound::Int(*n),
         Node::Literal(crate::ir::Value::Float(f)) if f.is_finite() => StaticBound::Float(*f),
         Node::Literal(crate::ir::Value::Float(_)) => StaticBound::Incomparable,
@@ -1026,6 +1037,7 @@ fn static_bound_depth(module: &Module, slot: Option<NodeId>, depth: usize) -> Op
 /// Which comparison family a field uses (validate.rs `check_*_bounds`).
 #[derive(Clone, Copy)]
 enum BoundClass {
+    Instant,
     Int,
     Float,
     Bytes,
@@ -1051,6 +1063,14 @@ fn comparable_bound(
         return Ok(None);
     };
     match (class, bound) {
+        (BoundClass::Instant, StaticBound::Int(n)) if crate::types::instant_in_window(n) => {
+            Ok(Some(JsonValue::from(n)))
+        }
+        (BoundClass::Instant, StaticBound::Instant(epoch))
+            if crate::types::instant_in_window(epoch) =>
+        {
+            Ok(Some(JsonValue::from(epoch)))
+        }
         (BoundClass::Int, StaticBound::Int(n)) => Ok(Some(JsonValue::from(n))),
         (BoundClass::Int, StaticBound::Float(f)) => Ok(Some(JsonValue::from(f))),
         (BoundClass::Float, StaticBound::Int(n)) => Ok(Some(JsonValue::from(n))),
@@ -1080,6 +1100,8 @@ fn unsatisfiable_bound(module: &Module, field: &SchemaField) -> Option<&'static 
             .then_some(name)
     };
     match &field.typ {
+        ActiveType::Instant => check(field.min, BoundClass::Instant, "min")
+            .or_else(|| check(field.max, BoundClass::Instant, "max")),
         ActiveType::Int => check(field.min, BoundClass::Int, "min")
             .or_else(|| check(field.max, BoundClass::Int, "max")),
         ActiveType::Float => check(field.min, BoundClass::Float, "min")
@@ -1396,6 +1418,45 @@ fn json_schema_field(
                 json!({ "$active.duration": inner }),
             );
             obj.insert("required".to_string(), json!(["$active.duration"]));
+            obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
+        }
+        // L-P63: Instants export as the $active.instant wrapper; the
+        // epoch bounds intersect the schema bounds with the window.
+        ActiveType::Instant => {
+            let min = comparable_bound(module, field.min, BoundClass::Instant);
+            let max = comparable_bound(module, field.max, BoundClass::Instant);
+            if min.is_err() {
+                return unsatisfiable_field(field, "incomparable min bound");
+            }
+            if max.is_err() {
+                return unsatisfiable_field(field, "incomparable max bound");
+            }
+            let lo = match min {
+                Ok(Some(v)) => v,
+                _ => JsonValue::from(crate::types::INSTANT_MIN_EPOCH_S),
+            };
+            let hi = match max {
+                Ok(Some(v)) => v,
+                _ => JsonValue::from(crate::types::INSTANT_MAX_EPOCH_S),
+            };
+            let inner = json!({
+                "type": "object",
+                "properties": {
+                    "epoch_s": {
+                        "type": "integer",
+                        "minimum": lo,
+                        "maximum": hi,
+                    }
+                },
+                "required": ["epoch_s"],
+                "additionalProperties": false,
+            });
+            obj.insert("type".to_string(), JsonValue::String("object".to_string()));
+            obj.insert(
+                "properties".to_string(),
+                json!({ "$active.instant": inner }),
+            );
+            obj.insert("required".to_string(), json!(["$active.instant"]));
             obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
         }
         // Bytes normalize to integers on export.
@@ -1874,6 +1935,7 @@ impl TsGen<'_> {
                 // The exported form is the wrapper, not the magnitude.
                 "{ \"$active.duration\": { ms: number } }".to_string()
             }
+            ActiveType::Instant => "{ \"$active.instant\": { epoch_s: number } }".to_string(),
             ActiveType::Int | ActiveType::Float | ActiveType::Bytes => "number".to_string(),
             ActiveType::String | ActiveType::Secret => "string".to_string(),
             ActiveType::Blob => "{ \"$active.blob\": { hash: string; size: number; media_type: string; tainted: boolean; payload_b64?: string } }".to_string(),
@@ -2083,6 +2145,17 @@ impl TsGen<'_> {
                     ms.push_str(&format!(".max({max})"));
                 }
                 format!("z.object({{ \"$active.duration\": z.object({{ ms: {ms} }}) }})")
+            }
+            ActiveType::Instant => {
+                let mut epoch = "z.number().int()".to_string();
+                let lo = literal_number(self.module, field.min)
+                    .unwrap_or_else(|| JsonValue::from(crate::types::INSTANT_MIN_EPOCH_S));
+                let hi = literal_number(self.module, field.max)
+                    .unwrap_or_else(|| JsonValue::from(crate::types::INSTANT_MAX_EPOCH_S));
+                epoch.push_str(&format!(".min({lo}).max({hi})"));
+                format!(
+                    "z.object({{ \"$active.instant\": z.object({{ epoch_s: {epoch} }}).strict() }}).strict()"
+                )
             }
             ActiveType::Bytes => "z.number().int()".to_string(),
             ActiveType::Secret => "z.string()".to_string(),
@@ -2567,6 +2640,10 @@ impl GoGen<'_> {
             ActiveType::Float => "float64".to_string(),
             ActiveType::String | ActiveType::Secret | ActiveType::Enum(_) => "string".to_string(),
             ActiveType::Blob => "ActiveBlob".to_string(),
+            ActiveType::Instant => {
+                "struct { Instant struct { EpochS int64 `json:\"epoch_s\"` } `json:\"$active.instant\"` }"
+                    .to_string()
+            }
             ActiveType::Table { .. } => "map[string]interface{}".to_string(),
             // Unreachable: `schema_to_go` refuses a disjunction before
             // generation (Go has no union type).
@@ -2871,6 +2948,10 @@ impl RustGen<'_> {
                 // below as `ActiveBlob`: hash, size, media type, taint.
                 ActiveType::Blob => "ActiveBlob".to_string(),
                 ActiveType::Duration | ActiveType::Bytes => "u64".to_string(),
+                ActiveType::Instant => {
+                    "std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, i64>>"
+                        .to_string()
+                }
                 ActiveType::Table { .. } => {
                     "std::collections::HashMap<String, serde_json::Value>".to_string()
                 }
@@ -3194,6 +3275,7 @@ impl PythonGen<'_> {
             // Shared identity shape (spec/blob.md §5), emitted once
             // below as an `ActiveBlob` TypedDict.
             ActiveType::Blob => "ActiveBlob".to_string(),
+            ActiveType::Instant => "typing.Mapping[str, typing.Mapping[str, int]]".to_string(),
             ActiveType::Enum(members) => {
                 // A material member cannot be redacted into a valid
                 // Literal; fall back to an unconstrained string.
@@ -3414,6 +3496,9 @@ fn tf_type(module: &Module, id: NodeId, path: &str) -> Result<String, String> {
             ActiveType::String | ActiveType::Secret | ActiveType::Enum(_) => {
                 Ok("string".to_string())
             }
+            ActiveType::Instant => Ok(
+                "object({ \"$active.instant\" = object({ epoch_s = number }) })".to_string(),
+            ),
             ActiveType::Blob => Err(format!(
                 "field '{path}' is a Blob; Terraform has no representation for the wire identity wrapper"
             )),
@@ -3755,6 +3840,11 @@ fn tf_default_value(
                 .and_then(|inner| inner.get("ms"))
                 .map(|ms| ms.to_string())
                 .ok_or_else(|| format!("field '{path}' default is not a duration")),
+            ActiveType::Instant => value
+                .get("$active.instant")
+                .and_then(|inner| inner.get("epoch_s"))
+                .map(|epoch| epoch.to_string())
+                .ok_or_else(|| format!("field '{path}' default is not an instant")),
             ActiveType::Bytes | ActiveType::Int | ActiveType::Float => value
                 .as_f64()
                 .map(|_| value.to_string())

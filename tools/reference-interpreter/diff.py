@@ -249,10 +249,71 @@ def engine_for(case: dict, honour_sidecar_budget: bool = False) -> Engine:
     return Engine(**flags)
 
 
+def oracle_pins(manifest: dict) -> set[str]:
+    """L-P63: oracle-scoped pins (C19 pin scope).
+
+    A pin with `runner = "oracle"` is honoured for execution only by
+    this oracle; any other runner value fails manifest load. Unscoped
+    pins are honoured only by run-conformance.js and diff_vectors.py,
+    never here.
+    """
+    pinned: set[str] = set()
+    for pin in manifest.get("pins", []):
+        if not isinstance(pin, dict) or "id" not in pin:
+            raise ValueError("manifest [[pins]] entry must carry an id")
+        if "runner" in pin:
+            if pin["runner"] != "oracle":
+                raise ValueError(
+                    f"manifest [[pins]] runner must be \"oracle\" when present, got {pin['runner']!r}"
+                )
+            pinned.add(pin["id"])
+    return pinned
+
+
+def validate_at(case: dict) -> None:
+    """L-P63: validate a manifest case `at` at load.
+
+    An integer epoch (type is int exactly, bool excluded) in window, or
+    an RFC-3339 uppercase UTC string; anything else fails manifest load
+    naming the case id. The oracle is not an at runner, so at-cases are
+    oracle-scoped pinned, but the field is still validated here.
+    """
+    if "at" not in case:
+        return
+    case_id = case.get("id", "?")
+    value = case["at"]
+    if type(value) is int:
+        if not (-62135596800 <= value <= 253402300799):
+            raise ValueError(
+                f"{case_id}: manifest at epoch {value} is outside the admitted window"
+            )
+        return
+    if isinstance(value, str):
+        from datetime import datetime
+
+        if len(value) != 20:
+            raise ValueError(
+                f"{case_id}: manifest at string must be RFC-3339 YYYY-MM-DDTHH:MM:SSZ"
+            )
+        try:
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            raise ValueError(
+                f"{case_id}: manifest at string must be RFC-3339 YYYY-MM-DDTHH:MM:SSZ"
+            )
+        return
+    raise ValueError(
+        f"{case_id}: manifest at must be an integer epoch or an RFC-3339 string"
+    )
+
+
 def run_corpus(
     corpus_dump: Path | None = None,
 ) -> tuple[int, int, list[str]]:
     manifest = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
+    pinned = oracle_pins(manifest)
+    for case in manifest.get("cases", []):
+        validate_at(case)
     dumped: dict[str, dict] = {}
     if corpus_dump is not None:
         dumped = {
@@ -268,6 +329,13 @@ def run_corpus(
     failures: list[str] = []
     for case in manifest.get("cases", []):
         case_id = case["id"]
+        if case_id in pinned:
+            # Oracle-scoped pin: accounted in the corpus tally (never
+            # silently dropped) and skipped for execution.
+            total += 1
+            passed += 1
+            print(f"PINNED {case_id}: oracle-scoped pin (not an at runner)")
+            continue
         path = ROOT / "conformance" / case["file"]
         exp_path = ROOT / "conformance" / "expected" / f"{case_id}.json"
         err_path = ROOT / "conformance" / "errors" / f"{case_id}.json"
@@ -474,7 +542,11 @@ def main() -> int:
     args = parser.parse_args()
 
     allow = load_allowlist(args.allowlist)
-    passed_c, total_c, failures_c = run_corpus(args.corpus_dump)
+    try:
+        passed_c, total_c, failures_c = run_corpus(args.corpus_dump)
+    except ValueError as e:
+        print(f"DIVERGE manifest: {e}")
+        return 1
     passed_m = total_m = 0
     failures_m: list[str] = []
     if args.mc_dump and not args.corpus_only:

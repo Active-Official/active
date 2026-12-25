@@ -381,6 +381,10 @@ fn render_value(value: &Value, operand: bool, depth: usize) -> Result<String, Re
             "non-source-value",
             "blob value has no canonical source form",
         )),
+        Value::Instant(_) => Err(RenderError::new(
+            "non-source-value",
+            "instant value has no canonical source form",
+        )),
     }
 }
 
@@ -465,6 +469,10 @@ fn render_node(
                 "secret locator is not an admitted env locator",
             )),
         },
+        Node::Clock => Err(RenderError::new(
+            "non-closed",
+            "clock.now has no canonical source form",
+        )),
         Node::Binary { op, lhs, rhs } => {
             let prec = binop_precedence(*op);
             let lhs_node = arena.get(lhs.0 as usize);
@@ -590,7 +598,7 @@ pub fn canonical_value_source(arena: &[Node], id: NodeId) -> Result<String, Rend
 }
 
 /// `canonical_evaluated_scalar_source`: the exhaustive renderer over the
-/// 11 evaluated `Value` variants, used only for benign gset candidates.
+/// 12 evaluated `Value` variants, used only for benign gset candidates.
 /// No wildcard arm: Item 12 adds the `Instant` arm.
 pub fn canonical_evaluated_scalar_source(value: &Value) -> Result<String, RenderError> {
     match value {
@@ -620,6 +628,10 @@ pub fn canonical_evaluated_scalar_source(value: &Value) -> Result<String, Render
         Value::Blob { .. } => Err(RenderError::new(
             "non-source-value",
             "blob has no evaluated scalar source form",
+        )),
+        Value::Instant(_) => Err(RenderError::new(
+            "non-source-value",
+            "instant has no evaluated scalar source form",
         )),
     }
 }
@@ -803,6 +815,12 @@ fn validate_closed_expr(
                 Some(id),
             )),
         },
+        Node::Clock => Err(shape_error(
+            module,
+            "non-closed",
+            "clock.now is not a closed overlay value",
+            Some(id),
+        )),
         Node::Ident(_) => Err(shape_error(
             module,
             "non-closed",
@@ -1809,9 +1827,11 @@ fn value_scalar_for_apply(value: &Value) -> Result<(), &'static str> {
         | Value::String(_)
         | Value::DurationMs(_)
         | Value::Secret(_) => Ok(()),
-        Value::Quantity(_, _) | Value::Array(_) | Value::Table(_) | Value::Blob { .. } => {
-            Err("non-scalar")
-        }
+        Value::Quantity(_, _)
+        | Value::Array(_)
+        | Value::Table(_)
+        | Value::Blob { .. }
+        | Value::Instant(_) => Err("non-scalar"),
     }
 }
 
@@ -2575,6 +2595,52 @@ mod tests {
 
     fn outcome_error_code(outcome: &OverlayApplyOutcome) -> String {
         outcome.error.as_ref().map(|e| e.code()).unwrap_or_default()
+    }
+
+    #[test]
+    fn overlay_apply_judges_clock_window_before_demand_closure() {
+        // RULING C20: an out-of-window engine clock is E056 before any
+        // overlay demand closure or budget work; base is judged first.
+        let parsed = parse_overlay(&overlay_src(
+            &["agent-a"],
+            &[op_map_put("b", "1", "agent-a", 1)],
+        ));
+        let module = parse("a = 1\n", "base.active").expect("base parse");
+        let mut base_engine = crate::eval::Engine::hermetic();
+        base_engine.capabilities = CapabilitySet::all();
+        base_engine.clock = Some(253_402_300_800);
+        let overlay_engine = base_engine.clone();
+        let outcome = crate::eval::Engine::evaluate_overlay_apply(
+            &base_engine,
+            &module,
+            &overlay_engine,
+            &parsed.module,
+            &parsed.overlay,
+        );
+        assert_eq!(outcome_error_code(&outcome), "E056");
+        assert_eq!(
+            outcome_error_message(&outcome),
+            "clock instant 253402300800 is outside [-62135596800, 253402300799]"
+        );
+        assert!(outcome.result.is_none() && outcome.report.is_none());
+
+        let mut base_ok = crate::eval::Engine::hermetic();
+        base_ok.capabilities = CapabilitySet::all();
+        base_ok.clock = Some(1000);
+        let mut overlay_bad = base_ok.clone();
+        overlay_bad.clock = Some(-62_135_596_801);
+        let outcome = crate::eval::Engine::evaluate_overlay_apply(
+            &base_ok,
+            &module,
+            &overlay_bad,
+            &parsed.module,
+            &parsed.overlay,
+        );
+        assert_eq!(outcome_error_code(&outcome), "E056");
+        assert_eq!(
+            outcome_error_message(&outcome),
+            "clock instant -62135596801 is outside [-62135596800, 253402300799]"
+        );
     }
 
     struct Tree {

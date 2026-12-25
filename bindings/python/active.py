@@ -146,6 +146,9 @@ class Module:
         # for the default path; a budget call fails loudly instead of
         # ignoring the budget.
         self._eval_budget = exports.get("active_eval_json_budget")
+        # L-P63: optional deterministic-clock export (same loud-failure
+        # rule as the budget surface when a clock call is made).
+        self._eval_options = exports.get("active_eval_json_options")
         self._free = exports["active_free"]
         self._mem = instance.exports(self._store)["memory"]
         major = exports["active_abi_version"](self._store)
@@ -323,7 +326,107 @@ class Module:
             if slot is not None:
                 self._free(self._store, slot, 4)
 
-    def check(self, source: str, budget: dict | None = None) -> list[Diagnostic]:
+    def _call_eval_options(self, source: str, options: dict) -> dict:
+        """Evaluate with a JSON options object through the WASM export.
+
+        `options` admits `pure` (bool), `caps` (string), `budget` (the
+        seven-field object), and `at` (epoch seconds, an integer in the
+        admitted window). A malformed object comes back as a
+        BAD_ARGUMENT envelope, not a host error.
+        """
+        if self._eval_options is None:
+            raise ActiveError(
+                "module predates the deterministic clock "
+                "(missing active_eval_json_options); rebuild active_wasm.wasm"
+            )
+        src = self._encode_source(source)
+        payload = json.dumps(options, separators=(",", ":")).encode("utf-8")
+        sptr: int | None = None
+        sn: int = 0
+        optr: int | None = None
+        on: int = 0
+        slot: int | None = None
+        res: int = 0
+        env_len: int = 0
+        try:
+            sptr, sn = self._write(src)
+            optr, on = self._write(payload)
+            slot, _ = self._write(b"\x00" * 4)
+            try:
+                res = self._eval_options(self._store, sptr, sn, optr, on, slot)
+            except Exception as e:
+                raise ActiveError(f"evaluation trapped: {e}") from e
+            try:
+                env_len = self._u32(slot)
+                raw = self._read(res, env_len)
+            finally:
+                self._free(self._store, res, env_len)
+            try:
+                env = json.loads(raw)
+            except Exception as e:
+                raise ActiveError(f"envelope is not JSON: {e}") from e
+            if not isinstance(env, dict):
+                raise ActiveError("envelope is not an object")
+            self._wall_supported = env.get("wall_supported") is True
+            return env
+        finally:
+            if sptr is not None:
+                self._free(self._store, sptr, sn)
+            if optr is not None:
+                self._free(self._store, optr, on)
+            if slot is not None:
+                self._free(self._store, slot, 4)
+
+    @staticmethod
+    def _validate_clock_epoch_s(clock_epoch_s: object) -> int | None:
+        """Validate the optional L-P63 clock argument before allocation.
+
+        ``None`` means no clock. A bool or non-int is TypeError; an
+        out-of-window integer is ValueError.
+        """
+        if clock_epoch_s is None:
+            return None
+        if isinstance(clock_epoch_s, bool) or not isinstance(clock_epoch_s, int):
+            raise TypeError("clock_epoch_s must be an int or None")
+        if clock_epoch_s < -62135596800 or clock_epoch_s > 253402300799:
+            raise ValueError(
+                "clock_epoch_s must be in [-62135596800, 253402300799]"
+            )
+        return clock_epoch_s
+
+    def _call_eval_with(
+        self, source: str, budget: dict | None, clock_epoch_s: int | None
+    ) -> dict:
+        """Dispatch one evaluation to the legacy or options export (C19).
+
+        ``clock_epoch_s is None`` uses the legacy export (missing
+        ``active_eval_json_options`` is not an error). A declared clock
+        validates type/window first (before allocation), then requires
+        the options export (missing = ActiveError naming
+        ``active_eval_json_options``), never falling back to clockless.
+        """
+        validated = self._validate_clock_epoch_s(clock_epoch_s)
+        if validated is None:
+            if budget is None:
+                return self._call_eval(source)
+            return self._call_eval_budget(source, budget)
+        if self._eval_options is None:
+            raise ActiveError(
+                "module predates the deterministic clock "
+                "(missing active_eval_json_options); rebuild active_wasm.wasm"
+            )
+        options: dict = {"clock_epoch_s": validated}
+        if budget is not None:
+            options["budget"] = budget
+        return self._call_eval_options(source, options)
+
+    def check(
+        self,
+        source: str,
+        budget: dict | None = None,
+        *,
+        clock_epoch_s: int | None = None,
+    ) -> list[Diagnostic]:
         """Parse and evaluate; return structured diagnostics (empty if clean).
 
         The module runs the hermetic engine (resilient default), so this
@@ -333,12 +436,11 @@ class Module:
         an envelope without items is a version-skewed module, never a
         clean bill — returning [] here would be a false clean. An optional
         budget object is forwarded to the engine (see ``validate``).
+        ``clock_epoch_s`` declares the deterministic instant (L-P63): None
+        uses the legacy export, a value is validated before allocation and
+        forwarded through ``active_eval_json_options``.
         """
-        env = (
-            self._call_eval(source)
-            if budget is None
-            else self._call_eval_budget(source, budget)
-        )
+        env = self._call_eval_with(source, budget, clock_epoch_s)
         return self._diagnostics(env)
 
     def _diagnostics(self, env: dict) -> list[Diagnostic]:
@@ -370,7 +472,13 @@ class Module:
             )
         return out
 
-    def validate(self, source: str, budget: dict | None = None) -> list[Diagnostic]:
+    def validate(
+        self,
+        source: str,
+        budget: dict | None = None,
+        *,
+        clock_epoch_s: int | None = None,
+    ) -> list[Diagnostic]:
         """Validation step of the agent loop: the hermetic verdict.
 
         Returns the same structured diagnostics as check(): on this
@@ -399,15 +507,15 @@ class Module:
         * the optional per-call ``budget`` above, forwarded to the same
           engine (the C ABI surface exposes the same ceilings natively).
         """
-        return self.check(source, budget)
+        return self.check(source, budget, clock_epoch_s=clock_epoch_s)
 
-    def eval(self, source: str) -> dict:
+    def eval(self, source: str, *, clock_epoch_s: int | None = None) -> dict:
         """Evaluate and return the redacted JSON value (raises on refusal).
 
         A malformed ok:true envelope (missing or non-dict value) raises
         instead of returning a plausible-looking empty dict.
         """
-        env = self._call_eval(source)
+        env = self._call_eval_with(source, None, clock_epoch_s)
         if not env.get("ok", False):
             raise ActiveError(f"refused: {env.get('diagnostics', '')[:200]}")
         value = env.get("json")
@@ -415,7 +523,9 @@ class Module:
             raise ActiveError("envelope ok without a JSON object value")
         return value
 
-    def eval_resilient(self, source: str) -> tuple[dict | None, list[Diagnostic]]:
+    def eval_resilient(
+        self, source: str, *, clock_epoch_s: int | None = None
+    ) -> tuple[dict | None, list[Diagnostic]]:
         """Repair-path evaluation: the best-effort tree plus diagnostics.
 
         The envelope's ``ok`` flag stays the verdict: an error-severity
@@ -426,7 +536,7 @@ class Module:
         no object tree at all (a parse failure), which callers treat as
         unrepairable.
         """
-        env = self._call_eval(source)
+        env = self._call_eval_with(source, None, clock_epoch_s)
         value = env.get("json")
         if not isinstance(value, dict):
             value = None

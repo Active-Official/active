@@ -478,6 +478,8 @@ pub enum ActiveType {
     /// Content-addressed blob (PROPOSAL §1.1, spec/blob.md): bare
     /// `Blob` or `Blob(media_type = "...", max_size = N)`.
     Blob,
+    /// L-P63: a deterministic instant (epoch seconds in the pinned window).
+    Instant,
     Any,
     /// A schema disjunction (L-P10): the entry's branches live on
     /// `SchemaField.one_of` as schema nodes, so per-branch constraints
@@ -503,6 +505,7 @@ impl ActiveType {
             "Table" => Some(ActiveType::Table { closed: false }),
             "Secret" => Some(ActiveType::Secret),
             "Blob" => Some(ActiveType::Blob),
+            "Instant" => Some(ActiveType::Instant),
             "Any" => Some(ActiveType::Any),
             _ => None,
         }
@@ -530,8 +533,185 @@ impl ActiveType {
             ActiveType::Enum(values) => format!("Enum({})", values.join(", ")),
             ActiveType::Secret => "Secret".into(),
             ActiveType::Blob => "Blob".into(),
+            ActiveType::Instant => "Instant".into(),
             ActiveType::Any => "Any".into(),
             ActiveType::OneOf => "OneOf".into(),
         }
     }
+}
+
+/// L-P63: the admitted instant window, epoch seconds
+/// 0001-01-01T00:00:00Z ..= 9999-12-31T23:59:59Z.
+pub const INSTANT_MIN_EPOCH_S: i64 = -62_135_596_800;
+pub const INSTANT_MAX_EPOCH_S: i64 = 253_402_300_799;
+
+pub fn instant_in_window(epoch: i64) -> bool {
+    (INSTANT_MIN_EPOCH_S..=INSTANT_MAX_EPOCH_S).contains(&epoch)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// Why an `--at` / manifest instant spelling was refused (M1/M2/M3 exact
+/// reason strings). `Expected` covers every non-date-shaped failure;
+/// a well-shaped date with year 0000 is `Year`; an epoch-shaped token
+/// (even beyond i64) outside the window is `Epoch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstantParseError {
+    Expected,
+    Year,
+    Epoch,
+}
+
+impl InstantParseError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            InstantParseError::Expected => "expected YYYY-MM-DDTHH:MM:SSZ or epoch seconds",
+            InstantParseError::Year => "year outside 0001-9999",
+            InstantParseError::Epoch => "epoch seconds outside [-62135596800, 253402300799]",
+        }
+    }
+}
+
+/// Parse an `--at` value: strict uppercase RFC-3339 seconds
+/// (`YYYY-MM-DDTHH:MM:SSZ`, years 0001-9999, leap-aware) or an epoch
+/// token matching `0|-?[1-9][0-9]*` in the admitted window.
+pub fn parse_instant_value(text: &str) -> Result<i64, InstantParseError> {
+    let bytes = text.as_bytes();
+    let is_digit = |b: u8| b.is_ascii_digit();
+    let date_shaped = bytes.len() == 20
+        && is_digit(bytes[0])
+        && is_digit(bytes[1])
+        && is_digit(bytes[2])
+        && is_digit(bytes[3])
+        && bytes[4] == b'-'
+        && is_digit(bytes[5])
+        && is_digit(bytes[6])
+        && bytes[7] == b'-'
+        && is_digit(bytes[8])
+        && is_digit(bytes[9])
+        && bytes[10] == b'T'
+        && is_digit(bytes[11])
+        && is_digit(bytes[12])
+        && bytes[13] == b':'
+        && is_digit(bytes[14])
+        && is_digit(bytes[15])
+        && bytes[16] == b':'
+        && is_digit(bytes[17])
+        && is_digit(bytes[18])
+        && bytes[19] == b'Z';
+    if date_shaped {
+        return parse_rfc3339_instant(text);
+    }
+    // Epoch grammar: 0 | -?(0| [1-9][0-9]*), with -0 refused as Expected
+    // (M1/M2/M3: -0 is a non-matching token on the CLI spelling).
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let epoch_shaped = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" && !text.starts_with('-') || digits.as_bytes()[0] != b'0');
+    if epoch_shaped {
+        return match text.parse::<i64>() {
+            Ok(value) if instant_in_window(value) => Ok(value),
+            // A well-shaped integer beyond i64 is still the epoch reason.
+            _ => Err(InstantParseError::Epoch),
+        };
+    }
+    Err(InstantParseError::Expected)
+}
+
+/// Parse ONLY the uppercase RFC-3339 seconds form
+/// (`YYYY-MM-DDTHH:MM:SSZ`, years 0001-9999, leap-aware). Used by the
+/// conformance manifest `at` field, which admits a date-time string but
+/// never a quoted epoch (the epoch spelling is the integer token only).
+pub fn parse_rfc3339_instant(text: &str) -> Result<i64, InstantParseError> {
+    let bytes = text.as_bytes();
+    let is_digit = |b: u8| b.is_ascii_digit();
+    let date_shaped = bytes.len() == 20
+        && is_digit(bytes[0])
+        && is_digit(bytes[1])
+        && is_digit(bytes[2])
+        && is_digit(bytes[3])
+        && bytes[4] == b'-'
+        && is_digit(bytes[5])
+        && is_digit(bytes[6])
+        && bytes[7] == b'-'
+        && is_digit(bytes[8])
+        && is_digit(bytes[9])
+        && bytes[10] == b'T'
+        && is_digit(bytes[11])
+        && is_digit(bytes[12])
+        && bytes[13] == b':'
+        && is_digit(bytes[14])
+        && is_digit(bytes[15])
+        && bytes[16] == b':'
+        && is_digit(bytes[17])
+        && is_digit(bytes[18])
+        && bytes[19] == b'Z';
+    if !date_shaped {
+        return Err(InstantParseError::Expected);
+    }
+    let pair =
+        |i: usize| -> i64 { i64::from(bytes[i] - b'0') * 10 + i64::from(bytes[i + 1] - b'0') };
+    let year = pair(0) * 100 + pair(2);
+    if year == 0 {
+        return Err(InstantParseError::Year);
+    }
+    let (month, day, hour, minute, second) = (pair(5), pair(8), pair(11), pair(14), pair(17));
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=max_day).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(InstantParseError::Expected);
+    }
+    let days = days_from_civil(year, month as u32, day as u32);
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Normalised RFC-3339 UTC seconds for an in-window epoch. Out-of-window
+/// epochs render their proleptic date verbatim (year may exceed 9999 or
+/// go non-positive); callers that promise the normalised form only pass
+/// in-window values.
+pub fn format_instant_rfc3339(epoch: i64) -> String {
+    let days = epoch.div_euclid(86_400);
+    let secs = epoch.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    )
 }

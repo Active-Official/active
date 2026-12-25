@@ -493,6 +493,7 @@ fn kind_name(value: &Value) -> &'static str {
         Value::Table(_) => "Table",
         Value::Secret(_) => "Secret",
         Value::Blob { .. } => "Blob",
+        Value::Instant(_) => "Instant",
     }
 }
 

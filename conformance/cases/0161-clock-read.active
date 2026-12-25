@@ -1,0 +1,8 @@
+a = clock.now
+b = a + 10s
+eq_self = a == a
+neq = a != b
+lt = a < b
+le = a <= a
+gt = b > a
+ge = b >= a

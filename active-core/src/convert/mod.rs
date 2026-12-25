@@ -123,6 +123,9 @@ fn json_of(v: &Value, include_payloads: bool) -> JsonValue {
         // a fixed point: the bare `{ "%": n }` / `{ "MiB": n }` forms
         // were table-shaped, and `%` is not even an identifier, so
         // import mangled the unit and lost the type (LANG-B-019).
+        Value::Instant(epoch) => json!({
+            "$active.instant": { "epoch_s": epoch }
+        }),
         Value::Quantity(n, unit) => {
             // Zero is signless in the canonical spelling (G13/P3b).
             let value = if !n.is_finite() {
@@ -909,6 +912,9 @@ fn value_to_toml_literal(v: &Value) -> String {
         Value::DurationMs(ms) => format!("{}ms", ms),
         Value::Quantity(n, unit) => unit.format_amount(*n),
         Value::Secret(_) => "\"***SECRET***\"".into(),
+        Value::Instant(epoch) => {
+            format!("{{ \"$active.instant\" = {{ epoch_s = {epoch} }} }}")
+        }
         // Identity reference: TOML carries the blob identity, never
         // payload bytes (same contract as JSON).
         Value::Blob {

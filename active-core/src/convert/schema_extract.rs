@@ -36,7 +36,7 @@ const MAX_SCHEMA_FORM_DEPTH: usize = 256;
 const FORM_MAGIC: &[u8] = b"active-live-schema\0";
 /// The format version. A bump is a format change. Version 2 adds the
 /// root-schema `check` rules; version 1 forms decode with no checks.
-const FORM_VERSION: u32 = 4;
+const FORM_VERSION: u32 = 5;
 /// A hostile count cannot force an allocation past this many entries.
 const MAX_FORM_ENTRIES: usize = 1_000_000;
 
@@ -92,6 +92,7 @@ const V_ARRAY: u8 = 7;
 const V_TABLE: u8 = 8;
 const V_BLOB: u8 = 9;
 const V_REDACTED: u8 = 10;
+const V_INSTANT: u8 = 11;
 
 /// Extract the redacted schema-only form of a parsed module.
 ///
@@ -190,7 +191,9 @@ pub fn extract_schema_form(
 /// The feature-floor version actually encoded: 2 baseline; 3 when a
 /// collected table carries contracts or a non-root table carries checks;
 /// 4 when a collected, non-redacted node is a Match (a Match redacted to
-/// T_REDACTED or living outside the closure does not raise it).
+/// T_REDACTED or living outside the closure does not raise it); 5 iff a
+/// collected, non-redacted node is Clock or any collected field type is
+/// Instant (L-P63, gated the same way).
 fn schema_form_version(
     module: &Module,
     profile: &SecretProfile,
@@ -199,9 +202,22 @@ fn schema_form_version(
 ) -> Result<u32, ExtractError> {
     let mut version = 2;
     for id in order {
-        // Item 12 (Clock/Instant) raises 5 in that item's ruling.
         if matches!(module.get(*id), Some(Node::Match { .. })) && !profile.node_is_secret(*id) {
             version = version.max(4);
+        }
+        // L-P63: a collected Clock node or an Instant-typed field raises
+        // form 5, unless the node is emitted redacted (a secret Clock
+        // node encodes as T_REDACTED and does not raise it).
+        let clock_or_instant = match module.get(*id) {
+            Some(Node::Clock) => true,
+            Some(Node::SchemaField { field }) => {
+                matches!(field.typ, ActiveType::Instant)
+            }
+            Some(Node::Literal(Value::Instant(_))) => true,
+            _ => false,
+        };
+        if clock_or_instant && !profile.node_is_secret(*id) {
+            version = version.max(5);
         }
         if let Some(Node::SchemaTable { contracts, .. }) = module.get(*id) {
             if !contracts.is_empty() {
@@ -1246,6 +1262,7 @@ fn collect(
             children.push(*scrutinee);
             children.extend(arms.iter().map(|arm| arm.body));
         }
+        Node::Clock => {}
         Node::Literal(_) | Node::Ident(_) => {}
     }
     for child in children {
@@ -1297,6 +1314,7 @@ fn encode_node(
             encode_optional_index(writer, *default, indices)?;
         }
         Node::Secret { .. } => writer.u8(T_REDACTED),
+        Node::Clock => writer.u8(T_CLOCK),
         Node::ContentAddressed { media_type, data } => {
             writer.u8(T_CONTENT);
             writer.u32(index_of(*media_type, indices)?);
@@ -1515,10 +1533,11 @@ fn encode_type(writer: &mut Writer, typ: &ActiveType, profile: &SecretProfile) {
         ActiveType::Blob => writer.u8(10),
         ActiveType::Any => writer.u8(11),
         ActiveType::OneOf => writer.u8(12),
+        ActiveType::Instant => writer.u8(13),
     }
 }
 
-fn decode_type(reader: &mut Reader<'_>) -> Result<ActiveType, ExtractError> {
+fn decode_type(reader: &mut Reader<'_>, version: u32) -> Result<ActiveType, ExtractError> {
     Ok(match reader.u8()? {
         0 => ActiveType::Null,
         1 => ActiveType::Bool,
@@ -1542,6 +1561,12 @@ fn decode_type(reader: &mut Reader<'_>) -> Result<ActiveType, ExtractError> {
         10 => ActiveType::Blob,
         11 => ActiveType::Any,
         12 => ActiveType::OneOf,
+        13 => {
+            if version < 5 {
+                return Err("schema form version does not support Instant");
+            }
+            ActiveType::Instant
+        }
         _ => return Err("schema form type tag is invalid"),
     })
 }
@@ -1639,6 +1664,10 @@ fn encode_value(
             writer.u8(V_DURATION);
             writer.u64(*ms);
         }
+        Value::Instant(epoch) => {
+            writer.u8(V_INSTANT);
+            writer.i64(*epoch);
+        }
         Value::Quantity(amount, unit) => {
             writer.u8(V_QUANTITY);
             writer.u64(amount.to_bits());
@@ -1695,7 +1724,11 @@ fn encode_value(
     Ok(())
 }
 
-fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractError> {
+fn decode_value(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    version: u32,
+) -> Result<Value, ExtractError> {
     if depth > MAX_SCHEMA_FORM_DEPTH {
         return Err("schema form value is nested too deeply");
     }
@@ -1706,6 +1739,12 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractE
         V_FLOAT => Value::Float(f64::from_bits(reader.u64()?)),
         V_STRING => Value::String(reader.text()?),
         V_DURATION => Value::DurationMs(reader.u64()?),
+        V_INSTANT => {
+            if version < 5 {
+                return Err("schema form version does not support Instant");
+            }
+            Value::Instant(reader.i64()?)
+        }
         V_QUANTITY => {
             let amount = f64::from_bits(reader.u64()?);
             let unit =
@@ -1716,7 +1755,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractE
             let count = reader.count()?;
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
-                items.push(decode_value(reader, depth + 1)?);
+                items.push(decode_value(reader, depth + 1, version)?);
             }
             Value::Array(items)
         }
@@ -1725,7 +1764,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractE
             let mut entries = indexmap::IndexMap::with_capacity(count);
             for _ in 0..count {
                 let name = reader.text()?;
-                entries.insert(name, decode_value(reader, depth + 1)?);
+                entries.insert(name, decode_value(reader, depth + 1, version)?);
             }
             Value::Table(entries)
         }
@@ -1760,7 +1799,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize) -> Result<Value, ExtractE
 fn decode_node(reader: &mut Reader<'_>, count: usize, version: u32) -> Result<Node, ExtractError> {
     Ok(match reader.u8()? {
         T_REDACTED => Node::Literal(Value::String(MARKER.to_string())),
-        T_LITERAL => Node::Literal(decode_value(reader, 0)?),
+        T_LITERAL => Node::Literal(decode_value(reader, 0, version)?),
         T_ENV => Node::Env {
             name: reader.text()?,
             default: reader.optional_index(count)?,
@@ -1859,7 +1898,7 @@ fn decode_node(reader: &mut Reader<'_>, count: usize, version: u32) -> Result<No
             },
         },
         T_SCHEMA_FIELD => {
-            let typ = decode_type(reader)?;
+            let typ = decode_type(reader, version)?;
             let mut slots: [Option<NodeId>; 12] = [None; 12];
             for slot in &mut slots {
                 *slot = reader.optional_index(count)?;
@@ -2006,7 +2045,12 @@ fn decode_node(reader: &mut Reader<'_>, count: usize, version: u32) -> Result<No
                 arms,
             }
         }
-        T_CLOCK => return Err("schema form version does not support Clock"),
+        T_CLOCK => {
+            if version < 5 {
+                return Err("schema form version does not support Clock");
+            }
+            Node::Clock
+        }
         _ => return Err("schema form node tag is invalid"),
     })
 }

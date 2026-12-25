@@ -254,6 +254,7 @@ fn a_loader_digest_mismatch_is_e048() {
         )]),
         env: BTreeMap::new(),
         profile_override: None,
+        clock: None,
     };
     let sandbox = Sandbox::new(closure).expect("literal closure");
     let diagnostics = sandbox

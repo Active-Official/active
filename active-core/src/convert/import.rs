@@ -87,7 +87,7 @@ impl Emitter {
                     "W009",
                     format!("top-level {} wrapped as 'value'", Self::kind_name(other)),
                 );
-                let inline = self.inline(other);
+                let inline = self.inline(other, "value");
                 out.push_str(&format!("value = {inline}\n"));
             }
         }
@@ -139,6 +139,14 @@ impl Emitter {
             };
             if let Some(lit) = duration_literal(val) {
                 out.push_str(&format!("{pad}{clean} = {lit}\n"));
+                continue;
+            }
+            // L-P63: the reserved instant wrapper has no Active literal
+            // (Instants come from a run's declared clock), so it imports
+            // as null with a loud W021 - the $active.float precedent.
+            if let Some(note) = instant_literal_note(val, &child) {
+                self.note("W021", note);
+                out.push_str(&format!("{pad}{clean} = null\n"));
                 continue;
             }
             if bare_duration_shape(val) {
@@ -194,7 +202,7 @@ impl Emitter {
                     out.push_str(&format!("{pad}}}\n"));
                 }
                 _ => {
-                    let inline = self.inline(val);
+                    let inline = self.inline(val, &child);
                     out.push_str(&format!("{pad}{clean} = {inline}\n"));
                 }
             }
@@ -218,7 +226,7 @@ impl Emitter {
     /// surface). Numbers prefer Int; u64 beyond i64::MAX falls back
     /// to Float with a W010 note (precision documented in
     /// spec/converters.md §4).
-    fn inline(&mut self, val: &JsonValue) -> String {
+    fn inline(&mut self, val: &JsonValue, path: &str) -> String {
         match val {
             JsonValue::Null => "null".to_string(),
             JsonValue::Bool(b) => b.to_string(),
@@ -270,12 +278,22 @@ impl Emitter {
             }
             JsonValue::String(s) => Self::quote(s),
             JsonValue::Array(items) => {
-                let parts: Vec<String> = items.iter().map(|item| self.inline(item)).collect();
+                // L-P63: an array element is a nested position; its W021
+                // path names the element (`arr[0]` form) at any depth.
+                let parts: Vec<String> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| self.inline(item, &format!("{path}[{index}]")))
+                    .collect();
                 format!("[{}]", parts.join(", "))
             }
             JsonValue::Object(map) => {
                 if let Some(lit) = duration_literal(val) {
                     return lit;
+                }
+                if let Some(note) = instant_literal_note(val, path) {
+                    self.note("W021", note);
+                    return "null".to_string();
                 }
                 match quantity_literal(val) {
                     Ok(Some(lit)) => return lit,
@@ -311,7 +329,12 @@ impl Emitter {
                     if clean != base {
                         self.note("W007", format!("key '{key}' collided with an earlier sanitized key; emitted as '{clean}'"));
                     }
-                    let inline = self.inline(item);
+                    let child = if path.is_empty() {
+                        clean.clone()
+                    } else {
+                        format!("{path}.{clean}")
+                    };
+                    let inline = self.inline(item, &child);
                     parts.push(format!("{clean} = {inline}"));
                 }
                 format!("{{ {} }}", parts.join(", "))
@@ -602,6 +625,47 @@ fn bare_duration_shape(val: &JsonValue) -> bool {
     match val.as_object() {
         Some(obj) if obj.len() == 1 => obj.get("ms").and_then(|v| v.as_u64()).is_some(),
         _ => false,
+    }
+}
+
+/// L-P63: recognise the reserved instant wrapper
+/// (`{"$active.instant": {"epoch_s": <int>}}`) exactly like
+/// [`duration_literal`] (one outer key, one inner key) and return the
+/// W021 note. An out-of-window integer takes the range variant; any
+/// other shape (extra keys, non-integer epoch) is not a wrapper and the
+/// caller imports a plain table.
+fn instant_literal_note(val: &JsonValue, path: &str) -> Option<String> {
+    let obj = val.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let inner = obj.get("$active.instant")?.as_object()?;
+    if inner.len() != 1 {
+        return None;
+    }
+    let value = inner.get("epoch_s")?;
+    let (shown, in_window) = if let Some(epoch) = value.as_i64() {
+        (epoch.to_string(), crate::types::instant_in_window(epoch))
+    } else {
+        // A JSON integer beyond i64 is still an out-of-window epoch. Only
+        // a JSON integer is an epoch: serde_json represents float/exponent
+        // tokens (for example 100.0 or 1e20) and integers beyond u64 as
+        // f64, and those are indistinguishable after parsing; all of them
+        // are non-integer epochs and degrade to a plain table, matching
+        // the raw integer grammar of C15.
+        let epoch = value.as_u64()?;
+        (epoch.to_string(), false)
+    };
+    if in_window {
+        Some(format!(
+            "instant at '{}' imported as null; Instants come from a run's clock",
+            display_path(path)
+        ))
+    } else {
+        Some(format!(
+            "epoch_s {shown} at '{}' is outside the admitted instant range; imported as null",
+            display_path(path)
+        ))
     }
 }
 

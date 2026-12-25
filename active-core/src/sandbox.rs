@@ -130,6 +130,245 @@ pub struct InputClosure {
     pub env: BTreeMap<String, Option<String>>,
     /// Host profile selection; checked against the document after parse.
     pub profile_override: Option<String>,
+    /// L-P63: the caller-declared evaluation instant (epoch seconds),
+    /// or `None` when no clock was declared. A declared instant is a
+    /// value input, not a wall-clock read.
+    pub clock: Option<i64>,
+}
+
+/// L-P63: what a validated manifest declares, without host I/O.
+pub struct ManifestSummary {
+    pub clock_s: Option<i64>,
+    pub has_document_b64: bool,
+}
+
+struct ParsedInclude {
+    key: String,
+    sha256: [u8; 32],
+    bytes: Option<String>,
+}
+
+struct ParsedManifest {
+    document_b64: Option<String>,
+    source_name: String,
+    includes: Vec<ParsedInclude>,
+    env: BTreeMap<String, Option<String>>,
+    profile: Option<String>,
+    clock_s: Option<i64>,
+}
+
+impl ParsedManifest {
+    /// Parse and validate the manifest JSON (no host reads; base64 payloads
+    /// are decoded in memory). Duplicate decoded keys at any level are
+    /// refused by `StrictJson`.
+    fn parse(json: &str) -> Result<Self, ClosureError> {
+        use base64::Engine as _;
+        let StrictJson(value): StrictJson = serde_json::from_str(json)
+            .map_err(|error| ClosureError::Manifest(error.to_string()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| ClosureError::Manifest("manifest must be an object".into()))?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "version"
+                    | "document_b64"
+                    | "source_name"
+                    | "includes"
+                    | "env"
+                    | "profile"
+                    | "clock_s"
+            ) {
+                return Err(ClosureError::Manifest(format!("unknown field `{key}`")));
+            }
+        }
+        let manifest_version = object.get("version").and_then(|v| v.as_u64());
+        if manifest_version != Some(1) && manifest_version != Some(2) {
+            return Err(ClosureError::Manifest("version must be 1 or 2".into()));
+        }
+        // L-P63: `clock_s` is a version-2 field; under version 1 it is an
+        // unknown field, preserving the v1 contract.
+        if manifest_version == Some(1) && object.contains_key("clock_s") {
+            return Err(ClosureError::Manifest("unknown field `clock_s`".into()));
+        }
+        let clock_s = match object.get("clock_s") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_i64()
+                    .ok_or_else(|| ClosureError::Manifest("clock_s must be an integer".into()))?,
+            ),
+        };
+        if let Some(epoch) = clock_s {
+            if !crate::types::instant_in_window(epoch) {
+                return Err(ClosureError::Manifest(format!(
+                    "clock_s {epoch} is outside the admitted instant range"
+                )));
+            }
+        }
+        if object.get("document_b64").is_some_and(|v| !v.is_string()) {
+            return Err(ClosureError::Manifest(
+                "document_b64 must be a string".into(),
+            ));
+        }
+        if object.get("source_name").is_some_and(|v| !v.is_string()) {
+            return Err(ClosureError::Manifest(
+                "source_name must be a string".into(),
+            ));
+        }
+        if object.get("profile").is_some_and(|v| !v.is_string()) {
+            return Err(ClosureError::Manifest("profile must be a string".into()));
+        }
+        for section in ["includes", "env"] {
+            if object.get(section).is_some_and(|v| !v.is_array()) {
+                return Err(ClosureError::Manifest(format!(
+                    "{section} must be an array"
+                )));
+            }
+        }
+        let document_b64 = match value.get("document_b64").and_then(|v| v.as_str()) {
+            Some(encoded) => {
+                if encoded.len() > 24 * 1024 * 1024 {
+                    return Err(ClosureError::Size("document_b64".into()));
+                }
+                Some(
+                    String::from_utf8(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .map_err(|error| ClosureError::Manifest(error.to_string()))?,
+                    )
+                    .map_err(|_| ClosureError::Manifest("document_b64 is not UTF-8".into()))?,
+                )
+            }
+            None => None,
+        };
+        let source_name = value
+            .get("source_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main.active")
+            .to_string();
+        let mut includes: Vec<ParsedInclude> = Vec::new();
+        let mut seen_keys: BTreeMap<String, ()> = BTreeMap::new();
+        if let Some(items) = value.get("includes").and_then(|v| v.as_array()) {
+            if items.len() > 256 {
+                return Err(ClosureError::Size("includes".into()));
+            }
+            for item in items {
+                for field in item.as_object().map(|o| o.keys()).into_iter().flatten() {
+                    if !matches!(field.as_str(), "path" | "sha256" | "bytes_b64") {
+                        return Err(ClosureError::Manifest(format!(
+                            "unknown include field `{field}`"
+                        )));
+                    }
+                }
+                let path = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ClosureError::Manifest("include path missing".into()))?;
+                let key = normalize_include_key(path)?;
+                if seen_keys.insert(key.clone(), ()).is_some() {
+                    return Err(ClosureError::Manifest(format!("duplicate include `{key}`")));
+                }
+                let digest = item
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ClosureError::Manifest("include sha256 missing".into()))?;
+                let sha256 = parse_hex_32(digest)
+                    .ok_or_else(|| ClosureError::Manifest("include sha256 is not 64 hex".into()))?;
+                if item.get("bytes_b64").is_some_and(|v| !v.is_string()) {
+                    return Err(ClosureError::Manifest(format!(
+                        "include `{path}` bytes_b64 must be a string"
+                    )));
+                }
+                let bytes = match item.get("bytes_b64").and_then(|v| v.as_str()) {
+                    Some(encoded) => {
+                        if encoded.len() > 24 * 1024 * 1024 {
+                            return Err(ClosureError::Size("includes".into()));
+                        }
+                        Some(
+                            String::from_utf8(
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(encoded)
+                                    .map_err(|error| ClosureError::Manifest(error.to_string()))?,
+                            )
+                            .map_err(|_| {
+                                ClosureError::Manifest(format!("include `{path}` is not UTF-8"))
+                            })?,
+                        )
+                    }
+                    None => None,
+                };
+                includes.push(ParsedInclude { key, sha256, bytes });
+            }
+        }
+        let mut env = BTreeMap::new();
+        if let Some(items) = value.get("env").and_then(|v| v.as_array()) {
+            if items.len() > 256 {
+                return Err(ClosureError::Size("env".into()));
+            }
+            for item in items {
+                for field in item.as_object().map(|o| o.keys()).into_iter().flatten() {
+                    if !matches!(field.as_str(), "name" | "set" | "value") {
+                        return Err(ClosureError::Manifest(format!(
+                            "unknown env field `{field}`"
+                        )));
+                    }
+                }
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ClosureError::Manifest("env name missing".into()))?;
+                if item.get("value").is_some_and(|v| !v.is_string()) {
+                    return Err(ClosureError::Manifest(format!(
+                        "env `{name}` value must be a string"
+                    )));
+                }
+                if item.get("set").is_some_and(|v| !v.is_boolean()) {
+                    return Err(ClosureError::Manifest(format!(
+                        "env `{name}` set must be a boolean"
+                    )));
+                }
+                if item
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|value| value.len() > 16 * 1024 * 1024)
+                {
+                    return Err(ClosureError::Size("env value".into()));
+                }
+                let set = item.get("set").and_then(|v| v.as_bool()).unwrap_or(false);
+                let value = if set {
+                    Some(
+                        item.get("value")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                ClosureError::Manifest(format!(
+                                    "env `{name}` is set without a value"
+                                ))
+                            })?
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                if env.contains_key(name) {
+                    return Err(ClosureError::Manifest(format!("duplicate env `{name}`")));
+                }
+                env.insert(name.to_string(), value);
+            }
+        }
+        let profile = value
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        Ok(Self {
+            document_b64,
+            source_name,
+            includes,
+            env,
+            profile,
+            clock_s,
+        })
+    }
 }
 
 impl fmt::Debug for InputClosure {
@@ -140,6 +379,7 @@ impl fmt::Debug for InputClosure {
             .field("includes", &self.includes.len())
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("profile_override", &self.profile_override)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -223,6 +463,10 @@ impl InputClosure {
             includes: normalized_includes,
             env: canonical_env,
             profile_override,
+            // L-P63: `new` keeps its live signature and sets no clock; a
+            // host may assign the public field before Sandbox::new, which
+            // validates the window.
+            clock: None,
         })
     }
 
@@ -234,181 +478,56 @@ impl InputClosure {
         document: Option<&str>,
         mut read_include: impl FnMut(&str) -> Result<String, String>,
     ) -> Result<Self, ClosureError> {
-        use base64::Engine as _;
-        let StrictJson(value): StrictJson = serde_json::from_str(json)
-            .map_err(|error| ClosureError::Manifest(error.to_string()))?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| ClosureError::Manifest("manifest must be an object".into()))?;
-        for key in object.keys() {
-            if !matches!(
-                key.as_str(),
-                "version" | "document_b64" | "source_name" | "includes" | "env" | "profile"
-            ) {
-                return Err(ClosureError::Manifest(format!("unknown field `{key}`")));
-            }
-        }
-        if object.get("version").and_then(|v| v.as_u64()) != Some(1) {
-            return Err(ClosureError::Manifest("version must be 1".into()));
-        }
-        if object.get("document_b64").is_some_and(|v| !v.is_string()) {
-            return Err(ClosureError::Manifest(
-                "document_b64 must be a string".into(),
-            ));
-        }
-        if object.get("source_name").is_some_and(|v| !v.is_string()) {
-            return Err(ClosureError::Manifest(
-                "source_name must be a string".into(),
-            ));
-        }
-        if object.get("profile").is_some_and(|v| !v.is_string()) {
-            return Err(ClosureError::Manifest("profile must be a string".into()));
-        }
-        for section in ["includes", "env"] {
-            if object.get(section).is_some_and(|v| !v.is_array()) {
-                return Err(ClosureError::Manifest(format!(
-                    "{section} must be an array"
-                )));
-            }
-        }
-        let document = match value.get("document_b64").and_then(|v| v.as_str()) {
-            Some(encoded) => {
-                if encoded.len() > 24 * 1024 * 1024 {
-                    return Err(ClosureError::Size("document_b64".into()));
-                }
-                String::from_utf8(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|error| ClosureError::Manifest(error.to_string()))?,
-                )
-                .map_err(|_| ClosureError::Manifest("document_b64 is not UTF-8".into()))?
-            }
+        let parsed = ParsedManifest::parse(json)?;
+        let document = match parsed.document_b64 {
+            Some(text) => text,
             None => document
                 .ok_or_else(|| ClosureError::Manifest("document is missing".into()))?
                 .to_string(),
         };
-        let source_name = value
-            .get("source_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("main.active")
-            .to_string();
         let mut includes = BTreeMap::new();
-        if let Some(items) = value.get("includes").and_then(|v| v.as_array()) {
-            if items.len() > 256 {
-                return Err(ClosureError::Size("includes".into()));
-            }
-            for item in items {
-                for field in item.as_object().map(|o| o.keys()).into_iter().flatten() {
-                    if !matches!(field.as_str(), "path" | "sha256" | "bytes_b64") {
-                        return Err(ClosureError::Manifest(format!(
-                            "unknown include field `{field}`"
-                        )));
-                    }
-                }
-                let path = item
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| ClosureError::Manifest("include path missing".into()))?;
-                let key = normalize_include_key(path)?;
-                if includes.contains_key(&key) {
-                    return Err(ClosureError::Manifest(format!("duplicate include `{key}`")));
-                }
-                let digest = item
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| ClosureError::Manifest("include sha256 missing".into()))?;
-                let sha256 = parse_hex_32(digest)
-                    .ok_or_else(|| ClosureError::Manifest("include sha256 is not 64 hex".into()))?;
-                if item.get("bytes_b64").is_some_and(|v| !v.is_string()) {
-                    return Err(ClosureError::Manifest(format!(
-                        "include `{path}` bytes_b64 must be a string"
-                    )));
-                }
-                let bytes = match item.get("bytes_b64").and_then(|v| v.as_str()) {
-                    Some(encoded) => {
-                        if encoded.len() > 24 * 1024 * 1024 {
-                            return Err(ClosureError::Size("includes".into()));
-                        }
-                        String::from_utf8(
-                            base64::engine::general_purpose::STANDARD
-                                .decode(encoded)
-                                .map_err(|error| ClosureError::Manifest(error.to_string()))?,
-                        )
-                        .map_err(|_| {
-                            ClosureError::Manifest(format!("include `{path}` is not UTF-8"))
-                        })?
-                    }
-                    None => read_include(&key).map_err(ClosureError::Manifest)?,
-                };
-                includes.insert(
-                    key,
-                    IncludeFile {
-                        bytes: Arc::from(bytes),
-                        sha256,
-                    },
-                );
-            }
+        for item in parsed.includes {
+            let bytes = match item.bytes {
+                Some(bytes) => bytes,
+                None => read_include(&item.key).map_err(ClosureError::Manifest)?,
+            };
+            includes.insert(
+                item.key,
+                IncludeFile {
+                    bytes: Arc::from(bytes),
+                    sha256: item.sha256,
+                },
+            );
         }
-        let mut env = BTreeMap::new();
-        if let Some(items) = value.get("env").and_then(|v| v.as_array()) {
-            if items.len() > 256 {
-                return Err(ClosureError::Size("env".into()));
+        let mut closure = Self::new(
+            document,
+            parsed.source_name,
+            includes,
+            parsed.env,
+            parsed.profile,
+        )?;
+        if let Some(epoch) = parsed.clock_s {
+            if !crate::types::instant_in_window(epoch) {
+                return Err(ClosureError::Manifest(format!(
+                    "clock_s {epoch} is outside the admitted instant range"
+                )));
             }
-            for item in items {
-                for field in item.as_object().map(|o| o.keys()).into_iter().flatten() {
-                    if !matches!(field.as_str(), "name" | "set" | "value") {
-                        return Err(ClosureError::Manifest(format!(
-                            "unknown env field `{field}`"
-                        )));
-                    }
-                }
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| ClosureError::Manifest("env name missing".into()))?;
-                if item.get("value").is_some_and(|v| !v.is_string()) {
-                    return Err(ClosureError::Manifest(format!(
-                        "env `{name}` value must be a string"
-                    )));
-                }
-                if item.get("set").is_some_and(|v| !v.is_boolean()) {
-                    return Err(ClosureError::Manifest(format!(
-                        "env `{name}` set must be a boolean"
-                    )));
-                }
-                if item
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|value| value.len() > 16 * 1024 * 1024)
-                {
-                    return Err(ClosureError::Size("env value".into()));
-                }
-                let set = item.get("set").and_then(|v| v.as_bool()).unwrap_or(false);
-                let value = if set {
-                    Some(
-                        item.get("value")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| {
-                                ClosureError::Manifest(format!(
-                                    "env `{name}` is set without a value"
-                                ))
-                            })?
-                            .to_string(),
-                    )
-                } else {
-                    None
-                };
-                if env.contains_key(name) {
-                    return Err(ClosureError::Manifest(format!("duplicate env `{name}`")));
-                }
-                env.insert(name.to_string(), value);
-            }
+            closure.clock = Some(epoch);
         }
-        let profile = value
-            .get("profile")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        Self::new(document, source_name, includes, env, profile)
+        Ok(closure)
+    }
+
+    /// L-P63: validate the manifest text WITHOUT reading the positional
+    /// document or any host include. The manifest-vs-document-read winner
+    /// is pinned: an invalid manifest is reported before the document is
+    /// opened. Returns the declared `clock_s` and whether the manifest
+    /// carries its own `document_b64`.
+    pub fn validate_manifest_json(json: &str) -> Result<ManifestSummary, ClosureError> {
+        let parsed = ParsedManifest::parse(json)?;
+        Ok(ManifestSummary {
+            clock_s: parsed.clock_s,
+            has_document_b64: parsed.document_b64.is_some(),
+        })
     }
 
     /// Declared env map. A name present with `None` is explicitly absent;
@@ -460,7 +579,7 @@ impl InputClosure {
     /// Deterministic closure identity (internal proof and memo token).
     pub fn id(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new_keyed(Self::closure_id_key());
-        hasher.update(b"active-sandbox-closure/v2");
+        hasher.update(b"active-sandbox-closure/v3");
         hasher.update(&[0u8]);
         put_str(&mut hasher, &self.document);
         put_str(&mut hasher, &self.source_name);
@@ -486,6 +605,18 @@ impl InputClosure {
             Some(profile) => {
                 hasher.update(&[1u8]);
                 put_str(&mut hasher, profile);
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+        // L-P63: a clocked closure and a clockless closure are distinct
+        // closures; the presence byte + epoch commits the id to the
+        // declared instant.
+        match self.clock {
+            Some(epoch) => {
+                hasher.update(&[1u8]);
+                hasher.update(&epoch.to_le_bytes());
             }
             None => {
                 hasher.update(&[0u8]);
@@ -633,6 +764,15 @@ impl Sandbox {
             if !env_names.insert(canonical_env_name(name)) {
                 return Err(ClosureError::Manifest(format!(
                     "duplicate env name after folding: `{name}`"
+                )));
+            }
+        }
+        // L-P63: a host may assign `closure.clock` before Sandbox::new;
+        // an out-of-window clock is refused as ClosureError::Manifest.
+        if let Some(epoch) = closure.clock {
+            if !crate::types::instant_in_window(epoch) {
+                return Err(ClosureError::Manifest(format!(
+                    "clock {epoch} is outside the admitted instant range"
                 )));
             }
         }
@@ -868,6 +1008,9 @@ impl Sandbox {
     /// The guarded engine: caller config, closure env/profile, no fallback.
     fn guarded_engine(&self, engine: &Engine) -> Result<Engine, EvalError> {
         let mut guarded = engine.clone();
+        // L-P63: the closure's declared instant is authoritative inside
+        // the sandbox; a host engine's clock never leaks in.
+        guarded.clock = self.closure.clock;
         guarded.env = self
             .closure
             .env

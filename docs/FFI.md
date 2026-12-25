@@ -60,7 +60,7 @@ always redacted; provenance of this guarantee: core taint rules, H-001
 log-leak trap); `active_value_is_secret(value) -> bool` (accurate for
 nested values); `active_value_is_tainted(value) -> bool` (secrets plus
 structurally tainted blobs); `active_value_project(value, path, len)`
-demanded-cone JSON (PROPOSAL §2.2; null on unknown path); `active_value_type(value) -> ActiveType` enum (10 = blob identity).
+demanded-cone JSON (PROPOSAL §2.2; null on unknown path); `active_value_type(value) -> ActiveType` enum (10 = blob identity, 11 = instant).
 
 Host callbacks: `active_set_include_loader(module, cb, userdata)` and
 `active_set_env_lookup(module, cb, userdata)`, plus the cross-CRT-safe
@@ -82,10 +82,25 @@ A non-zero field is accepted only when it is at or below the current limit
 evaluation runs. Parse bounds use the same zero-means-default rule.
 
 Options: `active_module_parse` takes `options: *const ActiveOptions`, or
-`NULL` for tighten-only mode. The struct is `{ uint32_t struct_size;
-uint32_t trusted; }`; the size word must equal `sizeof(ActiveOptions)` and
-`trusted` must be 0 or 1, otherwise the parse fails closed with
-`BAD_ARGUMENT` (14). A non-null options pointer is never silently ignored.
+`NULL` for tighten-only mode. L-P63 widens the struct to 24 bytes (align 8):
+`struct_size` at offset 0, `trusted` at 4, `clock_present` at 8, four
+padding bytes 12..16, and `clock_epoch_s` (i64) at 16. Two size words are
+accepted: `8` is the legacy `{ struct_size, trusted }` layout (bytes past
+offset 8 are never read; no clock), and `24` reads both clock fields. Any
+other size word fails closed with `BAD_ARGUMENT` (14) after reading only
+the size word; a non-null pointer that is not 4-byte aligned is refused
+with `BAD_ARGUMENT` without being dereferenced. The size word is read with
+an unaligned read, never through a Rust reference. Validation order: null
+source (`NULL_HANDLE`), alignment, size word, `trusted` in {0, 1},
+`clock_present` in {0, 1}, then `clock_epoch_s` in
+[-62135596800, 253402300799] when `clock_present` is 1 (ignored entirely
+when 0), then UTF-8, then parse; every options failure is `BAD_ARGUMENT`
+with a null return and no parse. A non-null options pointer is never
+silently ignored. The stored clock supplies `clock.now` to every later
+`active_check`, `active_eval`, and `active_validate` on that handle;
+`active_format` never evaluates and takes no clock; the sandboxed entry
+points take no `ActiveOptions` and read only the closure manifest
+`clock_s`.
 
 Parse bounds: `active_parse_limits_set(max_input_bytes, max_wall_ms)` sets
 process-wide parse ceilings used by every later parse (LANG-C-003); `0`
@@ -125,7 +140,10 @@ report it for an ambient input), SANDBOX_REFUSED(16) (L-P28: E048 from
 `active_eval_sandboxed`/`active_check_sandboxed`; an include-path escape
 E015/E016 still maps to INCLUDE_FAIL, so a host detecting "outside the
 closure" handles both), CAPABILITY_DENIED(17) (L-P35: E049 from every eval
-path - handle and sandboxed - and `active_check`/`active_validate`).
+path - handle and sandboxed - and `active_check`/`active_validate`),
+CLOCK_REFUSED(18) (L-P63: E056 from every eval/check/validate path - a
+`clock.now` read with no declared instant, or an invalid declared
+instant).
 Codes map from internal diagnostic classes (E/W/H/T/S/X plus budgets)
 through one table shared by eval, check, and validate: a post-evaluation
 `ValidationFailed` maps by its first error-severity code, so E049 -> 17,

@@ -69,6 +69,13 @@ pub fn label_map_with(
     for (node, path) in module.value_paths() {
         paths.insert(node, profile.redact_identity(&path));
     }
+    // L-P63: a Clock node is a leaf labelled `clock.now` with no
+    // outgoing value edges (the label is a fixed spelling, never data).
+    for (index, node) in module.arena.iter().enumerate() {
+        if matches!(node, crate::ir::Node::Clock) {
+            paths.insert(crate::ir::NodeId(index as u32), "clock.now".to_string());
+        }
+    }
     paths
 }
 

@@ -1328,6 +1328,9 @@ impl<'a> IdentityEncoder<'a> {
                 steps.push(IdentityStep::Text(format!("{tag:?}")));
                 push_child(&mut steps, inner, depth);
             }
+            Node::Clock => {
+                steps.push(IdentityStep::Text("Clock".to_string()));
+            }
             Node::Match {
                 path,
                 scrutinee,
@@ -1513,6 +1516,7 @@ impl<'a> IdentityEncoder<'a> {
             ActiveType::Bytes => steps.push(IdentityStep::Text("Bytes".to_string())),
             ActiveType::Secret => steps.push(IdentityStep::Text("Secret".to_string())),
             ActiveType::Blob => steps.push(IdentityStep::Text("Blob".to_string())),
+            ActiveType::Instant => steps.push(IdentityStep::Text("Instant".to_string())),
             ActiveType::Any => steps.push(IdentityStep::Text("Any".to_string())),
             ActiveType::Table { closed } => {
                 steps.push(IdentityStep::Text("Table".to_string()));
@@ -1745,6 +1749,7 @@ impl<'a> IdentityEncoder<'a> {
                     }
                 }
                 Node::Semantic { inner, .. } => stack.push(*inner),
+                Node::Clock => {}
                 Node::Ident(_) => {}
             }
         }
@@ -1871,6 +1876,10 @@ fn push_value_steps(
             steps.push(IdentityStep::Text("Secret".to_string()));
             steps.push(IdentityStep::Marker);
         }
+        Value::Instant(epoch) => {
+            steps.push(IdentityStep::Text("Instant".to_string()));
+            steps.push(IdentityStep::I64(*epoch));
+        }
         Value::Blob {
             hash,
             size,
@@ -1959,6 +1968,7 @@ fn shape_kind_name(typ: &ActiveType) -> &'static str {
         ActiveType::Bytes => "Bytes",
         ActiveType::Secret => "Secret",
         ActiveType::Blob => "Blob",
+        ActiveType::Instant => "Instant",
         ActiveType::Any => "Any",
     }
 }
@@ -2532,6 +2542,11 @@ pub enum Node {
         scrutinee: NodeId,
         arms: Vec<MatchArm>,
     },
+    /// L-P63: a deterministic clock read (`clock.now`). The parser emits
+    /// this only for the token-based `clock . now` lookahead in primary
+    /// position; it evaluates to a caller-pinned `Value::Instant`, never
+    /// to the host wall clock.
+    Clock,
 }
 
 /// One arm of a [`Node::Match`]: `member` is `Some(text)` for a string
@@ -2653,6 +2668,10 @@ pub enum Value {
         media_type: String,
         payload: Option<Vec<u8>>,
     },
+    /// L-P63: a deterministic instant in epoch seconds, produced only by
+    /// `clock.now` under a caller-pinned clock (or constructed directly by
+    /// a host, in which case schema/export surfaces judge the window).
+    Instant(i64),
 }
 
 impl std::fmt::Debug for Value {
@@ -2690,6 +2709,7 @@ impl std::fmt::Debug for Value {
             Value::String(s) => write!(f, "{s:?}"),
             Value::DurationMs(ms) => write!(f, "DurationMs({ms})"),
             Value::Quantity(n, unit) => write!(f, "Quantity({n:?}, {unit:?})"),
+            Value::Instant(epoch) => write!(f, "Instant({epoch})"),
             // Identity only: hashes are metadata, payloads never leak
             // through Debug (tainted or not).
             Value::Blob {
@@ -2717,11 +2737,12 @@ impl std::fmt::Debug for Value {
 /// table; source keys are identifiers and cannot contain `$`). Escaping the
 /// data key keeps both serializers injective and keeps `content_hash` from
 /// giving a table and a duration the same identity (LANG-F-001/F-002).
-const RESERVED_WIRE_TAGS: [&str; 4] = [
+const RESERVED_WIRE_TAGS: [&str; 5] = [
     "$active.duration",
     "$active.quantity",
     "$active.blob",
     "$active.float",
+    "$active.instant",
 ];
 
 /// A data-table key, escaped when it spells a reserved wrapper tag or

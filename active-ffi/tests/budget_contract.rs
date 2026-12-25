@@ -27,10 +27,13 @@ const BAD_BUDGET: i32 = 12;
 const BAD_ARGUMENT: i32 = 14;
 
 /// Mirrors `ActiveOptions` in the header (field zero is the size word).
+/// L-P63 widened the struct to 24 bytes with the clock fields.
 #[repr(C)]
 struct Options {
     struct_size: u32,
     trusted: u32,
+    clock_present: u32,
+    clock_epoch_s: i64,
 }
 
 impl Options {
@@ -38,6 +41,8 @@ impl Options {
         Self {
             struct_size: std::mem::size_of::<Self>() as u32,
             trusted,
+            clock_present: 0,
+            clock_epoch_s: 0,
         }
     }
 }
@@ -235,6 +240,8 @@ fn a_non_null_options_pointer_is_validated_never_ignored() {
         let wrong_size = Options {
             struct_size: std::mem::size_of::<Options>() as u32 - 1,
             trusted: 1,
+            clock_present: 0,
+            clock_epoch_s: 0,
         };
         let handle = parse(&api, &wrong_size);
         assert!(

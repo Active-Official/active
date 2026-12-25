@@ -1281,6 +1281,9 @@ fn check_value_inner(
                             Some(Value::Float(number)) => out.push_str(&number.to_string()),
                             Some(Value::Bool(flag)) => out.push_str(&flag.to_string()),
                             Some(Value::DurationMs(ms)) => out.push_str(&format!("{ms}ms")),
+                            Some(Value::Instant(epoch)) => {
+                                out.push_str(&crate::types::format_instant_rfc3339(epoch))
+                            }
                             Some(Value::Quantity(number, unit)) => {
                                 out.push_str(&unit.format_amount(number))
                             }
@@ -2874,6 +2877,23 @@ impl<'a> Validator<'a> {
         if let ActiveType::Enum(members) = &field.typ {
             self.check_enum_descriptions(field, schema_id, members, path, spans.clone());
         }
+        // L-P63: a directly constructed Value::Instant outside the admitted
+        // window is refused at schema validation (T003 invalid pattern in
+        // schema), and Instant field bounds are validated independently of
+        // the value's kind.
+        if let Value::Instant(epoch) = value {
+            if !crate::types::instant_in_window(*epoch) && self.bug_once(schema_id, "instant-range")
+            {
+                self.violation(path, "invalid pattern in schema", spans.clone());
+            }
+        }
+        if matches!(field.typ, ActiveType::Instant) {
+            let epoch = match value {
+                Value::Instant(epoch) => Some(*epoch),
+                _ => None,
+            };
+            self.check_instant_bounds(field, schema_id, epoch, path, spans.clone());
+        }
         match (&field.typ, value) {
             (ActiveType::Int, Value::Int(n)) => {
                 self.check_int_bounds(field, schema_id, *n, path, spans, true);
@@ -3217,6 +3237,67 @@ impl<'a> Validator<'a> {
                     },
                     spans.clone(),
                 );
+            }
+        }
+    }
+
+    /// L-P63 Instant constraints: bounds are epoch-second integer
+    /// arguments. A bound outside the admitted window, a non-integer
+    /// bound, or `min > max` is `invalid pattern in schema` (T003); a
+    /// value outside `[min, max]` is below-minimum / above-maximum.
+    fn check_instant_bounds(
+        &mut self,
+        field: &SchemaField,
+        field_id: NodeId,
+        epoch: Option<i64>,
+        path: &str,
+        spans: (Option<Span>, Option<String>),
+    ) {
+        let mut lo: Option<i64> = None;
+        let mut hi: Option<i64> = None;
+        for (arg, name) in [(field.min, "min"), (field.max, "max")] {
+            let Some(arg_id) = arg else { continue };
+            let bound = match self.values.get(&arg_id) {
+                Some(Value::Int(b)) if crate::types::instant_in_window(*b) => Some(*b),
+                Some(Value::Int(_)) => None,
+                Some(_) => None,
+                None => continue,
+            };
+            match bound {
+                Some(b) => {
+                    if name == "min" {
+                        lo = Some(b);
+                    } else {
+                        hi = Some(b);
+                    }
+                }
+                None => {
+                    if self.bug_once(field_id, name) {
+                        self.violation(path, "invalid pattern in schema", spans.clone());
+                    }
+                }
+            }
+        }
+        if let (Some(min), Some(max)) = (lo, hi) {
+            if min > max && self.bug_once(field_id, "range") {
+                self.violation(path, "invalid pattern in schema", spans.clone());
+                return;
+            }
+        }
+        let Some(epoch) = epoch else { return };
+        // An out-of-window value already reported invalid pattern; never
+        // also report below/above for it.
+        if !crate::types::instant_in_window(epoch) {
+            return;
+        }
+        if let Some(min) = lo {
+            if epoch < min {
+                self.violation(path, "below minimum", spans.clone());
+            }
+        }
+        if let Some(max) = hi {
+            if epoch > max {
+                self.violation(path, "above maximum", spans.clone());
             }
         }
     }
@@ -4745,6 +4826,7 @@ fn render_constrained(
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
         Value::DurationMs(ms) => format!("{ms}ms"),
+        Value::Instant(epoch) => crate::types::format_instant_rfc3339(*epoch),
         Value::Quantity(n, unit) => unit.format_amount(*n),
         Value::Array(_) => "array".to_string(),
         Value::Table(_) => "table".to_string(),
@@ -4832,6 +4914,7 @@ fn value_enabled(value: &Value) -> bool {
         Value::Int(n) => *n != 0,
         Value::Float(f) => *f != 0.0,
         Value::DurationMs(ms) => *ms != 0,
+        Value::Instant(epoch) => crate::types::instant_in_window(*epoch),
         Value::Quantity(v, _) => *v != 0.0,
         Value::Array(items) => !items.is_empty(),
         Value::Table(fields) => !fields.is_empty(),
@@ -4935,6 +5018,7 @@ pub(crate) fn type_accepts(typ: &ActiveType, value: &Value) -> bool {
             | (Float, Value::Int(_))
             | (String, Value::String(_))
             | (Duration, Value::DurationMs(_))
+            | (Instant, Value::Instant(_))
             | (Bytes, Value::Int(_))
             | (Secret, Value::Secret(_))
             | (Blob, Value::Blob { .. })

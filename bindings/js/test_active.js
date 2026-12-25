@@ -311,6 +311,385 @@ async function checkPackaging() {
 		"worker target unused on a page",
 	);
 	assert.strictEqual(typeof load, "function", "CommonJS export");
+
+	// L-P63: Module overload table rows 1-7 and the shim options rules.
+	{
+		const l63fs = require("fs");
+		const l63path = require("path");
+		const wasmPath = l63path.join(
+			__dirname,
+			"..",
+			"..",
+			"target",
+			"wasm32-unknown-unknown",
+			"release",
+			"active_wasm.wasm",
+		);
+		if (l63fs.existsSync(wasmPath)) {
+			const mod = await load(wasmPath);
+			const src = "a = clock.now\n";
+			// row 1: undefined/null = no options, legacy export, no clock.
+			assert.throws(() => mod.evaluate(src), /E056/);
+			assert.throws(() => mod.evaluate(src, null), /E056/);
+			// row 2: legacy budget object (no own clockEpochS/budget key).
+			assert.throws(() => mod.evaluate(src, { max_nodes: 100000 }), /E056/);
+			assert.throws(() => mod.evaluate(src, {}), /E056/);
+			// row 3: options object with clockEpochS supplies the instant.
+			const v = mod.evaluate(src, { clockEpochS: 1796688000 });
+			assert.strictEqual(v.a["$active.instant"].epoch_s, 1796688000);
+			assert.throws(
+				() =>
+					mod.evaluate(src, {
+						clockEpochS: undefined,
+						budget: { max_nodes: 100000 },
+					}),
+				/E056/,
+			);
+			assert.throws(() => mod.evaluate(src, { budget: null }), /E056/);
+			// row 4: invalid clockEpochS values are TypeError.
+			for (const bad of [null, true, "100", 1.5, NaN, 253402300800, 1e20]) {
+				assert.throws(
+					() => mod.evaluate("a = 1\n", { clockEpochS: bad }),
+					TypeError,
+				);
+			}
+			// row 5: a bad budget value in an options object is TypeError.
+			for (const bad of [5, "x", true, [], () => {}]) {
+				assert.throws(
+					() => mod.evaluate("a = 1\n", { clockEpochS: 1, budget: bad }),
+					TypeError,
+				);
+			}
+			// row 6: mixed/unknown shapes are TypeError; {unknown: 1}
+			// alone is row 2 and takes the core BAD_ARGUMENT refusal.
+			assert.throws(
+				() => mod.evaluate("a = 1\n", { clockEpochS: 1, max_nodes: 5 }),
+				TypeError,
+			);
+			assert.throws(
+				() => mod.evaluate("a = 1\n", { clockEpochS: 1, unknown: 1 }),
+				TypeError,
+			);
+			assert.throws(
+				() => mod.evaluate("a = 1\n", { budget: {}, unknown: 1 }),
+				TypeError,
+			);
+			assert.throws(() => mod.evaluate("a = 1\n", { unknown: 1 }), /refused/);
+			// row 6 recognition rule: own enumerable string keys only;
+			// inherited, non-enumerable, and symbol keys are ignored.
+			const inheritedOk = Object.create({ unknown: 1 });
+			inheritedOk.clockEpochS = 1000;
+			assert.strictEqual(
+				mod.evaluate(src, inheritedOk).a["$active.instant"].epoch_s,
+				1000,
+			);
+			const nonEnumUnknown = { clockEpochS: 1000 };
+			Object.defineProperty(nonEnumUnknown, "unknown", {
+				value: 1,
+				enumerable: false,
+			});
+			assert.strictEqual(
+				mod.evaluate(src, nonEnumUnknown).a["$active.instant"].epoch_s,
+				1000,
+			);
+			assert.strictEqual(
+				mod.evaluate(src, { clockEpochS: 1000, [Symbol("unknown")]: 1 }).a[
+					"$active.instant"
+				].epoch_s,
+				1000,
+			);
+			assert.throws(
+				() => mod.evaluate(src, Object.create({ clockEpochS: 1000 })),
+				/E056/,
+			);
+			// Inherited/non-enumerable clockEpochS is never honoured when an
+			// own enumerable budget key selects the options form.
+			assert.throws(() => {
+				const inheritedClock = Object.create({ clockEpochS: 1000 });
+				inheritedClock.budget = { max_nodes: 100000 };
+				return mod.evaluate(src, inheritedClock);
+			}, /E056/);
+			const nonEnumClockWithBudget = { budget: { max_nodes: 100000 } };
+			Object.defineProperty(nonEnumClockWithBudget, "clockEpochS", {
+				value: 1000,
+				enumerable: false,
+			});
+			assert.throws(() => mod.evaluate(src, nonEnumClockWithBudget), /E056/);
+			// An inherited budget is ignored when own clockEpochS selects the
+			// options form.
+			const inheritedBudget = Object.create({
+				budget: { max_nodes: 1 },
+			});
+			inheritedBudget.clockEpochS = 1000;
+			assert.strictEqual(
+				mod.evaluate("a = clock.now\nb = 1\n", inheritedBudget).a[
+					"$active.instant"
+				].epoch_s,
+				1000,
+			);
+			// A non-enumerable own clockEpochS is ignored by row (2), so
+			// the object is forwarded unchanged as a legacy budget; the
+			// legacy budget path then refuses the own clockEpochS key.
+			const nonEnumClock = {};
+			Object.defineProperty(nonEnumClock, "clockEpochS", {
+				value: 1000,
+				enumerable: false,
+			});
+			assert.throws(
+				() => mod.evaluate(src, nonEnumClock),
+				(e) => e instanceof TypeError && /takes no clockEpochS/.test(e.message),
+			);
+			assert.throws(
+				() => mod.evaluate(src, { [Symbol("clockEpochS")]: 1000 }),
+				/E056/,
+			);
+			// row 7: non-objects and arrays are TypeError.
+			for (const bad of [5, "x", true, 1n, Symbol("s"), () => {}, []]) {
+				assert.throws(() => mod.evaluate("a = 1\n", bad), TypeError);
+			}
+			// check/validate/evaluateResilient accept the same options object.
+			assert.deepStrictEqual(mod.check(src, { clockEpochS: 0 }), []);
+			assert.deepStrictEqual(mod.validate(src, { clockEpochS: 0 }), []);
+			const resilient = mod.evaluateResilient(src, { clockEpochS: 0 });
+			assert.strictEqual(resilient.ok, true);
+			assert.strictEqual(resilient.value.a["$active.instant"].epoch_s, 0);
+			console.log("clock_gate_precedence_matrix#js-overload-rows ok");
+			// Shim rules: own enumerable string keys are a subset of
+			// {clockEpochS, budget}; any other own enumerable key is
+			// TypeError before allocation, with no clockless fallback
+			// (inherited, non-enumerable, and symbol keys are ignored, the
+			// same recognition rule as the Module overload table).
+			// clockEpochS undefined is absent/accepted; null is TypeError.
+			// evaluateWithBudget rejects any own clockEpochS key, including
+			// clockEpochS: undefined, before allocation; a string budget is
+			// passed through raw to the core BAD_ARGUMENT path.
+			const shim = require(
+				l63path.join(
+					__dirname,
+					"..",
+					"..",
+					"active-wasm",
+					"js",
+					"active-shim.js",
+				),
+			);
+			const bytes = l63fs.readFileSync(wasmPath);
+			// Count every wasm export call so "before allocation" and "no
+			// clockless fallback" are observed rather than assumed.
+			const exportCalls = {};
+			const realInstantiate = WebAssembly.instantiate;
+			let api;
+			try {
+				WebAssembly.instantiate = async (buffer, imports) => {
+					const res = await realInstantiate(buffer, imports);
+					const target = res.instance.exports;
+					const wrapped = {};
+					for (const key of Object.keys(target)) {
+						const value = target[key];
+						wrapped[key] =
+							typeof value === "function"
+								? (...args) => {
+										exportCalls[key] = (exportCalls[key] || 0) + 1;
+										return value(...args);
+									}
+								: value;
+					}
+					return { instance: { exports: wrapped }, module: res.module };
+				};
+				api = await shim.load(
+					bytes.buffer.slice(
+						bytes.byteOffset,
+						bytes.byteOffset + bytes.byteLength,
+					),
+				);
+			} finally {
+				WebAssembly.instantiate = realInstantiate;
+			}
+			const resetCalls = () => {
+				for (const key of Object.keys(exportCalls)) delete exportCalls[key];
+			};
+			for (const badOpts of [
+				{ bogus: 1 },
+				{ clockEpochS: 1000, bogus: 1 },
+				{ budget: { max_nodes: 10 }, bogus: 1 },
+				{ bogus: undefined },
+				{ clockEpochS: undefined, bogus: 1 },
+			]) {
+				resetCalls();
+				assert.throws(
+					() => api.evaluateWithOptions("a = 1\n", badOpts),
+					(e) =>
+						e instanceof TypeError &&
+						/unknown options key/.test(e.message) &&
+						e.message.includes("bogus"),
+				);
+				assert.deepStrictEqual(
+					exportCalls,
+					{},
+					"unknown options key must throw before allocation and never evaluate",
+				);
+			}
+			// Inherited, non-enumerable, and symbol keys are ignored.
+			const inherited = Object.create({ bogus: 1 });
+			inherited.clockEpochS = 1000;
+			assert.strictEqual(
+				api.evaluateWithOptions("a = clock.now\n", inherited).ok,
+				true,
+			);
+			const nonEnum = { clockEpochS: 1000 };
+			Object.defineProperty(nonEnum, "bogus", {
+				value: 1,
+				enumerable: false,
+			});
+			assert.strictEqual(
+				api.evaluateWithOptions("a = clock.now\n", nonEnum).ok,
+				true,
+			);
+			assert.strictEqual(
+				api.evaluateWithOptions("a = clock.now\n", {
+					clockEpochS: 1000,
+					[Symbol("bogus")]: 1,
+				}).ok,
+				true,
+			);
+			// Inherited and non-enumerable clockEpochS/budget are ignored and
+			// never honoured: only own enumerable string keys carry values.
+			const inheritedClockOpts = api.evaluateWithOptions(
+				"a = clock.now\n",
+				Object.create({ clockEpochS: 1000 }),
+			);
+			assert.strictEqual(inheritedClockOpts.ok, false);
+			assert.ok(inheritedClockOpts.diagnostics.includes("E056"));
+			const nonEnumClockOpts = {};
+			Object.defineProperty(nonEnumClockOpts, "clockEpochS", {
+				value: 1000,
+				enumerable: false,
+			});
+			const nonEnumClockEnv = api.evaluateWithOptions(
+				"a = clock.now\n",
+				nonEnumClockOpts,
+			);
+			assert.strictEqual(nonEnumClockEnv.ok, false);
+			assert.ok(nonEnumClockEnv.diagnostics.includes("E056"));
+			const inheritedBudgetOpts = Object.create({
+				budget: { max_nodes: 1 },
+			});
+			assert.strictEqual(
+				api.evaluateWithOptions("a = 1\nb = 2\n", inheritedBudgetOpts).ok,
+				true,
+			);
+			const nonEnumBudgetOpts = {};
+			Object.defineProperty(nonEnumBudgetOpts, "budget", {
+				value: { max_nodes: 1 },
+				enumerable: false,
+			});
+			assert.strictEqual(
+				api.evaluateWithOptions("a = 1\nb = 2\n", nonEnumBudgetOpts).ok,
+				true,
+			);
+			// clockEpochS undefined is absent and accepted (no clock).
+			const undefEnv = api.evaluateWithOptions("a = clock.now\n", {
+				clockEpochS: undefined,
+			});
+			assert.strictEqual(undefEnv.ok, false);
+			assert.ok(undefEnv.diagnostics.includes("E056"));
+			assert.strictEqual(
+				api.evaluateWithOptions("a = 1\n", { clockEpochS: undefined }).ok,
+				true,
+			);
+			// clockEpochS null and out-of-contract values are TypeError
+			// before allocation.
+			for (const badClock of [
+				null,
+				true,
+				"100",
+				1.5,
+				NaN,
+				253402300800,
+				-62135596801,
+			]) {
+				resetCalls();
+				assert.throws(
+					() => api.evaluateWithOptions("a = 1\n", { clockEpochS: badClock }),
+					TypeError,
+				);
+				assert.deepStrictEqual(
+					exportCalls,
+					{},
+					"bad clockEpochS must throw before allocation",
+				);
+			}
+			console.log("clock_gate_precedence_matrix#js-shim-unknown-key ok");
+			// evaluateWithBudget rejects an own clockEpochS key, including
+			// clockEpochS: undefined, before allocation.
+			const arrayBudget = [];
+			arrayBudget.clockEpochS = 1;
+			const fnBudget = () => {};
+			fnBudget.clockEpochS = 1;
+			for (const badBudget of [
+				{ clockEpochS: undefined },
+				{ clockEpochS: 1000 },
+				{ clockEpochS: undefined, max_nodes: 10 },
+				arrayBudget,
+				fnBudget,
+			]) {
+				resetCalls();
+				assert.throws(
+					() => api.evaluateWithBudget("a = 1\n", badBudget),
+					(e) =>
+						e instanceof TypeError && /takes no clockEpochS/.test(e.message),
+				);
+				assert.deepStrictEqual(
+					exportCalls,
+					{},
+					"clockEpochS key must throw before allocation",
+				);
+			}
+			// An inherited clockEpochS key is not own and is ignored.
+			assert.strictEqual(
+				api.evaluateWithBudget("a = 1\n", Object.create({ clockEpochS: 1 })).ok,
+				true,
+			);
+			// A string budget is not JS-parsed: it goes to the core
+			// BAD_ARGUMENT path exactly as live, on the legacy budget export.
+			resetCalls();
+			const strClock = api.evaluateWithBudget("a = 1\n", '{"clockEpochS": 1}');
+			assert.strictEqual(strClock.ok, false);
+			assert.deepStrictEqual(strClock.items[0], {
+				code: "BAD_ARGUMENT",
+				message: "unknown budget field `clockEpochS`",
+				severity: "error",
+				span: null,
+			});
+			assert.strictEqual(
+				strClock.diagnostics,
+				"[BAD_ARGUMENT] unknown budget field `clockEpochS`",
+			);
+			assert.deepStrictEqual(Object.keys(exportCalls).sort(), [
+				"active_alloc",
+				"active_eval_json_budget",
+				"active_free",
+			]);
+			const strJsLiteral = api.evaluateWithBudget(
+				"a = 1\n",
+				"{max_nodes: 100}",
+			);
+			assert.strictEqual(strJsLiteral.ok, false);
+			assert.strictEqual(strJsLiteral.items[0].code, "BAD_ARGUMENT");
+			assert.ok(
+				strJsLiteral.diagnostics.startsWith(
+					"[BAD_ARGUMENT] budget is not valid JSON",
+				),
+			);
+			assert.strictEqual(
+				api.evaluateWithBudget("a = 1\n", '{"max_nodes": 100}').ok,
+				true,
+			);
+			console.log("clock_gate_precedence_matrix#js-shim-budget-clock-key ok");
+		} else {
+			console.log("js-note: release wasm not built, skipping clock phase");
+		}
+	}
 	await checkPackaging();
 	console.log("js-ok");
 })().catch((e) => {

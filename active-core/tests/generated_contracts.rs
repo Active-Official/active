@@ -250,6 +250,7 @@ fn render_field(module: &Module, field: &SchemaField) -> Option<String> {
         ActiveType::Float => "Float".to_string(),
         ActiveType::String => "String".to_string(),
         ActiveType::Duration => "Duration".to_string(),
+        ActiveType::Instant => "Instant".to_string(),
         ActiveType::Bytes => "Bytes".to_string(),
         ActiveType::Secret => "Secret".to_string(),
         ActiveType::Blob => {
@@ -335,6 +336,19 @@ fn null() -> Gen {
 
 fn duration(ms: u64) -> Gen {
     scalar(format!("{ms}ms"), json!({"$active.duration": {"ms": ms}}))
+}
+
+// L-P63: an Instant has no source literal. The source expression is
+// `clock.now ± Ns` (evaluated with the harness's fixed clock of epoch 0),
+// which lands exactly on the epoch the JSON side carries, so bounded and
+// replacement values judge the same instant on both sides.
+fn instant(epoch: i64) -> Gen {
+    let source = if epoch >= 0 {
+        format!("clock.now + {epoch}s")
+    } else {
+        format!("clock.now - {}s", -(epoch as i128))
+    };
+    scalar(source, json!({"$active.instant": {"epoch_s": epoch}}))
 }
 
 fn secret() -> Gen {
@@ -580,6 +594,12 @@ fn base_value(module: &Module, id: NodeId, rng: &mut Rng) -> Option<Gen> {
                         .max(0) as u64;
                     duration(ms)
                 }
+                ActiveType::Instant => {
+                    let epoch = int_bound(module, field.min)
+                        .or_else(|| int_bound(module, field.max))
+                        .unwrap_or(0);
+                    instant(epoch)
+                }
                 ActiveType::Bytes => {
                     let value = int_bound(module, field.min)
                         .or_else(|| int_bound(module, field.max))
@@ -723,6 +743,25 @@ fn replacements(module: &Module, field: &SchemaField) -> Vec<Gen> {
                 (None, None) => vec![0, 1, 1000],
             };
             out.extend(values.into_iter().map(|ms| duration(ms.max(0) as u64)));
+            out.push(boolean(true));
+        }
+        ActiveType::Instant => {
+            let min = int_bound(module, field.min);
+            let max = int_bound(module, field.max);
+            let values: Vec<i64> = match (min, max) {
+                (Some(min), Some(max)) => vec![
+                    min.saturating_sub(1),
+                    min,
+                    min.saturating_add(1),
+                    max.saturating_sub(1),
+                    max,
+                    max.saturating_add(1),
+                ],
+                (Some(min), None) => vec![min.saturating_sub(1), min, min.saturating_add(1)],
+                (None, Some(max)) => vec![max.saturating_sub(1), max, max.saturating_add(1)],
+                (None, None) => vec![0],
+            };
+            out.extend(values.into_iter().map(instant));
             out.push(boolean(true));
         }
         ActiveType::Bytes => {
@@ -1103,6 +1142,7 @@ fn disabled_value(module: &Module, id: NodeId) -> Option<Gen> {
             ActiveType::Float => Some(float(0.0)),
             ActiveType::String | ActiveType::Enum(_) => Some(text("")),
             ActiveType::Duration => Some(duration(0)),
+            ActiveType::Instant => Some(instant(0)),
             ActiveType::Table { .. } => Some(table_empty()),
             ActiveType::Secret | ActiveType::Blob => None,
             // Any/OneOf enablement is the L-P10 truthiness; null is the
@@ -1149,6 +1189,7 @@ fn enabled_value(module: &Module, id: NodeId, rng: &mut Rng) -> Option<Gen> {
                 .find(|member| !member.is_empty())
                 .map(|member| text(member)),
             ActiveType::Duration => Some(duration(1)),
+            ActiveType::Instant => Some(instant(0)),
             ActiveType::Table { .. } => {
                 let value = base_value(module, id, rng)?;
                 match &value {
@@ -1183,7 +1224,12 @@ fn enabled_value(module: &Module, id: NodeId, rng: &mut Rng) -> Option<Gen> {
 fn evaluate_document(document: &str) -> (bool, Vec<String>) {
     let module = parse(document, "generated-contract")
         .unwrap_or_else(|diags| panic!("generated source must parse: {diags:?}\n{document}"));
-    match Engine::new().evaluate(&module) {
+    // L-P63: generated Instant values render as `clock.now`; declare
+    // epoch 0 so the Active verdict judges the value, not the missing
+    // clock (the JSON form carries epoch_s 0 for the same values).
+    let mut engine = Engine::new();
+    engine.clock = Some(0);
+    match engine.evaluate(&module) {
         Ok((_, diagnostics)) => (
             !diagnostics
                 .iter()

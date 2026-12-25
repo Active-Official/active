@@ -1084,6 +1084,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Bool(_) => "Bool",
         Value::Null => "Null",
         Value::DurationMs(_) => "Duration",
+        Value::Instant(_) => "Instant",
         Value::Quantity(_, _) => "Quantity",
         Value::Array(_) => "Array",
         Value::Table(_) => "Table",
@@ -1134,6 +1135,9 @@ fn render_hover_value(
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
         Value::DurationMs(ms) => format!("{ms} ms"),
+        // L-P63: the LSP has no clock channel; hover names the kind and
+        // never renders a value epoch (the schema hover kind is "Instant").
+        Value::Instant(_) => "Instant".to_string(),
         Value::Quantity(n, unit) => format!("{n} {}", unit.suffix()),
         Value::Array(items) => format!("array[{}]", items.len()),
         Value::Table(map) => format!("table{{{}}}", map.len()),
@@ -2391,6 +2395,34 @@ pub fn completion_at(doc: &Doc, line: u32, character: u32) -> Vec<CompletionItem
             });
         }
     }
+    // L-P63: `now` is the clock's only member after `clock.`.
+    if let Some(member_prefix) = clock_member_prefix(&doc.text, line, character) {
+        if "now".starts_with(&member_prefix) {
+            items.push(CompletionItem {
+                label: "now".to_string(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: Some("declared evaluation instant".to_string()),
+                ..Default::default()
+            });
+        }
+    }
+    // L-P63: inside a schema block the schema type names are offered
+    // (including Instant). The list is the closed ActiveType set.
+    if in_schema_block(&doc.text, line, character) {
+        for ty in [
+            "Null", "Bool", "Int", "Float", "String", "Duration", "Instant", "Bytes", "Secret",
+            "Blob", "Any", "Table", "Enum", "Array", "OneOf",
+        ] {
+            if ty.starts_with(&prefix) {
+                items.push(CompletionItem {
+                    label: ty.to_string(),
+                    kind: Some(CompletionItemKind::KEYWORD),
+                    detail: Some("schema type".to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
     // Unit suffixes after a numeric literal: the client replaces only
     // the unit part (a zero-width insertion right after the digits),
     // never the number itself.
@@ -2448,6 +2480,106 @@ pub fn completion_at(doc: &Doc, line: u32, character: u32) -> Vec<CompletionItem
     }
     items.sort_by(|a, b| a.label.cmp(&b.label));
     items
+}
+
+/// L-P63: the member prefix typed after `clock.` on the cursor line
+/// (`clock.` -> Some(""), `clock.n` -> Some("n")); None otherwise.
+fn clock_member_prefix(text: &str, line: u32, character: u32) -> Option<String> {
+    let line_text = text.split('\n').nth(line as usize)?;
+    let mut utf16 = 0u32;
+    let mut cut = 0usize;
+    for (byte, c) in line_text.char_indices() {
+        if utf16 >= character {
+            break;
+        }
+        utf16 += c.len_utf16() as u32;
+        cut = byte + c.len_utf8();
+    }
+    let before = line_text[..cut.min(line_text.len())].trim_end();
+    let idx = before.rfind("clock")?;
+    let before_clock = &before[..idx];
+    if before_clock
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let after_clock = before[idx + "clock".len()..].trim_start();
+    let after_dot = after_clock.strip_prefix('.')?.trim_start();
+    if after_dot
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(after_dot.to_string())
+    } else {
+        None
+    }
+}
+
+/// L-P63: whether the cursor sits inside any open `schema = { ... }`
+/// block (nested Table blocks inside a schema block count as inside).
+fn in_schema_block(text: &str, line: u32, character: u32) -> bool {
+    let mut offset = 0usize;
+    for (index, l) in text.split_inclusive('\n').enumerate() {
+        if index as u32 == line {
+            let mut utf16 = 0u32;
+            let mut byte = 0usize;
+            for c in l.chars() {
+                if utf16 >= character {
+                    break;
+                }
+                utf16 += c.len_utf16() as u32;
+                byte += c.len_utf8();
+            }
+            offset += byte;
+            break;
+        }
+        offset += l.len();
+    }
+    let before = &text[..offset.min(text.len())];
+    let bytes = before.as_bytes();
+    let mut stack: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => {
+                let mut j = i;
+                while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                    j -= 1;
+                }
+                let is_schema = j > 0 && bytes[j - 1] == b'=' && {
+                    let mut k = j - 1;
+                    while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                        k -= 1;
+                    }
+                    let end = k;
+                    let start = end.saturating_sub(6);
+                    &before[start..end] == "schema"
+                };
+                stack.push(is_schema);
+            }
+            b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    stack.iter().any(|is_schema| *is_schema)
 }
 
 /// Unit suffixes offered after a numeric literal (spec/grammar.md §1.6).

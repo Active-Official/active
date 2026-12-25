@@ -573,6 +573,7 @@ fn value_kind_name(val: &Value) -> String {
         Value::Table(map) => format!("Table({})", map.len()),
         Value::Secret(_) => "Secret".to_string(),
         Value::Blob { .. } => "Blob".to_string(),
+        Value::Instant(_) => "Instant".to_string(),
     }
 }
 
@@ -587,6 +588,8 @@ fn render_value(val: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
         Value::DurationMs(ms) => format!("{ms} ms"),
+        // L-P63: Instant has no source literal; render the wire wrapper.
+        Value::Instant(epoch) => format!("{{\"$active.instant\":{{\"epoch_s\":{epoch}}}}}"),
         Value::Quantity(n, unit) => match unit {
             Unit::Percent => format!("{}%", n * 100.0),
             _ => format!("{n} {}", unit.suffix()),

@@ -185,6 +185,37 @@ class BindingTest(unittest.TestCase):
     def test_eval_value(self) -> None:
         self.assertEqual(self.mod.eval("port = 8080\n"), {"port": 8080})
 
+    def test_clock_epoch_s_overloads(self) -> None:
+        # L-P63: clock_epoch_s supplies clock.now; None uses the legacy
+        # export; bool/non-int is TypeError and out-of-window ValueError
+        # before allocation; a missing clock is E056.
+        value = self.mod.eval("a = clock.now\n", clock_epoch_s=1796688000)
+        self.assertEqual(value, {"a": {"$active.instant": {"epoch_s": 1796688000}}})
+        self.assertEqual(
+            self.mod.check("a = clock.now\n", clock_epoch_s=1796688000), []
+        )
+        with self.assertRaises(ActiveError) as ctx:
+            self.mod.eval("a = clock.now\n")
+        self.assertIn("E056", str(ctx.exception))
+        self.assertTrue(
+            any(d.code == "E056" for d in self.mod.check("a = clock.now\n"))
+        )
+        for bad in (True, False, "100", 1.5, 100.0):
+            with self.assertRaises(TypeError):
+                self.mod.check("a = 1\n", clock_epoch_s=bad)
+        for bad in (253402300800, -62135596801):
+            with self.assertRaises(ValueError):
+                self.mod.eval("a = 1\n", clock_epoch_s=bad)
+        self.assertEqual(
+            self.mod.validate("a = clock.now\n", clock_epoch_s=0), []
+        )
+        value, diags = self.mod.eval_resilient(
+            "a = clock.now\n", clock_epoch_s=0
+        )
+        self.assertEqual(value, {"a": {"$active.instant": {"epoch_s": 0}}})
+        self.assertEqual(diags, [])
+        print("clock_gate_precedence_matrix#py-clock-epoch-s ok")
+
     def test_wall_clock_is_reported_not_claimed(self) -> None:
         # wasm32 has no monotonic clock: the engine reports
         # wall_supported=false and the binding surfaces it, so a host does

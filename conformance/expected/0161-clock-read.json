@@ -1,0 +1,18 @@
+{
+  "a": {
+    "$active.instant": {
+      "epoch_s": 1796688000
+    }
+  },
+  "b": {
+    "$active.instant": {
+      "epoch_s": 1796688010
+    }
+  },
+  "eq_self": true,
+  "neq": true,
+  "lt": true,
+  "le": true,
+  "gt": true,
+  "ge": true
+}

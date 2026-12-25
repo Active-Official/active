@@ -77,6 +77,7 @@ the authored element span it was copied from, not at the `for` clause.
 ```
 Value = Null | Bool(bool) | Int(i64) | Float(f64) | String(String)
       | DurationMs(u64)                      // time, canonicalized to ms
+      | Instant(i64)                         // epoch seconds (L-P63)
       | Quantity(f64, Unit)                  // rates and custom units
       | Array(Vec<Value>) | Table(IndexMap<String, Value>)
       | Secret(String)                       // opaque; redacted on export
@@ -324,6 +325,26 @@ and evaluation continues over the expanded module.
   host-held value: it keeps such a value distinguishable from `null` in
   `content_hash`, and it is neither a value source nor an alternate
   spelling (LANG-F-003, `spec/converters.md` §"Non-finite floats").
+- `Instant(i64)` (L-P63): an absolute instant in epoch seconds, produced
+  only by `clock.now` (the caller-declared `--at` instant) and by
+  `Instant` `+`/`-` `Duration` arithmetic. The admitted window is
+  `[-62135596800, 253402300799]` (`0001-01-01T00:00:00Z` ..
+  `9999-12-31T23:59:59Z`), enforced at flag parse, arithmetic, import,
+  and schema bounds — never clamped. `Instant - Instant` yields a
+  non-negative `DurationMs` (a negative difference is T001, never
+  clamped, mirroring the duration rule above). `Instant` `+`/`-`
+  `Duration` requires a whole-second duration (`ms % 1000 == 0`) and an
+  in-window result (T001 otherwise; no truncation, no rounding).
+  Ordering on two Instants compares by epoch seconds; cross-kind
+  ordering is T001 naming both kinds; cross-kind equality is `false`
+  (never an error), matching `Duration` and `Quantity`. There is no
+  Instant literal: the wire form is `{"$active.instant": {"epoch_s": N}}`
+  (JSON/YAML) or the same table in TOML, and import degrades a nested
+  wrapper to `null` + W021. The schema type is `Instant`, with optional
+  `min`/`max` epoch-second integer bounds (`Instant(min = 1796688000)`);
+  an out-of-window, non-integer, or `min > max` bound is T003
+  (`invalid pattern in schema`), and a value outside `[min, max]` is
+  below-minimum / above-maximum (T003).
 - `Quantity(f64, Unit)`: equality requires equal canonical value **and** equal canonical unit (same-dimension literals normalize first: `1kHz == 1000Hz` and `20Cel == 293.15K` are true; cross-dimension equality is false, never an error).
 - Ordering (`<` `<=` `>` `>=`) compares numerically: `Float`/`Float`,
   `Int`/`Int`, and mixed `Int`/`Float` (promoted exactly, including

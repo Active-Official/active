@@ -1,0 +1,4 @@
+t0 = clock.now
+t1 = t0 + 60s
+t2 = t1 - 30s
+diff = t1 - t0

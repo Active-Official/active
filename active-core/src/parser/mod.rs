@@ -7024,6 +7024,16 @@ impl Parser {
             }
 
             TokenKind::Ident => {
+                // L-P63: `clock` is a contextual primary only through the
+                // token lookahead `clock` `.` — spaced spellings are the
+                // same tokens. `now` emits Node::Clock; any other member,
+                // a member after `now`, or a call postfix is E056 unknown
+                // member (the clock has exactly one member). Bare `clock`
+                // and key-position `clock` never enter here with a dot
+                // lookahead, so the preserved identifier forms are intact.
+                if tok.text == "clock" && self.peek_kind_at(1) == TokenKind::Dot {
+                    return self.parse_clock_ref(&tok);
+                }
                 // L-P23: `match` is a contextual primary. It is an
                 // expression only when the next token can begin a dotted
                 // scrutinee and an arm block; every other spelling keeps
@@ -7060,6 +7070,30 @@ impl Parser {
                 self.bump();
                 let expr = self.parse_expression();
                 self.expect(TokenKind::RParen);
+                // L-P63: `(clock).now` is ordinary member access on the
+                // parenthesised identifier, NOT a clock-ref. The live
+                // grammar has no general grouped postfix, so only the
+                // single-segment `clock` identifier merges its trailing
+                // dotted segments into one Ident node; every other
+                // grouped shape keeps the live trailing-token behaviour.
+                if matches!(self.module.get(expr), Some(Node::Ident(name)) if name == "clock")
+                    && matches!(self.peek_kind(), TokenKind::Dot)
+                    && matches!(self.peek_kind_at(1), TokenKind::Ident)
+                {
+                    let mut text = String::from("clock");
+                    while matches!(self.peek_kind(), TokenKind::Dot)
+                        && matches!(self.peek_kind_at(1), TokenKind::Ident)
+                    {
+                        self.bump(); // `.`
+                        let seg = self.peek().clone();
+                        self.bump();
+                        text.push('.');
+                        text.push_str(&seg.text);
+                    }
+                    if let Some(node) = self.module.arena.get_mut(expr.0 as usize) {
+                        *node = Node::Ident(text);
+                    }
+                }
                 expr
             }
 
@@ -7075,10 +7109,105 @@ impl Parser {
             }
         }
     }
+    /// L-P63: `clock.<member>` in primary position. The caller has
+    /// peeked `clock` + `.`; `now` emits Node::Clock. Any other member,
+    /// a member after `now`, or a call postfix `()` is the E056
+    /// unknown-member diagnostic at the offending span (never a Clock
+    /// node, never a trailing-token warning); the rest of the dotted
+    /// chain is consumed silently and a Null literal is returned.
+    fn parse_clock_ref(&mut self, clock_tok: &Token) -> NodeId {
+        self.bump(); // `clock`
+        self.bump(); // `.`
+        let member_tok = self.peek().clone();
+        // A missing member is the parser's own E001; never add a second
+        // spurious E056 naming an empty member.
+        let Some(member_token) = self.expect(TokenKind::Ident) else {
+            self.skip_clock_tail();
+            return self.add_spanned(Node::Literal(Value::Null), clock_tok);
+        };
+        let member = member_token.text;
+        if member != "now" {
+            self.error_at(
+                "E056",
+                format!("unknown clock member '{member}' (only 'now' is admitted)"),
+                &member_tok,
+            );
+            self.skip_clock_tail();
+            return self.add_spanned(Node::Literal(Value::Null), clock_tok);
+        }
+        if matches!(self.peek_kind(), TokenKind::Dot)
+            && matches!(self.peek_kind_at(1), TokenKind::Ident)
+        {
+            self.bump(); // `.`
+            let extra = self.peek().clone();
+            self.bump();
+            self.error_at(
+                "E056",
+                format!(
+                    "unknown clock member '{}' (only 'now' is admitted)",
+                    extra.text
+                ),
+                &extra,
+            );
+            self.skip_clock_tail();
+            return self.add_spanned(Node::Literal(Value::Null), clock_tok);
+        }
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            let paren = self.peek().clone();
+            self.error_at(
+                "E056",
+                "unknown clock member '()' (only 'now' is admitted)".to_string(),
+                &paren,
+            );
+            self.skip_clock_call();
+            self.skip_clock_tail();
+            return self.add_spanned(Node::Literal(Value::Null), clock_tok);
+        }
+        self.add_spanned(Node::Clock, clock_tok)
+    }
 
-    /// Parse `@tag """…"""` — a multi-line string with a semantic tag
-    /// (spec §1.4.1). The tag is tool treatment only; the value is the
-    /// inner string. Unknown tags and non-multi-line payloads are E014.
+    /// Consume one balanced `(...)` call suffix after a refused clock
+    /// member so no trailing-token warning follows.
+    fn skip_clock_call(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.peek_kind() {
+                TokenKind::LParen => {
+                    depth += 1;
+                    self.bump();
+                }
+                TokenKind::RParen => {
+                    self.bump();
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// Consume any remaining `.member` / call segments after a refused
+    /// clock member so the tail raises no second diagnostic.
+    fn skip_clock_tail(&mut self) {
+        loop {
+            if matches!(self.peek_kind(), TokenKind::Dot)
+                && matches!(self.peek_kind_at(1), TokenKind::Ident)
+            {
+                self.bump();
+                self.bump();
+            } else if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.skip_clock_call();
+            } else {
+                break;
+            }
+        }
+    }
+
     fn parse_semantic_block(&mut self, at_tok: &Token) -> NodeId {
         let tag_tok = self.peek().clone();
         let tag = match &tag_tok.kind {
@@ -8684,8 +8813,8 @@ impl Parser {
     ) -> bool {
         use ActiveType::*;
         let slot = match (typ, arg) {
-            (Int | Float | Duration | Bytes, "min") => &mut field.min,
-            (Int | Float | Duration | Bytes, "max") => &mut field.max,
+            (Int | Float | Duration | Bytes | Instant, "min") => &mut field.min,
+            (Int | Float | Duration | Bytes | Instant, "max") => &mut field.max,
             (String, "min_len") => &mut field.min_len,
             (String, "max_len") => &mut field.max_len,
             (String, "pattern") => &mut field.pattern,

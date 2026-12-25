@@ -56,6 +56,10 @@ struct Case {
     /// fixture is too small to reach the shipped ceilings, so an
     /// open-ended case needs a tight limit to be a test that can fail.
     budget: Option<BudgetPatch>,
+    /// L-P63: the caller-declared evaluation instant (epoch seconds),
+    /// from the manifest `at` field (RFC-3339 string or integer epoch).
+    /// `None` keeps the engine clockless, so a `clock.now` read is E056.
+    at: Option<i64>,
 }
 
 /// L-P40: the `budget` inline table of a case. Every field is optional and
@@ -112,9 +116,65 @@ impl BudgetPatch {
     }
 }
 
+/// L-P63: parse a manifest case `at` field (C19/C22).
+///
+/// `at` is a string RFC-3339 date-time only (never a quoted epoch) or an
+/// unquoted TOML integer epoch in window; bool, float, datetime, array,
+/// table, a quoted epoch, and out-of-window values fail manifest load
+/// naming the case id. A duplicate `at` key is the TOML parser's own
+/// error before this runs.
+fn parse_case_at(t: &toml::value::Table, id: &str) -> Option<i64> {
+    match t.get("at") {
+        None => None,
+        Some(toml::Value::Integer(epoch)) => {
+            if active_core::types::instant_in_window(*epoch) {
+                Some(*epoch)
+            } else {
+                panic!("case {id}: manifest `at` epoch {epoch} is outside the admitted window")
+            }
+        }
+        Some(toml::Value::String(text)) => match active_core::types::parse_rfc3339_instant(text) {
+            Ok(epoch) => Some(epoch),
+            Err(error) => panic!(
+                "case {id}: manifest `at` string {text:?} is not an RFC-3339 instant: {error:?}"
+            ),
+        },
+        Some(other) => panic!(
+            "case {id}: manifest `at` must be an RFC-3339 string or a TOML integer, got {other:?}"
+        ),
+    }
+}
+
+/// L-P63: validate the manifest `[[pins]]` shapes at load. The live
+/// unscoped shape (`id` + `reason`) and the oracle-scoped shape
+/// (`runner = "oracle"`) are accepted; any other `runner` value is a
+/// manifest-load failure naming the manifest. The reference runner never
+/// honours a pin for execution (every case still runs here).
+fn validate_pins(manifest: &toml::Value, label: &str) {
+    let Some(pins) = manifest.get("pins").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for pin in pins {
+        let Some(table) = pin.as_table() else {
+            panic!("{label}: a [[pins]] entry must be a table");
+        };
+        if let Some(runner) = table.get("runner") {
+            match runner.as_str() {
+                Some("oracle") => {}
+                other => {
+                    panic!(
+                        "{label}: [[pins]] runner must be \"oracle\" when present, got {other:?}"
+                    )
+                }
+            }
+        }
+    }
+}
+
 fn load_manifest() -> Vec<Case> {
     let text = std::fs::read_to_string(root().join("manifest.toml")).expect("manifest readable");
     let manifest: toml::Value = text.parse().expect("manifest parses");
+    validate_pins(&manifest, "conformance/manifest.toml");
     manifest
         .get("cases")
         .and_then(|c| c.as_array())
@@ -142,6 +202,7 @@ fn load_manifest() -> Vec<Case> {
                     .get("budget")
                     .and_then(|v| v.as_table())
                     .map(BudgetPatch::from_table),
+                at: parse_case_at(t, &str_field("id")),
             }
         })
         .collect()
@@ -194,7 +255,8 @@ fn records_json(diags: &[active_core::Diagnostic]) -> serde_json::Value {
 /// `ACTIVE_CORPUS_DUMP` names a file; the gate's own assertions are
 /// unchanged.
 ///
-/// This dump deliberately ignores the per-case `path` and `budget` fields
+/// This dump deliberately ignores the per-case `path`, `budget`, and `at`
+/// fields
 /// (it evaluates every case with `Demand::All` and the default budget), so
 /// its record matches the reference oracle, which reads the same manifest
 /// and also stays full-demand and default-budget. Honoring `path` here
@@ -211,6 +273,7 @@ fn l37_corpus_dump() {
         let mut engine = hermetic_engine();
         engine.profile_override = case.profile.clone();
         engine.pure = case.pure;
+        engine.clock = case.at;
         let record = match parse_file(&root().join(&case.file), ParseOptions::default()) {
             Err(diags) => corpus_record(&case.id, false, &diags, None),
             Ok(module) => match engine.evaluate_with_seeds(&module) {
@@ -303,6 +366,7 @@ fn conformance_manifest_is_green() {
         let mut engine = hermetic_engine();
         engine.profile_override = case.profile.clone();
         engine.pure = case.pure;
+        engine.clock = case.at;
         if let Some(patch) = &case.budget {
             patch.apply(&mut engine.budget);
         }

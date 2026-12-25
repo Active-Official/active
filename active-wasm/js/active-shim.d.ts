@@ -53,14 +53,41 @@ export interface ActiveBudget {
 	readonly max_total_value_size?: number | "unlimited";
 }
 
+/**
+ * L-P63: the options object for `evaluateWithOptions`. Own enumerable
+ * string keys must be a subset of `{clockEpochS, budget}`; any other own
+ * enumerable key throws TypeError before allocation (inherited,
+ * non-enumerable, and symbol keys are ignored). `clockEpochS` is the
+ * caller-declared instant in epoch seconds (a safe integer in
+ * [-62135596800, 253402300799]); `undefined` means absent (no clock),
+ * `null` throws TypeError. Without a clock, a `clock.now` read is E056.
+ */
+export interface ActiveEvalOptions {
+	readonly clockEpochS?: number;
+	readonly budget?: ActiveBudget;
+}
+
 export interface ActiveAPI {
 	evaluate(source: string): ActiveEvaluateResult;
+	/**
+	 * L-P63: evaluate with the options object carrying the deterministic
+	 * clock. Throws when the loaded module predates the export (fail
+	 * loud, never drop the declared instant), TypeError before allocation
+	 * for an unknown own enumerable key or when clockEpochS is present
+	 * and not a safe integer in window.
+	 */
+	evaluateWithOptions(
+		source: string,
+		options?: ActiveEvalOptions,
+	): ActiveEvaluateResult;
 	/**
 	 * Evaluate under a host budget (Tier-1 validate-with-budget surface).
 	 * A malformed or unknown field returns a `BAD_ARGUMENT` envelope; a
 	 * module built before the export throws instead of silently using the
-	 * defaults. On wasm32 `wall_supported` is false and the wall field is
-	 * accepted but not enforced.
+	 * defaults. L-P63: an own `clockEpochS` key (even `undefined`) throws
+	 * TypeError before allocation; a string budget is passed through raw
+	 * to the core BAD_ARGUMENT path. On wasm32 `wall_supported` is false
+	 * and the wall field is accepted but not enforced.
 	 */
 	evaluateWithBudget(
 		source: string,

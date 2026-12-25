@@ -19,6 +19,7 @@ registry   L-P31 registry protocol via `cargo test -p active-cli --test registry
   contracts L-P22 contract projections via `cargo test -p active-core --test contracts_conformance`
   crdt       L-P33 CRDT overlay bundles via `cargo test -p active-cli --test crdt_conformance`
   state      L-P17 applied-state bundles via `cargo test -p active-cli --test cli state_bundles_execute_all_five -- --exact`
+  clock      L-P63 deterministic time (clock_) via `cargo test -p active-cli --test cli clock_`
   wasm       zero-import module via `node active-wasm/run-conformance.js`
   go         wazero embedding via `go run .` in active-wasm/smoke-go
 
@@ -403,6 +404,23 @@ PATHS: list[tuple[str, list[str], Path, str]] = [
         r"^test result: ok\.",
     ),
     (
+        # L-P63: the deterministic-time named tests (the CLI clock_ filter;
+        # it is NOT a manifest runner for 0161-0165 -- the at-cases run on
+        # reference/test_runner/differential/wasm per C19).
+        "clock",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "active-cli",
+            "--test",
+            "cli",
+            "clock_",
+        ],
+        ROOT,
+        r"^test result: ok\.",
+    ),
+    (
         # Cross-implementation differential: identical codes, spans, and
         # redacted JSON across the C ABI, Python, and JS embeddings on
         # every hermetic manifest case (pins honored). This is what makes
@@ -585,6 +603,7 @@ TIER1 = frozenset(
         "contracts",
         "crdt",
         "state",
+        "clock",
     }
 )
 

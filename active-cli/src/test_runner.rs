@@ -542,6 +542,33 @@ fn run_conformance(manifest: &Path, report: &mut Report) {
             return;
         }
     }
+    // L-P63: validate [[pins]] runner values at load. The unscoped shape
+    // (id + reason) and the oracle-scoped shape (runner = "oracle") are
+    // accepted; any other runner value fails manifest load naming the
+    // manifest before any case runs.
+    if let Some(list) = doc.get("pins").and_then(|v| v.as_array()) {
+        for pin in list {
+            let Some(table) = pin.as_table() else {
+                report.failures.push(format!(
+                    "conformance {}: a [[pins]] entry must be a table",
+                    manifest.display()
+                ));
+                return;
+            };
+            if let Some(runner) = table.get("runner") {
+                match runner.as_str() {
+                    Some("oracle") => {}
+                    other => {
+                        report.failures.push(format!(
+                            "conformance {}: [[pins]] runner must be \"oracle\" when present, got {other:?}",
+                            manifest.display()
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let root = manifest.parent().unwrap_or_else(|| Path::new("."));
     // L-P15: the scoped budget teaching below is the only place this runner
     // reads pins. Every other case keeps the structural ignore behaviour.
@@ -567,6 +594,18 @@ fn run_conformance(manifest: &Path, report: &mut Report) {
             manifest.display()
         ));
         return;
+    }
+    // L-P63: validate every case's `at` before running any case (string
+    // RFC-3339 only or TOML integer in window; anything else fails
+    // manifest load naming the case id, no case run). A duplicate `at` is
+    // the TOML parser's own error above.
+    for case in list {
+        if let Some(id) = case.get("id").and_then(|v| v.as_str()) {
+            if let Err(error) = parse_case_at(case, id) {
+                report.failures.push(error);
+                return;
+            }
+        }
     }
     for case in list {
         cases += 1;
@@ -627,6 +666,35 @@ fn read_codes(root: &Path, id: &str) -> Result<Vec<String>, String> {
         );
     }
     Ok(out)
+}
+
+/// L-P63: parse a manifest case `at` field. String is RFC-3339 only
+/// (a quoted epoch is refused); an unquoted TOML integer must be in
+/// window; any other type fails naming the case id.
+fn parse_case_at(case: &toml::Value, id: &str) -> Result<Option<i64>, String> {
+    match case.get("at") {
+        None => Ok(None),
+        Some(toml::Value::Integer(epoch)) => {
+            if active_core::types::instant_in_window(*epoch) {
+                Ok(Some(*epoch))
+            } else {
+                Err(format!(
+                    "conformance {id}: manifest `at` epoch {epoch} is outside the admitted window"
+                ))
+            }
+        }
+        Some(toml::Value::String(text)) => {
+            match active_core::types::parse_rfc3339_instant(text) {
+                Ok(epoch) => Ok(Some(epoch)),
+                Err(error) => Err(format!(
+                    "conformance {id}: manifest `at` string {text:?} is not an RFC-3339 instant: {error:?}"
+                )),
+            }
+        }
+        Some(other) => Err(format!(
+            "conformance {id}: manifest `at` must be an RFC-3339 string or a TOML integer, got {other:?}"
+        )),
+    }
 }
 
 fn check_case(
@@ -693,6 +761,8 @@ fn check_case(
         .get("profile")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    // L-P63: a case with `at` never reaches the engine clockless.
+    engine.clock = parse_case_at(case, id)?;
     match engine.evaluate(&module) {
         Ok((value, diags)) => {
             if kind == "refused" {

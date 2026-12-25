@@ -1405,6 +1405,7 @@ pub(crate) fn merge_agree(left: &Value, right: &Value) -> bool {
             (Value::Float(x), Value::Float(y)) if x == y || (x.is_nan() && y.is_nan()) => {}
             (Value::String(x), Value::String(y)) if x == y => {}
             (Value::DurationMs(x), Value::DurationMs(y)) if x == y => {}
+            (Value::Instant(x), Value::Instant(y)) if x == y => {}
             (Value::Quantity(x, ux), Value::Quantity(y, uy))
                 if (x == y || (x.is_nan() && y.is_nan())) && ux == uy => {}
             (

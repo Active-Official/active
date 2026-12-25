@@ -635,13 +635,14 @@ errors at evaluation).
 
 ```
 primary       = string | number-with-unit | boolean | null
-              | env-ref | secret-ref | identifier
+              | env-ref | secret-ref | clock-ref | identifier
               | array | inline-table | grouped | match-expr
 boolean       = "true" | "false"
 null          = "null"
 grouped       = "(" expression ")"
 number-with-unit = number [ unit ]
 env-ref       = "env" "." identifier [ "?:" expression ]
+clock-ref     = "clock" "." "now"
 secret-ref    = "secret" [ "." "env" ] "(" expression ")"
 match-expr    = "match" match-path "{" match-arms "}"
 match-path    = identifier { "." identifier }
@@ -668,6 +669,17 @@ match-pattern = string | "_"
   during C-010.
 - `env` / `secret` as plain identifiers (not in primary position) are ordinary
   identifiers.
+- `clock` is **not a keyword**: like `match`, it is a contextual primary.
+  The lexer emits an ordinary identifier; in primary position the parser
+  recognises `clock` + `.` as `clock-ref` (there is no `TokenKind` arm).
+  `clock.now` reads the caller-declared evaluation instant (L-P63);
+  any other member, a member after `now`, or a call postfix is `E056`
+  (`unknown clock member '<m>' (only 'now' is admitted)`). There is no
+  `?:` clause: a read with no declared instant is `E056` (requires),
+  never a fallback. `(clock).now` is ordinary member access on the
+  parenthesised identifier (no general grouped postfix exists), while
+  bare `clock`, key-position `clock`, and `let clock = ...` keep their
+  ordinary identifier meaning.
 - `match` is **not a keyword**: it is a contextual primary. The lexer emits
   an ordinary identifier and the parser recognises `match` followed by a
   complete dotted path and `{` as `match-expr`. The two forms coexist
